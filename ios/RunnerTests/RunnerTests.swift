@@ -9,6 +9,32 @@ import XCTest
 final class RunnerTests: XCTestCase {
   private var rootURL: URL!
 
+  func testPrivacyReasonsAreBundledWithTheAppAndSpeechRuntime() throws {
+    func reasons(in bundle: URL) throws -> [String: Set<String>] {
+      let data = try Data(contentsOf: bundle.appendingPathComponent("PrivacyInfo.xcprivacy"))
+      let plist = try PropertyListSerialization.propertyList(from: data, format: nil)
+      let manifest = try XCTUnwrap(plist as? [String: Any])
+      let entries = try XCTUnwrap(manifest["NSPrivacyAccessedAPITypes"] as? [[String: Any]])
+      var result = [String: Set<String>]()
+      for entry in entries {
+        let category = try XCTUnwrap(entry["NSPrivacyAccessedAPIType"] as? String)
+        let codes = try XCTUnwrap(entry["NSPrivacyAccessedAPITypeReasons"] as? [String])
+        result[category, default: []].formUnion(codes)
+      }
+      return result
+    }
+
+    let app = try reasons(in: Bundle.main.bundleURL)
+    XCTAssertEqual(app["NSPrivacyAccessedAPICategoryUserDefaults"], ["CA92.1"])
+    XCTAssertEqual(app["NSPrivacyAccessedAPICategoryDiskSpace"], ["E174.1", "85F4.1"])
+    XCTAssertEqual(app["NSPrivacyAccessedAPICategoryFileTimestamp"], ["C617.1", "3B52.1"])
+    XCTAssertEqual(app["NSPrivacyAccessedAPICategorySystemBootTime"], ["35F9.1"])
+
+    let frameworks = try XCTUnwrap(Bundle.main.privateFrameworksURL)
+    let speech = try reasons(in: frameworks.appendingPathComponent("SherpaOnnxC.framework"))
+    XCTAssertEqual(speech["NSPrivacyAccessedAPICategoryFileTimestamp"], ["C617.1"])
+  }
+
   func testSpeechRuntimeLoadsWithTtsDisabled() throws {
     let handle = try XCTUnwrap(dlopen("SherpaOnnxC.framework/SherpaOnnxC", RTLD_NOW))
     defer { dlclose(handle) }
