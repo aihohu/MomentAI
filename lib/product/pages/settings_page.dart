@@ -2,52 +2,91 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:momentai/l10n/app_localization.dart';
 
+import '../../core/asr/post_transcription.dart';
 import '../../core/models/local_model_manager.dart';
 import '../../core/system/product_system_gateway.dart';
+import '../../l10n/language_controller.dart';
 import '../../l10n/language_picker.dart';
 import '../ai_services.dart';
 import '../app_coordinator.dart';
+import '../appearance_preference.dart';
+import '../home_preferences.dart';
+import '../post_recording_ai_preference.dart';
 import '../product_formatters.dart';
 import '../product_theme.dart';
-import 'ai_settings_page.dart';
+import '../widgets/settings_navigation_row.dart';
 import 'local_models_page.dart';
+import 'settings_ai_section.dart';
+import 'usage_details_page.dart';
 
 class ProductSettingsPage extends StatelessWidget {
   const ProductSettingsPage({
     super.key,
     required this.coordinator,
-    required this.onOpenRecords,
+    required this.onOpenStorage,
+    required this.onOpenPrivacy,
     this.openDiagnostics,
     this.aiServices,
     this.localModelManager,
+    this.postPreference,
+    this.postRecordingAiPreference,
+    this.homePreferences,
+    this.appearancePreference,
+    this.active = true,
   });
 
   final AppCoordinator coordinator;
-  final VoidCallback onOpenRecords;
+  final VoidCallback onOpenStorage;
+  final VoidCallback onOpenPrivacy;
   final VoidCallback? openDiagnostics;
   final AiServices? aiServices;
   final LocalModelManager? localModelManager;
+  final PostLanguagePreference? postPreference;
+  final PostRecordingAiPreference? postRecordingAiPreference;
+  final HomePreferences? homePreferences;
+  final AppearancePreference? appearancePreference;
+  final bool active;
 
   @override
   Widget build(BuildContext context) {
     context.strings; // Rebuild when the application language changes.
     return AnimatedBuilder(
-      animation: Listenable.merge([coordinator, ?localModelManager]),
+      animation: Listenable.merge([
+        coordinator,
+        ?localModelManager,
+        ?postPreference,
+        ?postRecordingAiPreference,
+        ?homePreferences,
+        ?appearancePreference,
+        ?coordinator.bailian?.settings,
+      ]),
       builder: (context, _) => Column(
         children: [
-          AppBar(centerTitle: true, title: Text(l10n.settings)),
+          AppBar(
+            centerTitle: true,
+            toolbarHeight: ProductMetrics.touchTarget,
+            title: Text(l10n.settings),
+          ),
           Expanded(
-            child: RefreshIndicator(
-              onRefresh: coordinator.refresh,
-              child: CustomScrollView(
-                key: const PageStorageKey('product-settings'),
-                physics: const AlwaysScrollableScrollPhysics(),
-                slivers: [
-                  SliverPadding(
-                    padding: const EdgeInsets.fromLTRB(20, 4, 20, 32),
-                    sliver: SliverList.list(children: _contents(context)),
-                  ),
-                ],
+            child: SettingsBody(
+              bottom: false,
+              child: RefreshIndicator(
+                onRefresh: coordinator.refresh,
+                child: CustomScrollView(
+                  key: const PageStorageKey('product-settings'),
+                  physics: const AlwaysScrollableScrollPhysics(),
+                  slivers: [
+                    SliverPadding(
+                      padding: const EdgeInsets.fromLTRB(
+                        ProductMetrics.gutter,
+                        ProductMetrics.itemGap,
+                        ProductMetrics.gutter,
+                        ProductMetrics.groupGap,
+                      ),
+                      sliver: SliverList.list(children: _contents(context)),
+                    ),
+                  ],
+                ),
               ),
             ),
           ),
@@ -57,322 +96,220 @@ class ProductSettingsPage extends StatelessWidget {
   }
 
   List<Widget> _contents(BuildContext context) => [
-    const LanguagePicker(),
-    const SizedBox(height: 18),
-    if (coordinator.systemError != null) ...[
-      Card(
-        color: ProductColors.amberSoft,
-        child: Padding(
-          padding: const EdgeInsets.all(14),
-          child: Row(
-            children: [
-              const Icon(
-                Icons.sync_problem_rounded,
-                color: ProductColors.amber,
+    SettingsGroup(
+      title: l10n.settingsPreferencesGroup,
+      indent: SettingsGroup.labelInset,
+      children: [
+        if (appearancePreference case final preference?)
+          SettingsNavigationRow(
+            key: const Key('settings-appearance'),
+            title: l10n.appearanceTitle,
+            icon: Icons.contrast_outlined,
+            value: _appearanceLabel(preference.mode),
+            onTap: () => _pickAppearance(context, preference),
+          ),
+        if (LanguageScope.maybeOf(context) != null) const LanguagePicker(),
+        if (homePreferences case final preferences?)
+          SettingsSwitchRow(
+            key: const Key('home-fab-setting'),
+            title: l10n.homeFloatingRecorder,
+            icon: Icons.mic_none_rounded,
+            value: preferences.showRecorder,
+            onChanged: (value) async {
+              try {
+                await preferences.setShowRecorder(value);
+              } catch (_) {
+                if (context.mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(content: Text(l10n.homeSavePreferenceError)),
+                  );
+                }
+              }
+            },
+          ),
+      ],
+    ),
+    SettingsGroup.gap,
+    SettingsAiSection(
+      services: aiServices,
+      coordinator: coordinator,
+      active: active,
+      manager: localModelManager,
+      openLocalModels: () => _openLocalModels(context),
+      postPreference: postPreference,
+      postRecordingAiPreference: postRecordingAiPreference,
+    ),
+    SettingsGroup.gap,
+    SettingsGroup(
+      title: l10n.privacyAndData,
+      indent: SettingsGroup.labelInset,
+      children: [
+        SettingsNavigationRow(
+          key: const Key('settings-storage'),
+          icon: Icons.folder_outlined,
+          title: l10n.storageManagement,
+          value: _storageSummary(),
+          onTap: onOpenStorage,
+        ),
+        if (aiServices case final services?)
+          SettingsNavigationRow(
+            key: const Key('settings-usage'),
+            icon: Icons.bar_chart_rounded,
+            title: l10n.usageDetails,
+            onTap: () => Navigator.of(context).push<void>(
+              MaterialPageRoute(
+                builder: (_) => UsageDetailsPage(
+                  services: services,
+                  sessions: coordinator.sessionRepository,
+                ),
               ),
-              const SizedBox(width: 10),
-              Expanded(child: Text(l10n.couldNotUpdateDeviceStatusTryAgain)),
-              TextButton(
-                onPressed: coordinator.refresh,
-                child: Text(l10n.retry),
+            ),
+          ),
+        SettingsNavigationRow(
+          key: const Key('settings-privacy'),
+          icon: Icons.shield_outlined,
+          title: l10n.privacyPermissions,
+          value: _permissionSummary(),
+          onTap: onOpenPrivacy,
+        ),
+      ],
+    ),
+    SettingsGroup.gap,
+    SettingsNavigationRow(
+      key: const Key('settings-about'),
+      icon: Icons.info_outline_rounded,
+      title: l10n.about,
+      value: _versionLabel(),
+      onTap: () => _openAbout(context),
+    ),
+    if (!kReleaseMode && openDiagnostics != null) ...[
+      const SizedBox(height: ProductMetrics.groupGap),
+      SettingsGroup(
+        title: l10n.internalTools,
+        children: [
+          ListTile(
+            key: const Key('open-diagnostics'),
+            minTileHeight: 58,
+            leading: const Icon(Icons.developer_mode_rounded),
+            title: Text(l10n.developerConsole),
+            subtitle: Text(l10n.faultInjectionAndStageValidationTools),
+            trailing: const Icon(Icons.chevron_right_rounded),
+            onTap: openDiagnostics,
+          ),
+        ],
+      ),
+    ],
+  ];
+
+  String _appearanceLabel(ThemeMode mode) => switch (mode) {
+    ThemeMode.system => l10n.languageSystem,
+    ThemeMode.light => l10n.appearanceLight,
+    ThemeMode.dark => l10n.appearanceDark,
+  };
+
+  Future<void> _pickAppearance(
+    BuildContext context,
+    AppearancePreference preference,
+  ) async {
+    final choice = await showPreferencePicker(
+      context,
+      title: l10n.appearanceTitle,
+      keyPrefix: 'appearance',
+      options: ThemeMode.values,
+      selected: preference.mode,
+      label: _appearanceLabel,
+    );
+    if (choice == null) return;
+    try {
+      await preference.select(choice);
+    } catch (_) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(l10n.appearanceSaveFailed)));
+      }
+    }
+  }
+
+  Future<void> _openAbout(
+    BuildContext context,
+  ) => Navigator.of(context).push<void>(
+    MaterialPageRoute(
+      builder: (context) => Scaffold(
+        key: const Key('settings-about-page'),
+        appBar: settingsAppBar(context, context.strings.about),
+        body: SettingsBody(
+          child: ListView(
+            padding: const EdgeInsets.symmetric(
+              horizontal: ProductMetrics.gutter,
+              vertical: ProductMetrics.itemGap,
+            ),
+            children: [
+              const SizedBox(height: ProductMetrics.groupGap),
+              Icon(
+                Icons.graphic_eq_rounded,
+                size: 48,
+                color: context.productColors.primary,
+              ),
+              const SizedBox(height: ProductMetrics.inlineGap),
+              Text(
+                'MomentAI',
+                textAlign: TextAlign.center,
+                style: Theme.of(context).textTheme.titleLarge,
+              ),
+              const SizedBox(height: ProductMetrics.groupGap),
+              SettingsGroup(
+                indent: SettingsGroup.labelInset,
+                children: [
+                  ListenableBuilder(
+                    listenable: coordinator,
+                    builder: (context, _) => SettingsNavigationRow(
+                      key: const Key('about-version'),
+                      icon: Icons.info_outline_rounded,
+                      title: l10n.version,
+                      value: _versionLabel(),
+                    ),
+                  ),
+                  SettingsNavigationRow(
+                    key: const Key('open-licenses'),
+                    icon: Icons.description_outlined,
+                    title: MaterialLocalizations.of(context).licensesPageTitle,
+                    onTap: () => showLicensePage(
+                      context: context,
+                      applicationName: 'MomentAI',
+                      applicationLegalese:
+                          'Copyright 2026 MomentAI contributors.\nLogo © 2026 hohu.org.',
+                    ),
+                  ),
+                ],
               ),
             ],
           ),
         ),
       ),
-      const SizedBox(height: 18),
-    ],
-    _SectionTitle(title: l10n.localStorage),
-    const SizedBox(height: 10),
-    if (!coordinator.storage.canStartRecording) ...[
-      Card(
-        color: ProductColors.amberSoft,
-        child: ListTile(
-          leading: const Icon(
-            Icons.warning_amber_rounded,
-            color: ProductColors.amber,
-          ),
-          title: Text(l10n.notEnoughSpaceForANewRecording),
-          subtitle: Text(
-            l10n.atLeastOfFreeSpaceIsRequired(
-              (formatBytes(
-                coordinator.storage.minimumRequiredBytes,
-              )).toString(),
-            ),
-          ),
-          trailing: const Icon(Icons.chevron_right_rounded),
-          onTap: onOpenRecords,
-        ),
-      ),
-      const SizedBox(height: 10),
-    ],
-    Card(
-      child: Column(
-        children: [
-          _SettingsRow(
-            icon: Icons.folder_outlined,
-            title: l10n.momentaiStorage,
-            value: formatBytes(coordinator.storage.appUsedBytes),
-          ),
-          const Divider(height: 1, indent: 54),
-          _SettingsRow(
-            icon: Icons.sd_storage_outlined,
-            title: l10n.availableDeviceStorage,
-            value: formatBytes(coordinator.storage.availableBytes),
-          ),
-          const Divider(height: 1, indent: 54),
-          _SettingsRow(
-            icon: Icons.library_music_outlined,
-            title: l10n.localRecordings,
-            value: l10n.entries((coordinator.storage.sessionCount).toString()),
-          ),
-        ],
-      ),
     ),
-    const SizedBox(height: 26),
-    _SectionTitle(title: l10n.speechTranscription),
-    const SizedBox(height: 10),
-    Card(
-      child: ListTile(
-        key: const Key('product-model-version'),
-        minTileHeight: 66,
-        leading: const Icon(Icons.memory_rounded, color: ProductColors.forest),
-        title: Text(l10n.transcriptionModel),
-        subtitle: Text(
-          productModelName(
-            localModelManager?.snapshot.activeRealtimeModelId ??
-                coordinator.system.modelId,
-          ),
-        ),
-        trailing: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text(
-              l10n.inUse,
-              style: TextStyle(
-                color: ProductColors.forest,
-                fontWeight: FontWeight.w700,
-              ),
-            ),
-            SizedBox(width: 2),
-            Icon(Icons.chevron_right_rounded),
-          ],
-        ),
-        onTap: () => _openLocalModels(context),
-      ),
-    ),
-    const SizedBox(height: 8),
-    Text(
-      l10n.transcriptionRunsOnThisDeviceWithoutUploading,
-      style: TextStyle(
-        color: ProductColors.mutedInk,
-        fontSize: 12,
-        height: 1.4,
-      ),
-    ),
-    const SizedBox(height: 26),
-    _SectionTitle(title: l10n.assistant),
-    const SizedBox(height: 10),
-    Card(
-      child: ListTile(
-        key: const Key('product-ai-settings'),
-        leading: const Icon(
-          Icons.auto_awesome_outlined,
-          color: ProductColors.forest,
-        ),
-        title: Text(l10n.aiServices),
-        subtitle: Text(l10n.connectYourAiServiceToSummarizeOr),
-        trailing: const Icon(Icons.chevron_right_rounded),
-        onTap: () => Navigator.of(context).push<void>(
-          MaterialPageRoute(
-            builder: (_) =>
-                AiSettingsPage(services: aiServices ?? AiServices.platform()),
-          ),
-        ),
-      ),
-    ),
-    const SizedBox(height: 26),
-    _SectionTitle(title: l10n.permissions),
-    const SizedBox(height: 10),
-    Card(
-      child: Column(
-        children: [
-          _PermissionRow(
-            key: const Key('product-microphone-permission'),
-            icon: Icons.mic_outlined,
-            title: l10n.microphone,
-            purpose: l10n.usedToRecordAudio,
-            status: coordinator.system.microphonePermission,
-            loading: coordinator.isLoading,
-            readFailed: coordinator.systemError != null,
-            onOpenSettings: () => _openSystemSettings(context),
-            requesting: coordinator.requestingPermission,
-            onRequest: () =>
-                _requestPermission(context, ProductPermission.microphone),
-          ),
-          const Divider(height: 1, indent: 54),
-          _PermissionRow(
-            key: const Key('product-camera-permission'),
-            icon: Icons.photo_camera_outlined,
-            title: l10n.camera,
-            purpose: l10n.usedToTakePhotosAndAttachThem,
-            status: coordinator.system.cameraPermission,
-            loading: coordinator.isLoading,
-            readFailed: coordinator.systemError != null,
-            onOpenSettings: () => _openSystemSettings(context),
-            requesting: coordinator.requestingPermission,
-            onRequest: () =>
-                _requestPermission(context, ProductPermission.camera),
-          ),
-        ],
-      ),
-    ),
-    const SizedBox(height: 8),
-    Text(
-      l10n.youCanChangePermissionsInSystemSettings,
-      style: TextStyle(
-        color: ProductColors.mutedInk,
-        fontSize: 12,
-        height: 1.4,
-      ),
-    ),
-    const SizedBox(height: 26),
-    _SectionTitle(title: l10n.privacyAndData),
-    const SizedBox(height: 10),
-    Card(
-      child: Padding(
-        padding: EdgeInsets.all(18),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Icon(Icons.lock_outline_rounded, color: ProductColors.forest),
-            SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    l10n.youControlYourData,
-                    style: TextStyle(fontWeight: FontWeight.w800),
-                  ),
-                  SizedBox(height: 6),
-                  Text(
-                    l10n.recordingsAreSavedOnThisDeviceBy,
-                    style: TextStyle(
-                      height: 1.45,
-                      color: ProductColors.mutedInk,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
-      ),
-    ),
-    const SizedBox(height: 10),
-    Card(
-      child: Padding(
-        padding: EdgeInsets.all(18),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Icon(Icons.record_voice_over_outlined, color: ProductColors.forest),
-            SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    l10n.respectOthersPrivacy,
-                    style: TextStyle(fontWeight: FontWeight.w800),
-                  ),
-                  SizedBox(height: 6),
-                  Text(
-                    l10n.informParticipantsAndObtainConsentBeforeRecording,
-                    style: TextStyle(
-                      height: 1.45,
-                      color: ProductColors.mutedInk,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
-      ),
-    ),
-    const SizedBox(height: 26),
-    _SectionTitle(title: l10n.about),
-    const SizedBox(height: 10),
-    Card(
-      child: Column(
-        children: [
-          _SettingsRow(
-            icon: Icons.info_outline_rounded,
-            title: l10n.version,
-            value: _versionLabel(coordinator.system),
-          ),
-          ListTile(
-            key: const Key('open-licenses'),
-            leading: const Icon(Icons.description_outlined),
-            title: Text(MaterialLocalizations.of(context).licensesPageTitle),
-            trailing: const Icon(Icons.chevron_right_rounded),
-            onTap: () => showLicensePage(
-              context: context,
-              applicationName: 'MomentAI',
-              applicationLegalese:
-                  'Copyright 2026 MomentAI contributors.\nLogo © 2026 hohu.org.',
-            ),
-          ),
-        ],
-      ),
-    ),
-    if (!kReleaseMode && openDiagnostics != null) ...[
-      const SizedBox(height: 26),
-      _SectionTitle(title: l10n.internalTools),
-      const SizedBox(height: 10),
-      Card(
-        child: ListTile(
-          key: const Key('open-diagnostics'),
-          minTileHeight: 58,
-          leading: const Icon(Icons.developer_mode_rounded),
-          title: Text(l10n.developerConsole),
-          subtitle: Text(l10n.faultInjectionAndStageValidationTools),
-          trailing: const Icon(Icons.chevron_right_rounded),
-          onTap: openDiagnostics,
-        ),
-      ),
-    ],
-  ];
+  );
 
-  Future<void> _openSystemSettings(BuildContext context) async {
-    try {
-      await coordinator.openSystemSettings();
-    } catch (_) {
-      if (!context.mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(l10n.couldNotOpenSystemSettingsTryAgain)),
-      );
-    }
+  String? _storageSummary() {
+    if (coordinator.storageError != null) return l10n.couldNotRead;
+    if (!coordinator.hasStorageOverview) return null;
+    final storage = coordinator.storage;
+    return storage.canStartRecording
+        ? formatBytes(storage.appUsedBytes)
+        : l10n.notEnoughSpaceForANewRecording;
   }
 
-  Future<void> _requestPermission(
-    BuildContext context,
-    ProductPermission permission,
-  ) async {
-    try {
-      await coordinator.requestPermission(permission);
-    } catch (_) {
-      if (!context.mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(l10n.couldNotRequestPermissionTryAgainShortly)),
-      );
-    }
+  String? _permissionSummary() {
+    if (coordinator.systemError != null) return l10n.couldNotRead;
+    return switch (coordinator.system.microphonePermission) {
+      ProductPermissionStatus.denied => l10n.privacyMicrophoneDenied,
+      ProductPermissionStatus.restricted => l10n.privacyMicrophoneRestricted,
+      _ => null,
+    };
   }
 
-  void _openLocalModels(BuildContext context) {
-    Navigator.of(context).push<void>(
+  Future<void> _openLocalModels(BuildContext context) async {
+    await Navigator.of(context).push<void>(
       MaterialPageRoute(
         builder: (_) => LocalTranscriptionModelsPage(
           coordinator: coordinator,
@@ -382,164 +319,11 @@ class ProductSettingsPage extends StatelessWidget {
     );
   }
 
-  static String _versionLabel(ProductSystemOverview overview) {
-    if (overview.appVersion.isEmpty) return l10n.loading797;
-    return 'v${overview.appVersion}';
+  String _versionLabel() {
+    final version = coordinator.system.appVersion;
+    if (version.isNotEmpty) return 'v$version';
+    return coordinator.systemError == null
+        ? l10n.loading797
+        : l10n.couldNotRead;
   }
-}
-
-class _SectionTitle extends StatelessWidget {
-  const _SectionTitle({required this.title});
-
-  final String title;
-
-  @override
-  Widget build(BuildContext context) => Text(
-    title,
-    style: Theme.of(
-      context,
-    ).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w800),
-  );
-}
-
-class _SettingsRow extends StatelessWidget {
-  const _SettingsRow({
-    required this.icon,
-    required this.title,
-    required this.value,
-  });
-
-  final IconData icon;
-  final String title;
-  final String value;
-
-  @override
-  Widget build(BuildContext context) {
-    context.strings; // Rebuild when the application language changes.
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 15),
-      child: Row(
-        children: [
-          Icon(icon, size: 22, color: ProductColors.forest),
-          const SizedBox(width: 14),
-          Expanded(child: Text(title)),
-          const SizedBox(width: 12),
-          Flexible(
-            child: Text(
-              value,
-              textAlign: TextAlign.end,
-              style: const TextStyle(color: ProductColors.mutedInk),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _PermissionRow extends StatelessWidget {
-  const _PermissionRow({
-    super.key,
-    required this.icon,
-    required this.title,
-    required this.purpose,
-    required this.status,
-    required this.loading,
-    required this.readFailed,
-    required this.onOpenSettings,
-    required this.requesting,
-    required this.onRequest,
-  });
-
-  final IconData icon;
-  final String title;
-  final String purpose;
-  final ProductPermissionStatus status;
-  final bool loading;
-  final bool readFailed;
-  final VoidCallback onOpenSettings;
-  final bool requesting;
-  final VoidCallback onRequest;
-
-  @override
-  Widget build(BuildContext context) {
-    context.strings; // Rebuild when the application language changes.
-    final canRequest = status.canRequest;
-    final actionable = status.requiresSettings || canRequest;
-    return ListTile(
-      minTileHeight: 58,
-      leading: Icon(icon, color: ProductColors.forest),
-      title: Text(title),
-      subtitle: Text(_permissionHint(status)),
-      trailing: actionable
-          ? Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Text(
-                  canRequest
-                      ? (requesting
-                            ? l10n.waitingForPermission
-                            : l10n.allowAccess)
-                      : l10n.systemSettings,
-                  style: const TextStyle(color: ProductColors.vermilion),
-                ),
-                const Icon(
-                  Icons.chevron_right_rounded,
-                  color: ProductColors.vermilion,
-                ),
-              ],
-            )
-          : Text(
-              _permissionLabel(status),
-              style: TextStyle(
-                color: status == ProductPermissionStatus.authorized
-                    ? ProductColors.forest
-                    : ProductColors.mutedInk,
-                fontWeight: FontWeight.w700,
-              ),
-            ),
-      onTap: requesting
-          ? null
-          : canRequest
-          ? onRequest
-          : actionable
-          ? onOpenSettings
-          : null,
-    );
-  }
-
-  String _permissionLabel(ProductPermissionStatus status) => switch (status) {
-    ProductPermissionStatus.authorized => l10n.allowed,
-    ProductPermissionStatus.notDetermined => l10n.askWhenUsed,
-    ProductPermissionStatus.notGranted => l10n.notAllowed,
-    ProductPermissionStatus.denied => l10n.denied,
-    ProductPermissionStatus.restricted => l10n.restrictedByDevice,
-    ProductPermissionStatus.unavailable => l10n.unavailable,
-    ProductPermissionStatus.unknown =>
-      readFailed
-          ? l10n.couldNotRead
-          : loading
-          ? l10n.loading797
-          : l10n.unknownStatus,
-  };
-
-  String _permissionHint(ProductPermissionStatus status) => switch (status) {
-    ProductPermissionStatus.authorized => l10n.readyToUse,
-    ProductPermissionStatus.notDetermined => l10n.theSystemWillAskWhenYouFirst,
-    ProductPermissionStatus.notGranted => l10n.notAllowedTapToGrantAccess(
-      (purpose).toString(),
-    ),
-    ProductPermissionStatus.denied =>
-      l10n.existingContentIsUnaffectedChangeAccessIn,
-    ProductPermissionStatus.restricted =>
-      l10n.thisPermissionIsRestrictedOnThisDevice,
-    ProductPermissionStatus.unavailable =>
-      l10n.thisFeatureIsUnavailableOnThisDevice,
-    ProductPermissionStatus.unknown =>
-      readFailed
-          ? l10n.couldNotReadStatusPullDownTo
-          : loading
-          ? l10n.readingSystemStatus
-          : l10n.couldNotCheckPermissionPullDownTo,
-  };
 }

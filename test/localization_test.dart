@@ -226,6 +226,7 @@ void main() {
     final original = tester.state(find.byType(TextField));
     await tester.tap(find.byKey(const Key('app-language')));
     await tester.pumpAndSettle();
+    expect(find.byType(BottomSheet), findsOneWidget);
     await tester.tap(find.byKey(const ValueKey('language-en')));
     await tester.pumpAndSettle();
     expect(find.text('App language'), findsOneWidget);

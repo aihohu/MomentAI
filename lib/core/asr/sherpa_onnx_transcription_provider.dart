@@ -115,22 +115,36 @@ class SherpaOnnxTranscriptionProvider
   int get lastTranscribedSample => _lastTranscribedSample;
 
   @override
-  Future<void> initialize() {
+  Future<void> initialize() => _initializeModel();
+
+  Future<void> _initializeModel([RealtimeModelFiles? candidate]) {
     if (_disposed) {
       return Future<void>.error(
         StateError('Transcription provider is disposed.'),
       );
     }
-    return _initializationFuture ??= _initializeOnce();
+    return _initializationFuture ??= _initializeOnce(candidate).catchError((
+      Object error,
+      StackTrace stack,
+    ) async {
+      try {
+        await _stopCurrentWorkerGracefully(reason: 'initialization_failed');
+      } finally {
+        _initializationFuture = null;
+        _modelFiles = null;
+        _setState(TranscriptionWorkerStatus.failed, message: error.toString());
+      }
+      Error.throwWithStackTrace(error, stack);
+    });
   }
 
-  Future<void> _initializeOnce() async {
+  Future<void> _initializeOnce(RealtimeModelFiles? candidate) async {
     final initializationWatch = Stopwatch()..start();
     _setState(
       TranscriptionWorkerStatus.loadingModel,
       message: l10n.preparingTheLocalMandarinModel,
     );
-    final model = await modelResolver.activeRealtimeModelFiles();
+    final model = candidate ?? await modelResolver.activeRealtimeModelFiles();
     _modelFiles = _workerModelFiles(model);
     _activeModelId = model.modelId;
     final support = await getApplicationSupportDirectory();
@@ -456,7 +470,18 @@ class SherpaOnnxTranscriptionProvider
     if (_session != null || _pendingChunks != 0) {
       throw StateError(l10n.cannotSwitchTheLiveModelDuringRecording);
     }
-    await initialize();
+    final initializing = _initializationFuture;
+    if (initializing != null) {
+      try {
+        await initializing;
+      } catch (_) {
+        // The old selection can be missing. The verified candidate can still start.
+      }
+    }
+    if (_initializationFuture == null) {
+      await _initializeModel(candidate);
+      return;
+    }
     if (candidate.modelId == _activeModelId) return;
     final previousFiles = _modelFiles;
     final previousModelId = _activeModelId;
@@ -482,6 +507,17 @@ class SherpaOnnxTranscriptionProvider
       );
       throw StateError(l10n.theNewModelCouldNotLoadThe117((error).toString()));
     }
+  }
+
+  @override
+  Future<void> resetRealtimeModel() async {
+    if (_session != null || _pendingChunks != 0) {
+      throw StateError(l10n.cannotSwitchTheLiveModelDuringRecording);
+    }
+    await _stopCurrentWorkerGracefully(reason: 'model_center_rollback');
+    _modelFiles = null;
+    _initializationFuture = null;
+    _setState(TranscriptionWorkerStatus.uninitialized);
   }
 
   Future<void> _startWorker({required bool missingModel}) {

@@ -31,8 +31,10 @@ class RecordContentSwitcher extends StatelessWidget {
           ? l10n.liveRecordingView
           : l10n.originalRecordingView,
       child: DecoratedBox(
-        decoration: const BoxDecoration(
-          border: Border(bottom: BorderSide(color: ProductColors.line)),
+        decoration: BoxDecoration(
+          border: Border(
+            bottom: BorderSide(color: context.productColors.outlineVariant),
+          ),
         ),
         child: LayoutBuilder(
           builder: (context, constraints) {
@@ -57,7 +59,7 @@ class RecordContentSwitcher extends StatelessWidget {
                   text: label,
                   style: DefaultTextStyle.of(
                     context,
-                  ).style.copyWith(fontWeight: FontWeight.w800),
+                  ).style.copyWith(fontWeight: FontWeight.w600),
                 ),
                 textDirection: Directionality.of(context),
                 textScaler: MediaQuery.textScalerOf(context),
@@ -145,19 +147,21 @@ class _RecordSegment extends StatelessWidget {
                     textAlign: TextAlign.center,
                     style: TextStyle(
                       color: selected
-                          ? ProductColors.forest
-                          : ProductColors.mutedInk,
-                      fontWeight: selected ? FontWeight.w800 : FontWeight.w600,
+                          ? context.productColors.secondary
+                          : context.productColors.onSurfaceVariant,
+                      fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
                     ),
                   ),
                 ),
                 AnimatedContainer(
-                  duration: const Duration(milliseconds: 180),
+                  duration: MediaQuery.disableAnimationsOf(context)
+                      ? Duration.zero
+                      : const Duration(milliseconds: 180),
                   curve: Curves.easeOutCubic,
                   width: selected ? 34 : 0,
                   height: 3,
                   decoration: BoxDecoration(
-                    color: ProductColors.forest,
+                    color: context.productColors.primary,
                     borderRadius: const BorderRadius.vertical(
                       top: Radius.circular(3),
                     ),
@@ -189,34 +193,20 @@ class TranscriptFullText extends StatelessWidget {
   Widget build(BuildContext context) {
     context.strings; // Rebuild when the application language changes.
     if (items.isEmpty) {
-      return Card(
-        child: Padding(
-          padding: const EdgeInsets.all(20),
-          child: Text(
-            emptyMessage,
-            style: const TextStyle(color: ProductColors.mutedInk, height: 1.45),
-          ),
+      return Text(
+        emptyMessage,
+        style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+          color: context.productColors.onSurfaceVariant,
         ),
       );
     }
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(18),
-        child:
-            textBuilder?.call(
-              items.map((item) => item.text.trim()).join('\n\n'),
-            ) ??
-            SelectableText(
-              items.map((item) => item.text.trim()).join('\n\n'),
-              key: const Key('transcript-full-text-content'),
-              style: const TextStyle(
-                height: 1.75,
-                color: ProductColors.ink,
-                fontSize: 16,
-              ),
-            ),
-      ),
-    );
+    final text = items.map((item) => item.text.trim()).join('\n\n');
+    return textBuilder?.call(text) ??
+        SelectableText(
+          text,
+          key: const Key('transcript-full-text-content'),
+          style: context.productReadingBody,
+        );
   }
 }
 
@@ -243,52 +233,46 @@ class RefinedTranscriptFullText extends StatelessWidget {
     context.strings; // Rebuild when the application language changes.
     final document = snapshot.document;
     if (document != null && document.fullText.trim().isNotEmpty) {
-      return Card(
+      return Padding(
         key: const Key('refined-full-text-card'),
-        child: Padding(
-          padding: const EdgeInsets.all(18),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  Icon(
-                    Icons.auto_awesome_rounded,
-                    color: ProductColors.forest,
-                    size: 18,
-                  ),
-                  SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      l10n.sensevoiceLocalRefinement,
-                      style: TextStyle(
-                        color: ProductColors.forest,
-                        fontWeight: FontWeight.w800,
-                      ),
+        padding: const EdgeInsets.symmetric(vertical: ProductMetrics.inlineGap),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(
+                  Icons.auto_awesome_outlined,
+                  color: context.productColors.primary,
+                  size: 18,
+                ),
+                SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    l10n.sensevoiceLocalRefinement,
+                    style: TextStyle(
+                      color: context.productColors.primary,
+                      fontWeight: FontWeight.w600,
                     ),
                   ),
-                  Icon(
-                    Icons.lock_outline_rounded,
-                    color: ProductColors.mutedInk,
-                    size: 17,
-                  ),
-                ],
-              ),
-              if (!headerOnly) ...[
-                const SizedBox(height: 14),
-                textBuilder?.call(document.fullText) ??
-                    SelectableText(
-                      document.fullText,
-                      key: const Key('transcript-full-text-content'),
-                      style: const TextStyle(
-                        height: 1.75,
-                        color: ProductColors.ink,
-                        fontSize: 16,
-                      ),
-                    ),
+                ),
+                Icon(
+                  Icons.lock_outline_rounded,
+                  color: context.productColors.onSurfaceVariant,
+                  size: 17,
+                ),
               ],
+            ),
+            if (!headerOnly) ...[
+              const SizedBox(height: 14),
+              textBuilder?.call(document.fullText) ??
+                  SelectableText(
+                    document.fullText,
+                    key: const Key('transcript-full-text-content'),
+                    style: context.productReadingBody,
+                  ),
             ],
-          ),
+          ],
         ),
       );
     }
@@ -304,7 +288,7 @@ class RefinedTranscriptFullText extends StatelessWidget {
             margin: const EdgeInsets.only(bottom: 12),
             padding: const EdgeInsets.all(14),
             decoration: BoxDecoration(
-              color: ProductColors.forestSoft,
+              color: context.productColors.primaryContainer,
               borderRadius: BorderRadius.circular(16),
             ),
             child: Row(
@@ -318,7 +302,7 @@ class RefinedTranscriptFullText extends StatelessWidget {
                   child: Text(
                     l10n.addingPunctuationAndOrganizingParagraphsOnThis,
                     style: TextStyle(
-                      color: ProductColors.forest,
+                      color: context.productColors.primary,
                       fontWeight: FontWeight.w700,
                       height: 1.4,
                     ),
@@ -334,13 +318,13 @@ class RefinedTranscriptFullText extends StatelessWidget {
             margin: const EdgeInsets.only(bottom: 12),
             padding: const EdgeInsets.all(14),
             decoration: BoxDecoration(
-              color: ProductColors.amberSoft,
+              color: context.productColors.tertiaryContainer,
               borderRadius: BorderRadius.circular(16),
             ),
             child: Text(
               l10n.localRefinementIsNotCompleteShowingThe,
               style: TextStyle(
-                color: ProductColors.amber,
+                color: context.productColors.tertiary,
                 fontWeight: FontWeight.w700,
                 height: 1.4,
               ),

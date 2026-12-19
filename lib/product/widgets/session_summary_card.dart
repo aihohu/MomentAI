@@ -4,6 +4,7 @@ import 'package:momentai/l10n/app_localization.dart';
 import '../../domain/session/session_summary.dart';
 import '../product_formatters.dart';
 import '../product_theme.dart';
+import 'session_content_counts.dart';
 
 class SessionSummaryCard extends StatelessWidget {
   const SessionSummaryCard({super.key, required this.session, this.onTap});
@@ -51,39 +52,17 @@ class SessionSummaryCard extends StatelessWidget {
                   ),
                   const SizedBox(height: 8),
                   Text(
-                    '${formatSessionDate(session.startedAt)}  ·  ${formatDuration(session.durationMs)}',
+                    '${sessionDateLabel(session)}  ·  ${formatDuration(session.durationMs)}',
                     style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                      color: ProductColors.mutedInk,
+                      color: context.productColors.onSurfaceVariant,
                     ),
                   ),
                   if (session.anchorCount > 0 ||
                       session.transcriptCount > 0) ...[
                     const SizedBox(height: 12),
-                    Wrap(
-                      spacing: 12,
-                      runSpacing: 6,
-                      children: [
-                        if (session.transcriptCount > 0)
-                          _Count(
-                            icon: Icons.notes_rounded,
-                            value: session.transcriptCount,
-                          ),
-                        if (session.imageCount > 0)
-                          _Count(
-                            icon: Icons.photo_camera_outlined,
-                            value: session.imageCount,
-                          ),
-                        if (session.thoughtCount > 0)
-                          _Count(
-                            icon: Icons.edit_note_rounded,
-                            value: session.thoughtCount,
-                          ),
-                        if (session.bookmarkCount > 0)
-                          _Count(
-                            icon: Icons.bookmark_border_rounded,
-                            value: session.bookmarkCount,
-                          ),
-                      ],
+                    SessionContentCounts(
+                      session: session,
+                      includeTranscript: true,
                     ),
                   ],
                 ],
@@ -99,7 +78,7 @@ class SessionSummaryCard extends StatelessWidget {
     final parts = <String>[
       session.title.isEmpty ? l10n.untitledRecording : session.title,
       sessionStatusLabel(session.status),
-      formatSessionDate(session.startedAt),
+      sessionDateLabel(session),
       l10n.duration856((formatDuration(session.durationMs)).toString()),
       if (session.transcriptCount > 0)
         l10n.transcriptEntries((session.transcriptCount).toString()),
@@ -129,15 +108,15 @@ class _StatusBadge extends StatelessWidget {
         status == SessionStatus.unknown;
     final active = status.isActive && !warning;
     final background = warning
-        ? ProductColors.amberSoft
+        ? context.productColors.tertiaryContainer
         : active
-        ? const Color(0xFFFBE5E0)
-        : ProductColors.forestSoft;
+        ? context.productColors.errorContainer
+        : context.productColors.primaryContainer;
     final foreground = warning
-        ? ProductColors.amber
+        ? context.productColors.tertiary
         : active
-        ? ProductColors.vermilion
-        : ProductColors.forest;
+        ? context.productColors.error
+        : context.productColors.primary;
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
       decoration: BoxDecoration(
@@ -152,31 +131,6 @@ class _StatusBadge extends StatelessWidget {
           fontWeight: FontWeight.w700,
         ),
       ),
-    );
-  }
-}
-
-class _Count extends StatelessWidget {
-  const _Count({required this.icon, required this.value});
-
-  final IconData icon;
-  final int value;
-
-  @override
-  Widget build(BuildContext context) {
-    context.strings; // Rebuild when the application language changes.
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Icon(icon, size: 16, color: ProductColors.mutedInk),
-        const SizedBox(width: 4),
-        Text(
-          '$value',
-          style: Theme.of(
-            context,
-          ).textTheme.bodySmall?.copyWith(color: ProductColors.mutedInk),
-        ),
-      ],
     );
   }
 }

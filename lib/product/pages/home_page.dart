@@ -1,40 +1,63 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:momentai/l10n/app_localization.dart';
 
+import '../../core/asr/bailian_settings.dart';
 import '../../core/models/local_model_manager.dart';
-import '../../core/models/local_model_manifest.dart';
+import '../../core/session/session_experience_gateway.dart';
 import '../../core/system/product_system_gateway.dart';
 import '../../domain/session/session_summary.dart';
 import '../../poc/poc_bridge.dart';
+import '../ai_services.dart';
 import '../app_coordinator.dart';
+import '../home_preferences.dart';
+import '../local_search.dart';
 import '../product_formatters.dart';
 import '../product_theme.dart';
-import '../widgets/session_summary_card.dart';
+import '../widgets/record_model_sheet.dart';
+import 'bailian_settings_page.dart';
+import 'records_page.dart';
 
 class ProductHomePage extends StatefulWidget {
   const ProductHomePage({
     super.key,
+    this.aiServices,
     required this.coordinator,
     required this.onOpenCapture,
-    required this.onOpenRecords,
+    this.onImport,
+    this.modelManager,
+    required this.onOpenStorage,
     required this.onOpenSession,
     required this.onOpenRecovery,
-    required this.onOpenSettings,
+    required this.onOpenPrivacy,
     required this.onOpenModels,
-    this.localModelManager,
+    required this.gateway,
+    required this.preferences,
+    required this.onOpenSearchHit,
+    required this.onAskAi,
+    required this.onShareSelection,
+    this.onSelectionModeChanged,
     this.active = true,
   });
 
+  final AiServices? aiServices;
   final AppCoordinator coordinator;
+  final LocalModelManager? modelManager;
   final VoidCallback onOpenCapture;
-  final VoidCallback onOpenRecords;
+  final VoidCallback? onImport;
+  final VoidCallback onOpenStorage;
   final ValueChanged<SessionSummary> onOpenSession;
   final ValueChanged<RecoveryCandidate> onOpenRecovery;
-  final VoidCallback onOpenSettings;
+  final VoidCallback onOpenPrivacy;
   final VoidCallback onOpenModels;
-  final LocalModelManager? localModelManager;
+  final SessionExperienceGateway gateway;
+  final HomePreferences preferences;
+  final void Function(SessionSummary, SearchNavigationTarget) onOpenSearchHit;
+  final bool Function(List<SessionSummary>) onAskAi;
+  final Future<void> Function(List<SessionSummary>) onShareSelection;
+  final ValueChanged<bool>? onSelectionModeChanged;
   final bool active;
 
   @override
@@ -42,178 +65,272 @@ class ProductHomePage extends StatefulWidget {
 }
 
 class _ProductHomePageState extends State<ProductHomePage> {
-  var _refinementDialogScheduled = false;
-  var _refinementDialogHandled = false;
-
-  AppCoordinator get coordinator => widget.coordinator;
-  VoidCallback get onOpenCapture => widget.onOpenCapture;
-  VoidCallback get onOpenRecords => widget.onOpenRecords;
-  ValueChanged<SessionSummary> get onOpenSession => widget.onOpenSession;
-  ValueChanged<RecoveryCandidate> get onOpenRecovery => widget.onOpenRecovery;
-  VoidCallback get onOpenSettings => widget.onOpenSettings;
-  VoidCallback get onOpenModels => widget.onOpenModels;
-  LocalModelManager? get localModelManager => widget.localModelManager;
-
-  @override
-  void didUpdateWidget(covariant ProductHomePage oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.localModelManager != widget.localModelManager) {
-      _refinementDialogScheduled = false;
-      _refinementDialogHandled = false;
-    }
-  }
+  bool _starting = false;
+  Object? _visibleStartError;
 
   @override
   Widget build(BuildContext context) {
-    context.strings; // Rebuild when the application language changes.
-    final animation = localModelManager == null
-        ? coordinator
-        : Listenable.merge([coordinator, localModelManager!]);
+    context.strings;
     return AnimatedBuilder(
-      animation: animation,
+      animation: widget.coordinator,
       builder: (context, _) {
-        if (coordinator.isLoading) {
+        if (widget.coordinator.isLoading) {
           return const Center(child: CircularProgressIndicator());
         }
-        final activeId = coordinator.capture.sessionId;
-        final recent = coordinator.sessions
-            .where((session) => session.sessionId != activeId)
-            .take(3)
-            .toList(growable: false);
-        final modelSnapshot = localModelManager?.snapshot;
-        final refinement = modelSnapshot?.stateFor(senseVoiceRefinementModelId);
-        final showRefinementSuggestion =
-            modelSnapshot?.shouldSuggestRefinementDownload == true &&
-            modelSnapshot?.hasOperation != true &&
-            !coordinator.hasActiveCapture &&
-            !coordinator.isBusy &&
-            coordinator.recoveryCandidates.isEmpty;
-        if (showRefinementSuggestion && refinement != null) {
-          _scheduleRefinementDialog();
-        }
-        return Column(
-          children: [
-            Expanded(
-              child: RefreshIndicator(
-                onRefresh: coordinator.refresh,
-                child: ListView(
-                  key: const PageStorageKey('product-home'),
-                  padding: const EdgeInsets.fromLTRB(20, 18, 20, 12),
-                  children: [
-                    const _BrandHeader(),
-                    const SizedBox(height: 10),
-                    Text(
-                      l10n.captureTheMomentAnIdeaHappens,
-                      style: TextStyle(
-                        color: ProductColors.mutedInk,
-                        height: 1.45,
-                      ),
-                    ),
-                    const SizedBox(height: 20),
-                    if (coordinator.error != null) ...[
-                      _ErrorBanner(
-                        onRetry: coordinator.refresh,
-                        onDismiss: coordinator.clearError,
-                      ),
-                      const SizedBox(height: 12),
-                    ],
-                    if (coordinator.recoveryCandidates.isNotEmpty) ...[
-                      _RecoveryCard(
-                        candidate: coordinator.recoveryCandidates.first,
-                        busy: coordinator.isBusy,
-                        additionalCount:
-                            coordinator.recoveryCandidates.length - 1,
-                        onRecover: () => onOpenRecovery(
-                          coordinator.recoveryCandidates.first,
-                        ),
-                      ),
-                      const SizedBox(height: 12),
-                    ],
-                    if (coordinator.hasActiveCapture) ...[
-                      _ActiveCaptureCard(snapshot: coordinator.capture),
-                      const SizedBox(height: 12),
-                    ],
-                    const SizedBox(height: 14),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            l10n.recentRecordings,
-                            style: Theme.of(context).textTheme.titleLarge
-                                ?.copyWith(fontWeight: FontWeight.w800),
-                          ),
-                        ),
-                        if (coordinator.sessions.length > recent.length)
-                          TextButton(
-                            onPressed: onOpenRecords,
-                            child: Text(l10n.viewAll),
-                          ),
-                      ],
-                    ),
-                    const SizedBox(height: 12),
-                    if (recent.isEmpty)
-                      const _EmptyRecent()
-                    else
-                      ...recent.expand(
-                        (session) => [
-                          SessionSummaryCard(
-                            session: session,
-                            onTap: () => onOpenSession(session),
-                          ),
-                          const SizedBox(height: 12),
-                        ],
-                      ),
-                  ],
-                ),
+        final recording = widget.coordinator.hasActiveCapture;
+        final recordLabel = widget.coordinator.capture.isUserPaused
+            ? l10n.returnToRecording
+            : recording
+            ? l10n.keepRecording
+            : l10n.startRecording;
+        final candidates = widget.coordinator.recoveryCandidates;
+        return ProductRecordsPage(
+          aiServices: widget.aiServices,
+          coordinator: widget.coordinator,
+          gateway: widget.gateway,
+          preferences: widget.preferences,
+          active: widget.active,
+          onOpenSession: widget.onOpenSession,
+          onOpenSearchHit: widget.onOpenSearchHit,
+          onAskAi: widget.onAskAi,
+          onShareSelection: widget.onShareSelection,
+          onSelectionModeChanged: widget.onSelectionModeChanged,
+          onImport: widget.onImport,
+          recordLabel: recordLabel,
+          recordIcon: recording
+              ? (widget.coordinator.capture.isUserPaused
+                    ? Icons.pause_rounded
+                    : Icons.graphic_eq_rounded)
+              : Icons.mic_rounded,
+          onRecord:
+              _starting ||
+                  widget.coordinator.isBusy ||
+                  widget.coordinator.requestingPermission
+              ? null
+              : recording
+              ? widget.onOpenCapture
+              : () => _beginRecording(context),
+          notices: [
+            if (widget.coordinator.error != null &&
+                widget.coordinator.error is! ProductPermissionException)
+              _ErrorBanner(
+                onRetry: widget.coordinator.refresh,
+                onDismiss: widget.coordinator.clearError,
               ),
-            ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(20, 8, 20, 18),
-              child: Align(
-                alignment: AlignmentDirectional.centerEnd,
-                child: FloatingActionButton.extended(
-                  key: const Key('product-primary-action'),
-                  heroTag: 'product-home-record',
-                  backgroundColor: ProductColors.forest,
-                  foregroundColor: Colors.white,
-                  onPressed:
-                      coordinator.isBusy || coordinator.requestingPermission
-                      ? null
-                      : coordinator.hasActiveCapture
-                      ? onOpenCapture
-                      : () => _beginRecording(context),
-                  icon: Icon(
-                    coordinator.hasActiveCapture
-                        ? Icons.arrow_forward_rounded
-                        : Icons.mic_rounded,
-                  ),
-                  label: Text(
-                    coordinator.capture.isUserPaused
-                        ? l10n.returnToRecording
-                        : coordinator.hasActiveCapture
-                        ? l10n.keepRecording
-                        : l10n.startRecording,
-                  ),
-                ),
+            if (!recording && candidates.isNotEmpty)
+              _RecoveryCard(
+                candidate: candidates.first,
+                busy: widget.coordinator.isBusy,
+                additionalCount: candidates.length - 1,
+                onRecover: () => _chooseRecovery(context, candidates),
               ),
-            ),
+            if (recording)
+              _ActiveCaptureCard(
+                snapshot: widget.coordinator.capture,
+                onTap: widget.onOpenCapture,
+              ),
           ],
         );
       },
     );
   }
 
+  Future<void> _chooseRecovery(
+    BuildContext context,
+    List<RecoveryCandidate> candidates,
+  ) async {
+    if (candidates.length == 1) {
+      widget.onOpenRecovery(candidates.first);
+      return;
+    }
+    final selected = await showModalBottomSheet<RecoveryCandidate>(
+      context: context,
+      showDragHandle: true,
+      isScrollControlled: true,
+      builder: (context) => SafeArea(
+        child: ListView(
+          shrinkWrap: true,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 0, 20, 10),
+              child: Text(
+                l10n.unfinishedRecordingFound,
+                style: Theme.of(context).textTheme.titleMedium,
+              ),
+            ),
+            for (final draft in candidates)
+              ListTile(
+                title: Text(
+                  draft.title.isEmpty ? l10n.untitledRecording : draft.title,
+                ),
+                subtitle: Text(
+                  [
+                    if (draft.startedAt != null)
+                      formatSessionDate(draft.startedAt!),
+                    formatDuration(draft.committedMs),
+                  ].join(' · '),
+                ),
+                onTap: () => Navigator.pop(context, draft),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (context.mounted && selected != null) widget.onOpenRecovery(selected);
+  }
+
+  bool get _canStartHere =>
+      mounted && widget.active && ModalRoute.of(context)?.isCurrent != false;
+
   Future<void> _beginRecording(BuildContext context) async {
-    if (!coordinator.storage.canStartRecording) {
-      final openRecords = await showDialog<bool>(
+    if (_starting) return;
+    // A persistent permission action must not follow a successful retry
+    // onto the live recording screen. Leave other notifications alone.
+    if (_visibleStartError != null) {
+      _visibleStartError = null;
+      ScaffoldMessenger.of(context).removeCurrentSnackBar();
+    }
+    setState(() => _starting = true);
+    try {
+      await _chooseRecordingMode(context);
+    } finally {
+      if (mounted) setState(() => _starting = false);
+    }
+  }
+
+  Future<bool?> _confirmCloud(
+    BuildContext context,
+    BailianConnection? target, {
+    required bool allowLocal,
+  }) async {
+    final info = target == null
+        ? null
+        : BailianEndpointInfo.parse(target.endpoint.toString());
+    final settings = widget.coordinator.bailian?.settings;
+    final owner = settings?.accounts
+        .where((a) => a.id == target?.serviceId)
+        .firstOrNull;
+    final accountName = owner == null
+        ? target?.serviceName
+        : settings!.accountLabel(owner);
+    var remember = false;
+    final choice = await showDialog<bool>(
+      context: context,
+      builder: (context) {
+        final s = context.strings;
+        final muted = Theme.of(context).textTheme.bodySmall?.copyWith(
+          color: context.productColors.onSurfaceVariant,
+        );
+        return AlertDialog(
+          scrollable: true,
+          insetPadding: const EdgeInsets.all(ProductMetrics.gutter),
+          title: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  target == null
+                      ? s.liveSpeechDefault
+                      : s.confirmBailianRecording,
+                ),
+              ),
+              IconButton(
+                onPressed: () => Navigator.pop(context),
+                tooltip: s.close,
+                icon: const Icon(Icons.close_rounded),
+              ),
+            ],
+          ),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (target == null)
+                Text(s.speechStorageError)
+              else ...[
+                Text(s.speechCloudScope),
+                const SizedBox(height: ProductMetrics.itemGap),
+                if (accountName != null &&
+                    accountName.isNotEmpty &&
+                    accountName != target.endpoint.host)
+                  Text(accountName, style: muted),
+                Text(
+                  bailianModelLabel(target.modelId, s, alias: target.alias),
+                  style: Theme.of(context).textTheme.titleMedium,
+                ),
+                Text(target.modelId, style: muted),
+                if (info != null)
+                  Text(bailianAddressLabel(info, s), style: muted),
+                Text(
+                  target.endpoint.host.replaceAll('.', '.\u200b'),
+                  semanticsLabel: target.endpoint.host,
+                  style: muted,
+                ),
+                if (allowLocal && !target.temporarySelection)
+                  StatefulBuilder(
+                    builder: (context, update) => CheckboxListTile(
+                      contentPadding: EdgeInsets.zero,
+                      controlAffinity: ListTileControlAffinity.leading,
+                      title: Text(s.speechRememberConsent),
+                      value: remember,
+                      onChanged: (value) =>
+                          update(() => remember = value == true),
+                    ),
+                  ),
+              ],
+            ],
+          ),
+          actions: [
+            SizedBox(
+              width: double.maxFinite,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if (target != null)
+                    FilledButton(
+                      onPressed: () => Navigator.pop(context, true),
+                      child: Text(s.recordConfirmCloudStart),
+                    ),
+                  if (allowLocal)
+                    TextButton(
+                      onPressed: () => Navigator.pop(context, false),
+                      child: Text(s.localRecordOption),
+                    ),
+                ],
+              ),
+            ),
+          ],
+        );
+      },
+    );
+    if (choice == true && remember && target != null && settings != null) {
+      try {
+        await settings.rememberRecordingConsent(target);
+      } on BailianConfirmationChanged {
+        rethrow;
+      } catch (_) {
+        if (context.mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text(context.strings.speechReminderSaveFailed)),
+          );
+        }
+      }
+    }
+    return choice;
+  }
+
+  Future<void> _chooseRecordingMode(BuildContext context) async {
+    if (!widget.coordinator.storage.canStartRecording) {
+      final openStorage = await showDialog<bool>(
         context: context,
         builder: (context) => AlertDialog(
           title: Text(l10n.notEnoughStorageToStart),
           content: Text(
             l10n.thisDeviceHasFreeAtLeastIs(
-              (formatBytes(coordinator.storage.availableBytes)).toString(),
               (formatBytes(
-                coordinator.storage.minimumRequiredBytes,
+                widget.coordinator.storage.availableBytes,
+              )).toString(),
+              (formatBytes(
+                widget.coordinator.storage.minimumRequiredBytes,
               )).toString(),
             ),
           ),
@@ -224,275 +341,258 @@ class _ProductHomePageState extends State<ProductHomePage> {
             ),
             FilledButton(
               onPressed: () => Navigator.pop(context, true),
-              child: Text(l10n.viewRecordings),
+              child: Text(l10n.storageManagement),
             ),
           ],
         ),
       );
-      if (openRecords == true) onOpenRecords();
+      if (context.mounted && openStorage == true) widget.onOpenStorage();
       return;
     }
 
     try {
-      await coordinator.startRecording(defaultSessionTitle(DateTime.now()));
-      if (context.mounted && coordinator.hasActiveCapture) onOpenCapture();
+      final speech = widget.coordinator.bailian?.settings;
+      BailianConnection? confirmed;
+      if (speech != null && (speech.enabled || speech.loadFailed)) {
+        final target = speech.loadFailed ? null : speech.connection;
+        final choice = target != null && speech.hasRememberedConsent
+            ? true
+            : await _confirmCloud(context, target, allowLocal: true);
+        if (choice == null || !context.mounted || !_canStartHere) return;
+        if (choice) confirmed = target;
+      }
+      var recordingOnly = false;
+      final manager = widget.modelManager;
+      if (confirmed == null && manager != null) {
+        final missing = await manager.missingSelectedRealtimeModel();
+        if (!_canStartHere || !context.mounted) return;
+        if (widget.coordinator.isModelOperationActive) {
+          throw StateError(l10n.aLocalModelTaskIsRunningWait);
+        }
+        if (missing != null) {
+          final choice = await showModalBottomSheet<MissingModelRecordingChoice>(
+            context: context,
+            isScrollControlled: true,
+            useSafeArea: true,
+            showDragHandle: true,
+            builder: (_) => RecordModelSheet(
+              manager: manager,
+              model: missing,
+              speech: speech,
+              confirmBailian: speech == null
+                  ? null
+                  : (sheet) async {
+                      var target = speech.loadFailed ? null : speech.connection;
+                      if (target == null) {
+                        await Navigator.of(sheet).push(
+                          MaterialPageRoute<void>(
+                            builder: (_) => BailianSettingsPage(
+                              settings: speech,
+                              connectionOnly: true,
+                            ),
+                          ),
+                        );
+                        return false;
+                      }
+                      final choices = [
+                        for (final account in speech.accounts)
+                          for (final model in account.models)
+                            (
+                              account.target(model, temporary: true),
+                              speech.accountLabel(account),
+                            ),
+                      ];
+                      if (choices.length > 1) {
+                        target = await showModalBottomSheet<BailianConnection>(
+                          context: sheet,
+                          showDragHandle: true,
+                          useSafeArea: true,
+                          builder: (picker) => ListView(
+                            shrinkWrap: true,
+                            children: [
+                              for (final (c, label) in choices)
+                                ListTile(
+                                  key: ValueKey(
+                                    'temporary-${c.serviceId}-${c.profileId}',
+                                  ),
+                                  title: Text(
+                                    bailianModelLabel(
+                                      c.modelId,
+                                      l10n,
+                                      alias: c.alias,
+                                    ),
+                                  ),
+                                  subtitle: Text(
+                                    [
+                                      bailianModelHint(c.modelId, l10n),
+                                      if (label != c.endpoint.host) label,
+                                      c.endpoint.host,
+                                    ].join(' · '),
+                                  ),
+                                  onTap: () => Navigator.pop(picker, c),
+                                ),
+                            ],
+                          ),
+                        );
+                        if (target == null || !sheet.mounted) return false;
+                      }
+                      if (await _confirmCloud(
+                            sheet,
+                            target,
+                            allowLocal: false,
+                          ) !=
+                          true) {
+                        return false;
+                      }
+                      confirmed = target;
+                      return true;
+                    },
+            ),
+          );
+          if (choice == null || !_canStartHere) return;
+          recordingOnly = choice == MissingModelRecordingChoice.audioOnly;
+          if (choice == MissingModelRecordingChoice.realtime &&
+              (manager.snapshot.activeRealtimeModelId != missing.manifest.id ||
+                  await manager.missingSelectedRealtimeModel() != null)) {
+            return;
+          }
+        }
+      }
+      if (!_canStartHere || widget.coordinator.hasActiveCapture) return;
+      await widget.coordinator.startRecording(
+        defaultSessionTitle(DateTime.now()),
+        confirmedConnection: confirmed,
+        recordingOnly: recordingOnly,
+      );
+      if (_canStartHere && widget.coordinator.hasActiveCapture) {
+        widget.onOpenCapture();
+      }
     } catch (error) {
       if (!context.mounted) return;
-      final modelBusy = coordinator.isModelOperationActive;
+      final modelBusy = widget.coordinator.isModelOperationActive;
       final permissionError = error is ProductPermissionException
           ? error
           : null;
-      ScaffoldMessenger.of(context).showSnackBar(
+      final notice = Object();
+      final controller = ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
+          onVisible: () => _visibleStartError = notice,
+          persist: false,
           behavior: SnackBarBehavior.floating,
           margin: const EdgeInsets.fromLTRB(16, 0, 16, 96),
           content: Text(
             modelBusy
                 ? l10n.aModelIsDownloadingVerifyingInstallingOr748
+                : error is BailianConfirmationChanged
+                ? l10n.recordBailianTargetChanged
                 : permissionError?.message ??
-                      (error is UnsupportedError
-                          ? l10n.recordingIsNotSupportedOnThisDevice
-                          : l10n.couldNotStartRecordingTryAgainShortly),
+                      switch (error) {
+                        UnsupportedError() =>
+                          l10n.recordingIsNotSupportedOnThisDevice,
+                        PlatformException(details: 'audio_input_unavailable') =>
+                          l10n.recordAudioInputUnavailable,
+                        _ => l10n.couldNotStartRecordingTryAgainShortly,
+                      },
           ),
           action: modelBusy
-              ? SnackBarAction(label: l10n.viewModels, onPressed: onOpenModels)
+              ? SnackBarAction(
+                  label: l10n.viewModels,
+                  onPressed: widget.onOpenModels,
+                )
               : permissionError != null
               ? SnackBarAction(
                   label: l10n.viewPermissions,
-                  onPressed: onOpenSettings,
+                  onPressed: widget.onOpenPrivacy,
                 )
               : null,
         ),
       );
-    }
-  }
-
-  Future<void> _dismissRefinementSuggestion(
-    BuildContext context,
-    LocalModelManager manager,
-  ) async {
-    try {
-      await manager.dismissRefinementSuggestion();
-    } catch (_) {
-      if (!context.mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(l10n.couldNotSaveTheReminderPreferenceTry)),
+      unawaited(
+        controller.closed.then((_) {
+          if (identical(_visibleStartError, notice)) _visibleStartError = null;
+        }),
       );
     }
-  }
-
-  void _scheduleRefinementDialog() {
-    if (_refinementDialogScheduled || _refinementDialogHandled) return;
-    _refinementDialogScheduled = true;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _refinementDialogScheduled = false;
-      if (!mounted || _refinementDialogHandled) return;
-      final manager = localModelManager;
-      final currentSnapshot = manager?.snapshot;
-      final currentRefinement = currentSnapshot?.stateFor(
-        senseVoiceRefinementModelId,
-      );
-      final canShow =
-          widget.active &&
-          ModalRoute.of(context)?.isCurrent == true &&
-          !coordinator.isLoading &&
-          !coordinator.isBusy &&
-          !coordinator.hasActiveCapture &&
-          coordinator.recoveryCandidates.isEmpty &&
-          currentSnapshot?.shouldSuggestRefinementDownload == true &&
-          currentSnapshot?.hasOperation != true &&
-          currentRefinement != null;
-      if (!canShow) return;
-      _refinementDialogHandled = true;
-      unawaited(_showRefinementDialog(currentRefinement));
-    });
-  }
-
-  Future<void> _showRefinementDialog(LocalModelInstallState refinement) async {
-    final continuing = refinement.downloadedBytes > 0;
-    final result = await showDialog<_RefinementDialogAction>(
-      context: context,
-      barrierDismissible: false,
-      builder: (dialogContext) => AlertDialog(
-        key: const Key('refinement-model-suggestion-dialog'),
-        icon: const Icon(
-          Icons.auto_awesome_rounded,
-          color: ProductColors.forest,
-        ),
-        title: Text(
-          continuing
-              ? l10n.continueInstallingRefinement
-              : l10n.installTranscriptRefinement,
-        ),
-        content: Text(
-          continuing
-              ? l10n.downloadProgressSavedContinueInstallingMultilingualRefinement(
-                  (formatBytes(refinement.downloadedBytes)).toString(),
-                )
-              : l10n.installMultilingualRefinementToAddPunctuationAnd(
-                  (formatBytes(refinement.totalBytes)).toString(),
-                ),
-        ),
-        actions: [
-          TextButton(
-            key: const Key('dismiss-refinement-suggestion'),
-            onPressed: () =>
-                Navigator.pop(dialogContext, _RefinementDialogAction.later),
-            child: Text(l10n.later),
-          ),
-          FilledButton(
-            key: const Key('open-refinement-model'),
-            onPressed: () => Navigator.pop(
-              dialogContext,
-              _RefinementDialogAction.openModels,
-            ),
-            child: Text(continuing ? l10n.resumeDownload : l10n.viewModels),
-          ),
-        ],
-      ),
-    );
-    if (!mounted) return;
-    switch (result) {
-      case _RefinementDialogAction.later:
-        final manager = localModelManager;
-        if (manager != null) {
-          await _dismissRefinementSuggestion(context, manager);
-        }
-        break;
-      case _RefinementDialogAction.openModels:
-        onOpenModels();
-        break;
-      case null:
-        break;
-    }
-  }
-}
-
-enum _RefinementDialogAction { later, openModels }
-
-class _BrandHeader extends StatelessWidget {
-  const _BrandHeader();
-
-  @override
-  Widget build(BuildContext context) {
-    context.strings;
-    return Wrap(
-      spacing: 16,
-      runSpacing: 10,
-      crossAxisAlignment: WrapCrossAlignment.center,
-      children: [
-        Text(
-          l10n.momentai,
-          style: Theme.of(context).textTheme.headlineMedium?.copyWith(
-            color: ProductColors.ink,
-            fontWeight: FontWeight.w900,
-            letterSpacing: 2,
-          ),
-        ),
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
-          decoration: BoxDecoration(
-            color: ProductColors.forestSoft,
-            borderRadius: BorderRadius.circular(999),
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              const Icon(
-                Icons.lock_outline_rounded,
-                size: 15,
-                color: ProductColors.forest,
-              ),
-              const SizedBox(width: 5),
-              Flexible(
-                child: Text(
-                  l10n.localMode,
-                  style: const TextStyle(
-                    color: ProductColors.forest,
-                    fontSize: 12,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
-      ],
-    );
   }
 }
 
 class _ActiveCaptureCard extends StatelessWidget {
-  const _ActiveCaptureCard({required this.snapshot});
+  const _ActiveCaptureCard({required this.snapshot, required this.onTap});
 
   final PoCSnapshot snapshot;
+  final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
-    context.strings; // Rebuild when the application language changes.
+    final strings = context.strings;
+    final colors = context.productColors;
     final interrupted = snapshot.state == 'interrupted';
-    final paused = snapshot.state == 'paused';
-    return Card(
+    final status = switch (snapshot.state) {
+      'recording' => strings.recording519,
+      'paused' => strings.recordingPaused,
+      'interrupted' => strings.recordingInterrupted,
+      _ => sessionStatusLabel(SessionStatus.fromWireValue(snapshot.state)),
+    };
+    final icon = interrupted
+        ? Icons.warning_amber_rounded
+        : snapshot.isUserPaused
+        ? Icons.pause_circle_outline_rounded
+        : Icons.fiber_manual_record;
+    return Material(
       color: interrupted
-          ? ProductColors.amberSoft
-          : paused
-          ? ProductColors.forestSoft
-          : ProductColors.surface,
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Wrap(
-              spacing: 8,
-              runSpacing: 6,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-                Icon(
-                  interrupted
-                      ? Icons.warning_amber_rounded
-                      : paused
-                      ? Icons.pause_circle_outline_rounded
-                      : Icons.fiber_manual_record,
-                  size: 18,
-                  color: interrupted
-                      ? ProductColors.amber
-                      : paused
-                      ? ProductColors.forest
-                      : ProductColors.vermilion,
-                ),
-                Text(
-                  interrupted
-                      ? l10n.recordingInterrupted
-                      : paused
-                      ? l10n.recordingPaused
-                      : l10n.recording519,
-                  style: const TextStyle(fontWeight: FontWeight.w800),
-                ),
-                Text(
-                  formatDuration(snapshot.capturedMs),
-                  style: const TextStyle(
-                    fontFeatures: [FontFeature.tabularFigures()],
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 10),
-            Text(
-              paused
-                  ? l10n.audioPositionMicrophoneStopped(
-                      (formatDuration(snapshot.committedMs)).toString(),
-                    )
-                  : l10n.safelySavedThroughAboutMsBehind(
-                      (formatDuration(snapshot.committedMs)).toString(),
-                      (snapshot.rpoMs).toString(),
-                    ),
-              style: TextStyle(
-                color: interrupted ? ProductColors.amber : ProductColors.forest,
-                fontWeight: FontWeight.w600,
+          ? colors.tertiaryContainer
+          : colors.surfaceContainerLow,
+      borderRadius: BorderRadius.circular(ProductMetrics.controlRadius),
+      child: InkWell(
+        key: const Key('home-active-recording'),
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(ProductMetrics.controlRadius),
+        child: Container(
+          constraints: const BoxConstraints(
+            minHeight: ProductMetrics.touchTarget,
+          ),
+          padding: const EdgeInsets.symmetric(
+            horizontal: ProductMetrics.gutter,
+            vertical: ProductMetrics.itemGap,
+          ),
+          child: Row(
+            children: [
+              Icon(
+                icon,
+                size: ProductMetrics.iconSmall,
+                color: interrupted
+                    ? colors.tertiary
+                    : snapshot.isUserPaused
+                    ? colors.primary
+                    : colors.error,
               ),
-            ),
-          ],
+              const SizedBox(width: ProductMetrics.inlineGap),
+              Expanded(
+                child: Wrap(
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  spacing: ProductMetrics.itemGap,
+                  children: [
+                    Text(
+                      status,
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
+                    Text(
+                      formatDuration(snapshot.capturedMs),
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: colors.onSurfaceVariant,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Icon(
+                Icons.chevron_right_rounded,
+                size: ProductMetrics.icon,
+                color: colors.onSurfaceVariant,
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -516,12 +616,12 @@ class _RecoveryCard extends StatelessWidget {
   Widget build(BuildContext context) {
     context.strings; // Rebuild when the application language changes.
     return Card(
-      color: ProductColors.amberSoft,
+      color: context.productColors.tertiaryContainer,
       child: Padding(
         padding: const EdgeInsets.all(16),
         child: Row(
           children: [
-            const Icon(Icons.restore_rounded, color: ProductColors.amber),
+            Icon(Icons.restore_rounded, color: context.productColors.tertiary),
             const SizedBox(width: 12),
             Expanded(
               child: Column(
@@ -529,7 +629,7 @@ class _RecoveryCard extends StatelessWidget {
                 children: [
                   Text(
                     l10n.unfinishedRecordingFound,
-                    style: TextStyle(fontWeight: FontWeight.w800),
+                    style: context.productSectionTitle,
                   ),
                   const SizedBox(height: 3),
                   Text(
@@ -565,13 +665,16 @@ class _ErrorBanner extends StatelessWidget {
   Widget build(BuildContext context) {
     context.strings; // Rebuild when the application language changes.
     return Material(
-      color: ProductColors.amberSoft,
+      color: context.productColors.tertiaryContainer,
       borderRadius: BorderRadius.circular(16),
       child: Padding(
         padding: const EdgeInsets.fromLTRB(14, 10, 6, 10),
         child: Row(
           children: [
-            const Icon(Icons.sync_problem_rounded, color: ProductColors.amber),
+            Icon(
+              Icons.sync_problem_rounded,
+              color: context.productColors.tertiary,
+            ),
             const SizedBox(width: 10),
             Expanded(child: Text(l10n.someLocalDataCouldNotBeRead)),
             TextButton(onPressed: onRetry, child: Text(l10n.retry)),
@@ -580,38 +683,6 @@ class _ErrorBanner extends StatelessWidget {
               icon: const Icon(Icons.close),
               tooltip: l10n.close,
             ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _EmptyRecent extends StatelessWidget {
-  const _EmptyRecent();
-
-  @override
-  Widget build(BuildContext context) {
-    context.strings; // Rebuild when the application language changes.
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 28),
-        child: Column(
-          children: [
-            const Icon(
-              Icons.graphic_eq_rounded,
-              size: 34,
-              color: ProductColors.forest,
-            ),
-            const SizedBox(height: 12),
-            Text(
-              l10n.noRecordingsYet,
-              style: Theme.of(
-                context,
-              ).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w800),
-            ),
-            const SizedBox(height: 5),
-            Text(l10n.yourFirstCompletedRecordingWillAppearHere),
           ],
         ),
       ),

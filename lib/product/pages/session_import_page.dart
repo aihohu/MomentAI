@@ -23,6 +23,14 @@ class _SessionImportPageState extends State<SessionImportPage> {
   bool _committing = false;
   bool _finished = false;
 
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _choose();
+    });
+  }
+
   Future<void> _choose() async {
     if (_busy) return;
     setState(() {
@@ -98,13 +106,6 @@ class _SessionImportPageState extends State<SessionImportPage> {
             key: const Key('session-import-scroll'),
             padding: const EdgeInsets.all(20),
             children: [
-              Text(l10n.chooseAMomentAIExportFromFilesIt),
-              const SizedBox(height: 12),
-              Text(
-                l10n.thisVersionSupportsOriginalUncompressedZipStore,
-                style: TextStyle(color: ProductColors.mutedInk, height: 1.5),
-              ),
-              const SizedBox(height: 20),
               if (_busy) ...[
                 const Center(child: CircularProgressIndicator()),
                 const SizedBox(height: 12),
@@ -137,11 +138,28 @@ class _SessionImportPageState extends State<SessionImportPage> {
                             preview.title,
                             style: Theme.of(context).textTheme.titleLarge,
                           ),
-                          const SizedBox(height: 8),
+                          if (preview.conflict)
+                            _ImportNotice(
+                              icon: Icons.copy_outlined,
+                              message: l10n.aRecordingWithThisIdAlreadyExists,
+                            ),
+                          if (preview.hasConfirmedGaps)
+                            _ImportNotice(
+                              icon: Icons.volume_off_outlined,
+                              message:
+                                  l10n.theOriginalRecordingHasConfirmedGapsThe,
+                            ),
+                          const SizedBox(height: ProductMetrics.itemGap),
                           Text(
                             l10n.startedEnded(
-                              (preview.startedAt).toString(),
-                              (preview.stoppedAt).toString(),
+                              formatSessionDate(
+                                preview.startedAt,
+                                includeYear: true,
+                              ),
+                              formatSessionDate(
+                                preview.stoppedAt,
+                                includeYear: true,
+                              ),
                             ),
                           ),
                           Text(
@@ -157,39 +175,29 @@ class _SessionImportPageState extends State<SessionImportPage> {
                               (preview.timelineItemCount).toString(),
                             ),
                           ),
-                          const SizedBox(height: 8),
-                          SelectableText(
-                            l10n.sourceId((preview.sessionId).toString()),
-                            style: const TextStyle(fontSize: 12),
+                          ExpansionTile(
+                            key: const Key('session-import-source'),
+                            tilePadding: EdgeInsets.zero,
+                            shape: const Border(),
+                            collapsedShape: const Border(),
+                            title: Text(
+                              l10n.archiveSource,
+                              style: Theme.of(context).textTheme.bodyMedium,
+                            ),
+                            expandedAlignment: AlignmentDirectional.centerStart,
+                            children: [
+                              SelectableText(
+                                l10n.sourceId(preview.sessionId),
+                                style: Theme.of(context).textTheme.bodySmall,
+                              ),
+                            ],
                           ),
                         ],
                       ),
                     ),
                   ),
-                  if (preview.hasConfirmedGaps)
-                    Padding(
-                      padding: EdgeInsets.symmetric(vertical: 12),
-                      child: Text(
-                        l10n.theOriginalRecordingHasConfirmedGapsThe,
-                        style: TextStyle(
-                          color: ProductColors.vermilion,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-                    ),
                   const SizedBox(height: 12),
                   Text(l10n.importPreservesAudioOriginalRefinedTextAnd),
-                  if (preview.conflict)
-                    Padding(
-                      padding: EdgeInsets.symmetric(vertical: 12),
-                      child: Text(
-                        l10n.aRecordingWithThisIdAlreadyExists,
-                        style: TextStyle(
-                          color: ProductColors.amber,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-                    ),
                   const SizedBox(height: 16),
                   FilledButton.icon(
                     key: const Key('confirm-session-import'),
@@ -213,12 +221,42 @@ class _SessionImportPageState extends State<SessionImportPage> {
                   padding: const EdgeInsets.only(top: 16),
                   child: Text(
                     sessionTransferError(_error!),
-                    style: const TextStyle(color: ProductColors.vermilion),
+                    style: TextStyle(color: context.productColors.error),
                   ),
                 ),
             ],
           ),
         ),
+      ),
+    );
+  }
+}
+
+class _ImportNotice extends StatelessWidget {
+  const _ImportNotice({required this.icon, required this.message});
+
+  final IconData icon;
+  final String message;
+
+  @override
+  Widget build(BuildContext context) {
+    final color = context.productColors.tertiary;
+    return Padding(
+      padding: const EdgeInsets.only(top: ProductMetrics.itemGap),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(icon, size: ProductMetrics.icon, color: color),
+          const SizedBox(width: ProductMetrics.inlineGap),
+          Expanded(
+            child: Text(
+              message,
+              style: Theme.of(
+                context,
+              ).textTheme.bodyMedium?.copyWith(color: color),
+            ),
+          ),
+        ],
       ),
     );
   }

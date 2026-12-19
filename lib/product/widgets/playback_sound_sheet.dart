@@ -86,6 +86,18 @@ class PlaybackSoundSheet extends StatelessWidget {
                       ),
                 child: Text(strings.playbackSoundReset),
               ),
+              if (controller.playback.isPrepared)
+                ListTile(
+                  key: const Key('product-playback-stop'),
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.stop_rounded),
+                  title: Text(strings.stopPlayback),
+                  enabled: !controller.playbackBusy,
+                  onTap: () {
+                    Navigator.pop(context);
+                    controller.stopPlayback();
+                  },
+                ),
             ],
           ),
         ),

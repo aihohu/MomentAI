@@ -1,6 +1,7 @@
 import 'package:momentai/l10n/app_localization.dart';
 import '../core/asr/full_text_refinement_service.dart';
 import '../domain/timeline/timeline_item.dart';
+import '../domain/timeline/transcription_gap.dart';
 import '../domain/transcript/refined_full_text.dart';
 
 enum TimelineTextPreference { refined, live }
@@ -77,7 +78,62 @@ TimelineDisplayProjection projectTimelineForDisplay({
   required List<TimelineItem> timeline,
   required FullTextRefinementSnapshot refinement,
   required TimelineTextPreference preference,
+  bool includePostSegments = false,
 }) {
+  final base = _projectBaseTimeline(
+    timeline.any((item) => item.isRoutineDeviceEvent)
+        ? timeline.where((item) => !item.isRoutineDeviceEvent).toList()
+        : timeline,
+    refinement,
+    preference,
+    includePostSegments,
+  );
+  if (!timeline.any((item) => item.type == filledGapEventType)) return base;
+  final index = TranscriptionGapIndex(timeline);
+  final fills = index.fills.values.expand((rows) => rows).toList()
+    ..sort((a, b) => a.sampleOffset.compareTo(b.sampleOffset));
+  final items = <TimelineDisplayItem>[];
+  int next = 0;
+  void addFillsBefore(int? offset) {
+    while (next < fills.length &&
+        (offset == null || fills[next].sampleOffset < offset)) {
+      final row = fills[next++];
+      items.add(
+        TimelineDisplayItem(
+          source: row,
+          displayText: row.text,
+          textLayer: TimelineTextLayer.refined,
+        ),
+      );
+    }
+  }
+
+  for (final entry in base.items) {
+    final row = entry.source;
+    addFillsBefore(row.sampleOffset);
+    if (row.type == filledGapEventType ||
+        (row.type == cloudGapEventType &&
+            index.fills.containsKey(transcriptionGapRange(row)))) {
+      continue;
+    }
+    items.add(entry);
+  }
+  addFillsBefore(null);
+  return TimelineDisplayProjection(
+    items: items,
+    availability: base.availability,
+    fallbackCount: base.fallbackCount,
+    canSelectRefined: base.canSelectRefined,
+    signature: '${base.signature}|fills:${index.fills.keys.join(",")}',
+  );
+}
+
+TimelineDisplayProjection _projectBaseTimeline(
+  List<TimelineItem> timeline,
+  FullTextRefinementSnapshot refinement,
+  TimelineTextPreference preference,
+  bool includePostSegments,
+) {
   final document = refinement.document;
   final baseSignature = <Object?>[
     refinement.status.name,
@@ -86,7 +142,7 @@ TimelineDisplayProjection projectTimelineForDisplay({
     document?.createdAt.toUtc().toIso8601String(),
   ].join('|');
 
-  if (refinement.status != FullTextRefinementStatus.ready || document == null) {
+  if (document == null) {
     final availability = switch (refinement.status) {
       FullTextRefinementStatus.processing =>
         TimelineDisplayAvailability.processing,
@@ -166,11 +222,43 @@ TimelineDisplayProjection projectTimelineForDisplay({
       })
       .toList(growable: false);
 
+  // A file imported without live captions still has timed ASR windows.
+  // These are reading/playback anchors, never original live transcript rows.
+  final showWindows =
+      includePostSegments && sources.isEmpty && document.segments.isNotEmpty;
+  final displayed = showWindows
+      ? [
+          ...items,
+          for (final (index, segment) in document.segments.indexed)
+            if (segment.startSample >= 0 &&
+                segment.endSample > segment.startSample &&
+                segment.endSample <= document.sourceAudioSamples &&
+                segment.text.trim().isNotEmpty)
+              TimelineDisplayItem(
+                source: TimelineItem.fromMap({
+                  'kind': 'transcript',
+                  'type': 'postTranscript',
+                  'segmentId': 'post-${segment.startSample}-$index',
+                  'sampleOffset': segment.startSample,
+                  'endSample': segment.endSample,
+                  'endMs': segment.endSample ~/ 16,
+                  'text': segment.text,
+                }),
+                displayText: segment.text,
+                textLayer: TimelineTextLayer.refined,
+              ),
+        ]
+      : items;
+  if (showWindows) {
+    displayed.sort(
+      (a, b) => a.source.sampleOffset.compareTo(b.source.sampleOffset),
+    );
+  }
   final availability = fallbackCount == 0
       ? TimelineDisplayAvailability.ready
       : TimelineDisplayAvailability.partial;
   return TimelineDisplayProjection(
-    items: items,
+    items: displayed,
     availability: availability,
     fallbackCount: fallbackCount,
     canSelectRefined: refinedCount > 0,
@@ -199,3 +287,64 @@ TimelineDisplayProjection _liveProjection(
   canSelectRefined: false,
   signature: signature,
 );
+
+/// Keep the saved continuous text byte-for-byte, inserting a local supplement
+/// before the next verifiable caption. If that caption was rewritten and its
+/// position cannot be established, place the supplement after the saved text.
+String continuousTextWithGapFills(
+  String original,
+  List<TimelineDisplayItem> rows,
+) {
+  final addAt = <int, List<String>>{};
+  final pending = <String>[];
+  var cursor = 0;
+  void insertBefore(int offset) {
+    if (pending.isEmpty) return;
+    final between = original.substring(cursor, offset);
+    final supplements = <String>[];
+    // Whole-recording refinement may already contain words for this interval.
+    var after = 0;
+    for (final text in pending) {
+      final match = between.indexOf(text, after);
+      if (match >= 0) {
+        after = match + text.length;
+      } else {
+        supplements.add(text);
+      }
+    }
+    if (supplements.isNotEmpty) (addAt[offset] ??= []).addAll(supplements);
+    pending.clear();
+  }
+
+  if (!rows.any((row) => row.source.type == gapTranscriptType)) return original;
+  for (final row in rows) {
+    if (!row.source.isTranscript) continue;
+    final text = row.displayText.trim();
+    if (text.isEmpty) continue;
+    if (row.source.type == gapTranscriptType) {
+      pending.add(text);
+      continue;
+    }
+    final offset = original.indexOf(text, cursor);
+    if (offset < 0) continue;
+    if (pending.isNotEmpty && original.indexOf(text, offset + 1) >= 0) continue;
+    insertBefore(offset);
+    cursor = offset + text.length;
+  }
+  insertBefore(original.length);
+  if (addAt.isEmpty) return original;
+  final result = StringBuffer();
+  var start = 0;
+  for (final entry in addAt.entries) {
+    result.write(original.substring(start, entry.key));
+    if (result.isNotEmpty &&
+        (entry.key < 2 || !original.startsWith('\n\n', entry.key - 2))) {
+      result.write('\n\n');
+    }
+    result.write(entry.value.join('\n\n'));
+    if (entry.key < original.length) result.write('\n\n');
+    start = entry.key;
+  }
+  result.write(original.substring(start));
+  return result.toString();
+}

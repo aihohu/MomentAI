@@ -8,6 +8,7 @@ import '../../core/models/local_model_manifest.dart';
 import '../app_coordinator.dart';
 import '../product_formatters.dart';
 import '../product_theme.dart';
+import '../widgets/settings_navigation_row.dart';
 
 class LocalTranscriptionModelsPage extends StatefulWidget {
   const LocalTranscriptionModelsPage({
@@ -46,8 +47,11 @@ class _LocalTranscriptionModelsPageState
     }
   }
 
-  Listenable _mergedListenable() =>
-      Listenable.merge([widget.coordinator, ?widget.manager]);
+  Listenable _mergedListenable() => Listenable.merge([
+    widget.coordinator,
+    ?widget.manager,
+    ?widget.coordinator.bailian?.settings,
+  ]);
 
   Future<void> _initialize() async {
     try {
@@ -66,17 +70,19 @@ class _LocalTranscriptionModelsPageState
       builder: (context, _) {
         final snapshot = manager?.snapshot;
         return Scaffold(
-          appBar: AppBar(title: Text(l10n.modelCenter)),
-          body: snapshot == null
-              ? _UnavailableCenter(
-                  recording: widget.coordinator.hasActiveCapture,
-                )
-              : !snapshot.initialized
-              ? _LoadingCenter(
-                  error: _initializationError,
-                  onRetry: _initialize,
-                )
-              : _buildContent(context, manager!, snapshot),
+          appBar: settingsAppBar(context, l10n.deviceSpeechModels),
+          body: SettingsBody(
+            child: snapshot == null
+                ? _UnavailableCenter(
+                    recording: widget.coordinator.hasActiveCapture,
+                  )
+                : !snapshot.initialized
+                ? _LoadingCenter(
+                    error: _initializationError,
+                    onRetry: _initialize,
+                  )
+                : _buildContent(context, manager!, snapshot),
+          ),
         );
       },
     );
@@ -87,6 +93,10 @@ class _LocalTranscriptionModelsPageState
     LocalModelManager manager,
     LocalModelManagerSnapshot snapshot,
   ) {
+    // The local manager keeps a selection even when Bailian is the default.
+    final speech = widget.coordinator.bailian?.settings;
+    final useLocalByDefault =
+        speech?.enabled != true && speech?.loadFailed != true;
     final active = snapshot.stateFor(snapshot.activeRealtimeModelId);
     final refinement = snapshot.stateFor(senseVoiceRefinementModelId);
     final speaker = snapshot.stateFor(speakerDiarizationModelId);
@@ -108,9 +118,10 @@ class _LocalTranscriptionModelsPageState
         : null;
     return ListView(
       key: const Key('local-models-page'),
-      padding: const EdgeInsets.fromLTRB(20, 8, 20, 32),
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
       children: [
-        _CurrentModelCard(state: active),
+        if (active != null && !active.installed)
+          _MissingSelection(state: active),
         if (widget.coordinator.hasActiveCapture) ...[
           const SizedBox(height: 12),
           const _RecordingGuard(),
@@ -119,36 +130,51 @@ class _LocalTranscriptionModelsPageState
           const SizedBox(height: 12),
           _StatusNotice(message: snapshot.globalMessage!),
         ],
-        const SizedBox(height: 26),
+        if (blockedReason != null && !widget.coordinator.hasActiveCapture)
+          Padding(
+            padding: const EdgeInsets.only(top: ProductMetrics.inlineGap),
+            child: _StatusNotice(message: blockedReason),
+          ),
+        if (blockedReason != null ||
+            snapshot.globalMessage != null ||
+            active != null && !active.installed)
+          const SizedBox(height: ProductMetrics.groupGap),
         _SectionHeader(
           title: l10n.liveTranscription,
-          subtitle: l10n.generateTextWhileRecordingSwitchBetweenInstalled,
+          subtitle: speech?.loadFailed == true
+              ? l10n.speechStorageError
+              : useLocalByDefault
+              ? l10n.generateTextWhileRecordingSwitchBetweenInstalled
+              : l10n.localModelsCloudHint,
         ),
         const SizedBox(height: 12),
-        for (var index = 0; index < realtime.length; index++) ...[
-          _ModelCard(
-            state: realtime[index],
-            protected: protected,
-            blockedReason: blockedReason,
-            onPrimary: () => _runPrimary(manager, realtime[index]),
-            onPause: () => manager.pause(realtime[index].manifest.id),
-            onVerify: () =>
-                _run(() => manager.verify(realtime[index].manifest.id)),
-            onRestart: () => _confirmRestart(manager, realtime[index]),
-            onRemove: () => _confirmRemove(manager, realtime[index]),
-            removalBlockedReason: realtime[index].manifest.bundled
-                ? l10n.theBuiltInLightweightModelCannotBe549
-                : realtime[index].manifest.id == snapshot.activeRealtimeModelId
-                ? l10n.currentlyInUseSwitchModelsFirst
-                : protected
-                ? l10n.waitForTheCurrentModelOperationTo
-                : null,
-          ),
-          if (index != realtime.length - 1) const SizedBox(height: 12),
-        ],
-        const SizedBox(height: 26),
+        SettingsGroup(
+          children: [
+            for (var index = 0; index < realtime.length; index++)
+              _ModelCard(
+                state: realtime[index],
+                useLocalByDefault: useLocalByDefault,
+                protected: protected,
+                onPrimary: () => _runPrimary(manager, realtime[index]),
+                onPause: () => manager.pause(realtime[index].manifest.id),
+                onVerify: () =>
+                    _run(() => manager.verify(realtime[index].manifest.id)),
+                onRestart: () => _confirmRestart(manager, realtime[index]),
+                onRemove: () => _confirmRemove(manager, realtime[index]),
+                removalBlockedReason: realtime[index].manifest.bundled
+                    ? l10n.theBuiltInLightweightModelCannotBe549
+                    : realtime[index].manifest.id ==
+                          snapshot.activeRealtimeModelId
+                    ? l10n.currentlyInUseSwitchModelsFirst
+                    : protected
+                    ? l10n.waitForTheCurrentModelOperationTo
+                    : null,
+              ),
+          ],
+        ),
+        const SizedBox(height: ProductMetrics.groupGap),
         _SectionHeader(
-          title: l10n.transcriptRefinement,
+          title: l10n.postAsrGroup,
           subtitle: l10n.afterRecordingAddPunctuationOrganizeParagraphsAnd,
         ),
         const SizedBox(height: 12),
@@ -156,7 +182,6 @@ class _LocalTranscriptionModelsPageState
           _ModelCard(
             state: refinement,
             protected: protected,
-            blockedReason: blockedReason,
             onPrimary: () => _runPrimary(manager, refinement),
             onPause: () => manager.pause(refinement.manifest.id),
             onVerify: () => _run(() => manager.verify(refinement.manifest.id)),
@@ -168,7 +193,7 @@ class _LocalTranscriptionModelsPageState
                 ? l10n.waitForTheCurrentModelOperationTo
                 : null,
           ),
-        const SizedBox(height: 26),
+        const SizedBox(height: ProductMetrics.groupGap),
         _SectionHeader(
           title: l10n.speakerAnalysis,
           subtitle: l10n.distinguishSpeakersInARecordingWithoutIdentifying,
@@ -178,7 +203,6 @@ class _LocalTranscriptionModelsPageState
           _ModelCard(
             state: speaker,
             protected: protected,
-            blockedReason: blockedReason,
             onPrimary: () => _runPrimary(manager, speaker),
             onPause: () => manager.pause(speaker.manifest.id),
             onVerify: () => _run(() => manager.verify(speaker.manifest.id)),
@@ -226,64 +250,49 @@ class _LocalTranscriptionModelsPageState
       context: context,
       isScrollControlled: true,
       showDragHandle: true,
-      builder: (context) => SafeArea(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.fromLTRB(22, 4, 22, 22),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
+      builder: (context) => SettingsSheetBody(
+        title: l10n.download(manifest.name),
+        children: [
+          const SizedBox(height: ProductMetrics.compactGap),
+          Text(
+            l10n.downloadSizeAboutInstalledSizeAboutUse(
+              (formatBytes(manifest.downloadByteCount)).toString(),
+              (formatBytes(manifest.installedByteCount)).toString(),
+            ),
+            style: const TextStyle(height: 1.5),
+          ),
+          const SizedBox(height: 10),
+          Text(
+            l10n.sourceVerificationExactSizeShaAndPer(
+              (sourceNames.isEmpty ? l10n.bundledAssets : sourceNames)
+                  .toString(),
+              (manifest.downloadArtifacts.isEmpty
+                      ? l10n.archive
+                      : l10n.downloadFile)
+                  .toString(),
+            ),
+            style: TextStyle(
+              color: context.productColors.onSurfaceVariant,
+              height: 1.5,
+            ),
+          ),
+          const SizedBox(height: 18),
+          OverflowBar(
+            alignment: MainAxisAlignment.end,
+            spacing: ProductMetrics.inlineGap,
             children: [
-              Text(
-                l10n.download((manifest.name).toString()),
-                style: Theme.of(
-                  context,
-                ).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w800),
+              TextButton(
+                onPressed: () => Navigator.pop(context, false),
+                child: Text(l10n.cancel),
               ),
-              const SizedBox(height: 10),
-              Text(
-                l10n.downloadSizeAboutInstalledSizeAboutUse(
-                  (formatBytes(manifest.downloadByteCount)).toString(),
-                  (formatBytes(manifest.installedByteCount)).toString(),
-                ),
-                style: const TextStyle(height: 1.5),
-              ),
-              const SizedBox(height: 10),
-              Text(
-                l10n.sourceVerificationExactSizeShaAndPer(
-                  (sourceNames.isEmpty ? l10n.bundledAssets : sourceNames)
-                      .toString(),
-                  (manifest.downloadArtifacts.isEmpty
-                          ? l10n.archive
-                          : l10n.downloadFile)
-                      .toString(),
-                ),
-                style: const TextStyle(
-                  color: ProductColors.mutedInk,
-                  height: 1.5,
-                ),
-              ),
-              const SizedBox(height: 18),
-              Row(
-                children: [
-                  Expanded(
-                    child: OutlinedButton(
-                      onPressed: () => Navigator.pop(context, false),
-                      child: Text(l10n.cancel),
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: FilledButton(
-                      key: Key('confirm-model-download-${manifest.id}'),
-                      onPressed: () => Navigator.pop(context, true),
-                      child: Text(l10n.startDownload),
-                    ),
-                  ),
-                ],
+              FilledButton(
+                key: Key('confirm-model-download-${manifest.id}'),
+                onPressed: () => Navigator.pop(context, true),
+                child: Text(l10n.startDownload),
               ),
             ],
           ),
-        ),
+        ],
       ),
     );
   }
@@ -304,6 +313,10 @@ class _LocalTranscriptionModelsPageState
           ),
           FilledButton(
             key: Key('confirm-model-remove-${state.manifest.id}'),
+            style: FilledButton.styleFrom(
+              backgroundColor: context.productColors.error,
+              foregroundColor: context.productColors.onError,
+            ),
             onPressed: () => Navigator.pop(context, true),
             child: Text(l10n.deleteModel),
           ),
@@ -385,7 +398,7 @@ class _LoadingCenter extends StatelessWidget {
     context.strings; // Rebuild when the application language changes.
     if (error == null) return const Center(child: CircularProgressIndicator());
     return Center(
-      child: Padding(
+      child: SingleChildScrollView(
         padding: const EdgeInsets.all(24),
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -400,61 +413,22 @@ class _LoadingCenter extends StatelessWidget {
   }
 }
 
-class _CurrentModelCard extends StatelessWidget {
-  const _CurrentModelCard({required this.state});
+class _MissingSelection extends StatelessWidget {
+  const _MissingSelection({required this.state});
 
-  final LocalModelInstallState? state;
+  final LocalModelInstallState state;
 
   @override
-  Widget build(BuildContext context) {
-    context.strings; // Rebuild when the application language changes.
-    final manifest = state?.manifest;
-    return Container(
-      key: const Key('current-local-model'),
-      padding: const EdgeInsets.all(20),
-      decoration: BoxDecoration(
-        color: ProductColors.forest,
-        borderRadius: BorderRadius.circular(22),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            l10n.currentLiveTranscriptionModel(
-              (manifest?.name ?? l10n.loading).toString(),
-            ),
-            style: Theme.of(context).textTheme.titleLarge?.copyWith(
-              color: Colors.white,
-              fontSize: 20,
-              fontWeight: FontWeight.w800,
-              height: 1.4,
-            ),
-          ),
-          const SizedBox(height: 8),
-          Text(
-            manifest?.description ?? l10n.checkingLocalModel,
-            style: const TextStyle(color: Color(0xFFDCE8E1), height: 1.4),
-          ),
-          const SizedBox(height: 14),
-          Row(
-            children: [
-              Icon(Icons.verified_rounded, color: Colors.white, size: 18),
-              SizedBox(width: 7),
-              Expanded(
-                child: Text(
-                  l10n.verifiedFullyOfflineFallsBackToThe,
-                  style: TextStyle(
-                    color: Colors.white,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
+  Widget build(BuildContext context) => ListTile(
+    key: const Key('current-local-model'),
+    contentPadding: EdgeInsets.zero,
+    leading: Icon(
+      Icons.info_outline_rounded,
+      color: context.productColors.tertiary,
+    ),
+    title: Text(l10n.currentLiveTranscriptionModel(state.manifest.name)),
+    subtitle: Text(l10n.localModelFilesUnavailable),
+  );
 }
 
 class _SectionHeader extends StatelessWidget {
@@ -467,16 +441,17 @@ class _SectionHeader extends StatelessWidget {
   Widget build(BuildContext context) => Column(
     crossAxisAlignment: CrossAxisAlignment.start,
     children: [
-      Text(
-        title,
-        style: Theme.of(
-          context,
-        ).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w800),
+      Semantics(
+        header: true,
+        child: Text(title, style: context.productSectionTitle),
       ),
-      const SizedBox(height: 5),
+      const SizedBox(height: ProductMetrics.compactGap),
       Text(
         subtitle,
-        style: const TextStyle(color: ProductColors.mutedInk, height: 1.45),
+        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+          color: context.productColors.onSurfaceVariant,
+          height: 1.45,
+        ),
       ),
     ],
   );
@@ -485,8 +460,8 @@ class _SectionHeader extends StatelessWidget {
 class _ModelCard extends StatelessWidget {
   const _ModelCard({
     required this.state,
+    this.useLocalByDefault = false,
     required this.protected,
-    required this.blockedReason,
     required this.onPrimary,
     required this.onPause,
     required this.onVerify,
@@ -496,8 +471,8 @@ class _ModelCard extends StatelessWidget {
   });
 
   final LocalModelInstallState state;
+  final bool useLocalByDefault;
   final bool protected;
-  final String? blockedReason;
   final VoidCallback onPrimary;
   final VoidCallback onPause;
   final VoidCallback onVerify;
@@ -515,63 +490,107 @@ class _ModelCard extends StatelessWidget {
         state.phase == LocalModelInstallPhase.installing ||
         state.phase == LocalModelInstallPhase.switching ||
         state.phase == LocalModelInstallPhase.removing;
-    return Card(
+    final localDefault = state.phase == LocalModelInstallPhase.active;
+    final inUse = localDefault && useLocalByDefault;
+    final canSetDefault =
+        state.installed &&
+        manifest.kind == LocalModelKind.realtime &&
+        !localDefault;
+    final size = formatBytes(
+      state.installed || manifest.bundled
+          ? manifest.installedByteCount
+          : manifest.downloadByteCount,
+    ).replaceAll(' ', '\u00a0');
+    final languages = manifest.languages.join(
+      l10n.localeName.startsWith('zh') ? '、' : ', ',
+    );
+    final sizeLabel = manifest.bundled ? l10n.builtIn(size) : size;
+    final secondary = Theme.of(context).textTheme.bodySmall?.copyWith(
+      color: context.productColors.onSurfaceVariant,
+    );
+    final action = TextButton(
+      key: Key('primary-model-${manifest.id}'),
+      onPressed: protected ? null : onPrimary,
+      style: TextButton.styleFrom(
+        minimumSize: const Size(
+          ProductMetrics.touchTarget,
+          ProductMetrics.touchTarget,
+        ),
+        foregroundColor: context.productColors.primary,
+        padding: const EdgeInsets.symmetric(horizontal: ProductMetrics.itemGap),
+      ),
+      child: Text(_primaryLabel(state), textAlign: TextAlign.center),
+    );
+    final inlineDownload =
+        !state.installed &&
+        !state.busy &&
+        state.downloadedBytes == 0 &&
+        MediaQuery.sizeOf(context).width >= 360 &&
+        MediaQuery.textScalerOf(context).scale(16) <= 20;
+    return Material(
       key: Key('local-model-${manifest.id}'),
+      color: context.productColors.surfaceContainerLow,
+      borderRadius: BorderRadius.circular(ProductMetrics.groupRadius),
       child: Padding(
-        padding: const EdgeInsets.all(17),
+        padding: const EdgeInsetsDirectional.fromSTEB(16, 12, 8, 12),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
+              crossAxisAlignment: CrossAxisAlignment.center,
               children: [
-                Container(
-                  width: 42,
-                  height: 42,
-                  decoration: BoxDecoration(
-                    color: ProductColors.forestSoft,
-                    borderRadius: BorderRadius.circular(13),
-                  ),
-                  child: Icon(switch (manifest.kind) {
-                    LocalModelKind.refinement => Icons.auto_awesome_rounded,
-                    LocalModelKind.speakerDiarization =>
-                      Icons.record_voice_over_rounded,
-                    LocalModelKind.realtime => Icons.graphic_eq_rounded,
-                  }, color: ProductColors.forest),
-                ),
-                const SizedBox(width: 12),
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
                         manifest.name,
-                        style: Theme.of(context).textTheme.titleMedium
-                            ?.copyWith(fontWeight: FontWeight.w800),
+                        style: Theme.of(context).textTheme.titleMedium,
                       ),
-                      if (manifest.technicalName != null) ...[
-                        const SizedBox(height: 3),
-                        Text(
-                          manifest.technicalName!,
-                          style: const TextStyle(
-                            color: ProductColors.forest,
-                            fontSize: 12,
-                            fontWeight: FontWeight.w700,
-                          ),
+                      const SizedBox(height: ProductMetrics.compactGap),
+                      if (manifest.technicalName case final name?)
+                        Text(name, style: secondary),
+                      Wrap(
+                        spacing: ProductMetrics.inlineGap,
+                        children: [
+                          Text(languages, style: secondary),
+                          Text(sizeLabel, style: secondary),
+                        ],
+                      ),
+                      if (state.installed) ...[
+                        const SizedBox(height: ProductMetrics.compactGap),
+                        Row(
+                          children: [
+                            if (inUse) ...[
+                              Icon(
+                                Icons.check_circle_outline_rounded,
+                                size: ProductMetrics.iconSmall,
+                                color: context.productColors.primary,
+                              ),
+                              const SizedBox(width: ProductMetrics.compactGap),
+                            ],
+                            Flexible(
+                              child: Text(
+                                inUse
+                                    ? l10n.inUse
+                                    : localDefault
+                                    ? l10n.onDeviceDefault
+                                    : l10n.installed,
+                                style: secondary?.copyWith(
+                                  color: inUse
+                                      ? context.productColors.primary
+                                      : null,
+                                ),
+                              ),
+                            ),
+                          ],
                         ),
                       ],
-                      const SizedBox(height: 5),
-                      Text(
-                        manifest.description,
-                        style: const TextStyle(
-                          color: ProductColors.mutedInk,
-                          height: 1.4,
-                        ),
-                      ),
                     ],
                   ),
                 ),
                 const SizedBox(width: 8),
+                if (inlineDownload) action,
                 if (state.installed)
                   PopupMenuButton<String>(
                     key: Key('model-actions-${manifest.id}'),
@@ -605,24 +624,6 @@ class _ModelCard extends StatelessWidget {
                   ),
               ],
             ),
-            const SizedBox(height: 13),
-            Wrap(
-              spacing: 7,
-              runSpacing: 7,
-              children: [
-                _ModelTag(
-                  label: manifest.bundled
-                      ? l10n.builtIn(
-                          (formatBytes(manifest.installedByteCount)).toString(),
-                        )
-                      : l10n.download(
-                          (formatBytes(manifest.downloadByteCount)).toString(),
-                        ),
-                ),
-                _ModelTag(label: manifest.qualityLabel),
-                _ModelTag(label: manifest.languages.join(' / ')),
-              ],
-            ),
             if (downloading ||
                 state.downloadedBytes > 0 && !state.installed) ...[
               const SizedBox(height: 14),
@@ -632,8 +633,8 @@ class _ModelCard extends StatelessWidget {
               const SizedBox(height: 6),
               Text(
                 '${formatBytes(state.downloadedBytes)} / ${formatBytes(state.totalBytes)}',
-                style: const TextStyle(
-                  color: ProductColors.mutedInk,
+                style: TextStyle(
+                  color: context.productColors.onSurfaceVariant,
                   fontSize: 12,
                 ),
               ),
@@ -641,8 +642,8 @@ class _ModelCard extends StatelessWidget {
                 const SizedBox(height: 3),
                 Text(
                   _downloadTransferLabel(state),
-                  style: const TextStyle(
-                    color: ProductColors.mutedInk,
+                  style: TextStyle(
+                    color: context.productColors.onSurfaceVariant,
                     fontSize: 12,
                   ),
                 ),
@@ -654,49 +655,43 @@ class _ModelCard extends StatelessWidget {
                 state.message!,
                 style: TextStyle(
                   color: state.phase == LocalModelInstallPhase.failed
-                      ? ProductColors.vermilion
-                      : ProductColors.forest,
+                      ? context.productColors.error
+                      : context.productColors.primary,
                   height: 1.4,
                 ),
               ),
             ],
-            const SizedBox(height: 14),
-            SizedBox(
-              width: double.infinity,
-              child: downloading
-                  ? OutlinedButton.icon(
-                      key: Key('pause-model-${manifest.id}'),
-                      onPressed: onPause,
-                      icon: const Icon(Icons.pause_rounded),
-                      label: Text(l10n.pauseDownload),
-                    )
-                  : processing
-                  ? FilledButton.tonalIcon(
-                      onPressed: null,
-                      icon: const SizedBox.square(
-                        dimension: 18,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      ),
-                      label: Text(
-                        state.phase == LocalModelInstallPhase.verifying
-                            ? l10n.verifying
-                            : state.phase == LocalModelInstallPhase.switching
-                            ? l10n.switchingRealtimeModel
-                            : state.phase == LocalModelInstallPhase.removing
-                            ? l10n.deleting
-                            : l10n.installing,
-                      ),
-                    )
-                  : FilledButton.tonal(
-                      key: Key('primary-model-${manifest.id}'),
-                      onPressed: protected
-                          ? null
-                          : state.phase == LocalModelInstallPhase.active
-                          ? null
-                          : onPrimary,
-                      child: Text(_primaryLabel(state)),
-                    ),
-            ),
+            if (!inlineDownload && (!state.installed || canSetDefault)) ...[
+              const SizedBox(height: ProductMetrics.inlineGap),
+              Align(
+                alignment: AlignmentDirectional.centerStart,
+                child: downloading
+                    ? OutlinedButton.icon(
+                        key: Key('pause-model-${manifest.id}'),
+                        onPressed: onPause,
+                        icon: const Icon(Icons.pause_rounded),
+                        label: Text(l10n.pauseDownload),
+                      )
+                    : processing
+                    ? FilledButton.tonalIcon(
+                        onPressed: null,
+                        icon: const SizedBox.square(
+                          dimension: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        ),
+                        label: Text(
+                          state.phase == LocalModelInstallPhase.verifying
+                              ? l10n.verifying
+                              : state.phase == LocalModelInstallPhase.switching
+                              ? l10n.switchingRealtimeModel
+                              : state.phase == LocalModelInstallPhase.removing
+                              ? l10n.deleting
+                              : l10n.installing,
+                        ),
+                      )
+                    : action,
+              ),
+            ],
             if (!state.installed &&
                 !state.busy &&
                 state.downloadedBytes > 0) ...[
@@ -707,45 +702,11 @@ class _ModelCard extends StatelessWidget {
                 child: Text(l10n.deleteProgressAndStartOver),
               ),
             ],
-            if (protected && !state.busy && blockedReason != null) ...[
-              const SizedBox(height: 8),
-              Text(
-                blockedReason!,
-                style: const TextStyle(
-                  color: ProductColors.mutedInk,
-                  fontSize: 12,
-                  height: 1.4,
-                ),
-              ),
-            ],
           ],
         ),
       ),
     );
   }
-}
-
-class _ModelTag extends StatelessWidget {
-  const _ModelTag({required this.label});
-
-  final String label;
-
-  @override
-  Widget build(BuildContext context) => Container(
-    padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
-    decoration: BoxDecoration(
-      color: ProductColors.forestSoft,
-      borderRadius: BorderRadius.circular(999),
-    ),
-    child: Text(
-      label,
-      style: const TextStyle(
-        color: ProductColors.forest,
-        fontSize: 12,
-        fontWeight: FontWeight.w700,
-      ),
-    ),
-  );
 }
 
 class _RecordingGuard extends StatelessWidget {
@@ -755,19 +716,23 @@ class _RecordingGuard extends StatelessWidget {
   Widget build(BuildContext context) => Container(
     padding: const EdgeInsets.all(14),
     decoration: BoxDecoration(
-      color: ProductColors.amberSoft,
+      color: context.productColors.tertiaryContainer,
       borderRadius: BorderRadius.circular(16),
     ),
     child: Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Icon(Icons.fiber_manual_record, size: 18, color: ProductColors.amber),
+        Icon(
+          Icons.fiber_manual_record,
+          size: 18,
+          color: context.productColors.tertiary,
+        ),
         SizedBox(width: 9),
         Expanded(
           child: Text(
             l10n.recordingOrTranscriptionIsInProgressWait,
             style: TextStyle(
-              color: ProductColors.amber,
+              color: context.productColors.tertiary,
               height: 1.4,
               fontWeight: FontWeight.w700,
             ),
@@ -787,12 +752,12 @@ class _StatusNotice extends StatelessWidget {
   Widget build(BuildContext context) => Container(
     padding: const EdgeInsets.all(14),
     decoration: BoxDecoration(
-      color: ProductColors.forestSoft,
+      color: context.productColors.primaryContainer,
       borderRadius: BorderRadius.circular(16),
     ),
     child: Row(
       children: [
-        const Icon(Icons.info_outline_rounded, color: ProductColors.forest),
+        Icon(Icons.info_outline_rounded, color: context.productColors.primary),
         const SizedBox(width: 9),
         Expanded(child: Text(message)),
       ],
@@ -804,24 +769,22 @@ class _PrivacyNote extends StatelessWidget {
   const _PrivacyNote();
 
   @override
-  Widget build(BuildContext context) => Container(
-    padding: const EdgeInsets.all(15),
-    decoration: BoxDecoration(
-      color: ProductColors.forestSoft,
-      borderRadius: BorderRadius.circular(16),
-    ),
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.symmetric(vertical: ProductMetrics.inlineGap),
     child: Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Icon(Icons.lock_outline_rounded, color: ProductColors.forest),
+        Icon(
+          Icons.lock_outline_rounded,
+          size: ProductMetrics.icon,
+          color: context.productColors.onSurfaceVariant,
+        ),
         SizedBox(width: 10),
         Expanded(
           child: Text(
             l10n.onlyModelFilesAreDownloadedRecordingsPhotos,
-            style: TextStyle(
-              color: ProductColors.forest,
-              height: 1.45,
-              fontWeight: FontWeight.w600,
+            style: Theme.of(context).textTheme.bodySmall?.copyWith(
+              color: context.productColors.onSurfaceVariant,
             ),
           ),
         ),
@@ -831,11 +794,7 @@ class _PrivacyNote extends StatelessWidget {
 }
 
 String _primaryLabel(LocalModelInstallState state) {
-  if (state.phase == LocalModelInstallPhase.active) return l10n.inUse;
-  if (state.installed && state.manifest.kind == LocalModelKind.realtime) {
-    return l10n.useThisModel;
-  }
-  if (state.installed) return l10n.installed;
+  if (state.installed) return l10n.useThisModel;
   if (state.phase == LocalModelInstallPhase.paused ||
       state.downloadedBytes > 0) {
     return l10n.resumeDownload;
@@ -869,11 +828,12 @@ String _downloadTransferLabel(LocalModelInstallState state) {
 
 String _operationMessage(Object error) => switch (error) {
   LocalModelOperationException value => value.message,
-  _ => '$error',
+  _ => l10n.operationFailedTryAgain,
 };
 
 String productModelName(String modelId) {
   if (modelId.isEmpty) return l10n.loading;
+  if (modelId == bilingualRealtimeModelId) return l10n.localBilingualRealtime;
   if (modelId == balancedRealtimeModelId ||
       modelId.contains('zipformer-zh-int8-2025-06-30')) {
     return l10n.mandarinBalanced;
@@ -886,6 +846,9 @@ String productModelName(String modelId) {
 }
 
 String productModelDescription(String modelId) {
+  if (modelId == bilingualRealtimeModelId) {
+    return l10n.localBilingualDescription;
+  }
   if (modelId == balancedRealtimeModelId ||
       modelId.contains('zipformer-zh-int8-2025-06-30')) {
     return l10n.mandarinBalancedAccuracyAndSpeedFullyOffline;

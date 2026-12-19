@@ -9,6 +9,7 @@ class SearchHighlightedText extends StatelessWidget {
     super.key,
     required this.query,
     this.activeRange,
+    this.citationRange,
     this.style,
     this.maxLines,
   });
@@ -16,11 +17,33 @@ class SearchHighlightedText extends StatelessWidget {
   final String text;
   final String query;
   final SearchTextRange? activeRange;
+  final SearchTextRange? citationRange;
   final TextStyle? style;
   final int? maxLines;
 
   @override
   Widget build(BuildContext context) {
+    final citation = citationRange;
+    if (citation != null &&
+        citation.start >= 0 &&
+        citation.end <= text.length &&
+        citation.start < citation.end) {
+      return Text.rich(
+        TextSpan(
+          children: [
+            TextSpan(text: text.substring(0, citation.start)),
+            TextSpan(
+              text: text.substring(citation.start, citation.end),
+              style: TextStyle(
+                backgroundColor: context.productColors.primaryContainer,
+              ),
+            ),
+            TextSpan(text: text.substring(citation.end)),
+          ],
+        ),
+        style: style,
+      );
+    }
     final matches = searchTextRanges(text, query);
     if (matches.isEmpty) {
       return Text(
@@ -31,7 +54,7 @@ class SearchHighlightedText extends StatelessWidget {
       );
     }
     return Text.rich(
-      searchHighlightedSpan(text, matches, activeRange: activeRange),
+      searchHighlightedSpan(context, text, matches, activeRange: activeRange),
       style: style,
       maxLines: maxLines,
       overflow: maxLines == null ? null : TextOverflow.ellipsis,
@@ -40,6 +63,7 @@ class SearchHighlightedText extends StatelessWidget {
 }
 
 TextSpan searchHighlightedSpan(
+  BuildContext context,
   String text,
   List<SearchTextRange> matches, {
   SearchTextRange? activeRange,
@@ -54,10 +78,12 @@ TextSpan searchHighlightedSpan(
       TextSpan(
         text: text.substring(match.start, match.end),
         style: TextStyle(
-          color: ProductColors.ink,
+          color: match.start == activeRange?.start
+              ? context.productColors.onTertiary
+              : context.productColors.onSurface,
           backgroundColor: match.start == activeRange?.start
-              ? const Color(0xFFFFD580)
-              : ProductColors.amberSoft,
+              ? context.productColors.tertiary
+              : context.productColors.tertiaryContainer,
           fontWeight: FontWeight.w800,
         ),
       ),

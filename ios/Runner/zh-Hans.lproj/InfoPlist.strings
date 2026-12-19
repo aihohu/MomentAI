@@ -1,3 +1,5 @@
 "CFBundleDisplayName" = "迹录时刻";
 "NSCameraUsageDescription" = "迹录时刻需要使用相机拍摄现场照片并放回对应录音时刻；拍照时录音会继续。";
-"NSMicrophoneUsageDescription" = "迹录时刻需要使用麦克风记录你主动开始的现场声音；录音只保存在本机，锁屏或切到后台后仍可继续。";
+"NSMicrophoneUsageDescription" = "迹录时刻使用麦克风录音，锁屏或切到后台仍可继续。原音保存在本机。选择百炼实时转写并确认后，本次麦克风音频会发送至百炼。";
+"NSLocalNetworkUsageDescription" = "迹录时刻使用本地网络连接你选择的模型服务器。";
+"NSSpeechRecognitionUsageDescription" = "按住聊天输入框时，使用本机语音识别将语音转成草稿。";

@@ -187,13 +187,82 @@ class M3bContracts(private val instrumentation: Instrumentation, private val che
                 store.setStatus("recording")
                 val pcm = store.commitPcm(ByteArray(320))
                 File(pcm["path"].toString()).writeBytes(byteArrayOf(1, 2))
-                check(runCatching { SessionRecovery.recover(store) }.isFailure)
+                val report = SessionRecovery.recover(store)
+                check(report["corruptChunks"] == 1 && report["rpoPass"] == false)
                 check(File(pcm["path"].toString()).readBytes().contentEquals(byteArrayOf(1, 2)))
-                check(store.highWater() == 160L && store.status() == "recording")
-                checks += "corrupt_committed_pcm_preserved_and_recovery_rejected"
+                check(store.highWater() == 0L && store.status() == "completed_with_gaps")
+                check(store.chunks().isEmpty() && store.summary()["exportAvailable"] == false)
+                check(store.number("SELECT COUNT(*) FROM chunks") == 1L)
+                checks += "corrupt_first_block_retained_no_playable_audio"
             }
+            verifyDamagedAudio(root, schema)
         } finally {
             root.deleteRecursively()
+        }
+    }
+
+    private fun verifyDamagedAudio(root: File, schema: String) {
+        val transfer = SessionArchive(context, root, File(root, "exports"), { 10_000_000_000 })
+        for (fault in listOf("missing", "truncated", "checksum")) {
+            val directory = File(root, "session_damaged_$fault")
+            val audio = List(3) { i -> ByteArray(32000) { (i + 1).toByte() } }
+            val files = SessionStore(directory, schema, fault).use { store ->
+                store.setStatus("recording")
+                val chunks = audio.map { File(store.commitPcm(it).str("path")) }
+                store.addCapture("bookmark", elapsedNs = 20, epoch = "test")
+                store.commitTranscript(
+                    mapOf(
+                        "sessionId" to store.id,
+                        "segmentId" to "tail",
+                        "startSample" to 32000L,
+                        "endSample" to 48000L,
+                        "text" to "outside"
+                    )
+                )
+                when (fault) {
+                    "missing" -> check(chunks[1].delete())
+                    "truncated" -> chunks[1].writeBytes(audio[1].copyOf(200))
+                    "checksum" -> chunks[1].writeBytes(ByteArray(32000))
+                }
+                val result = SessionRecovery.recover(store)
+                check(result["lastCommittedSample"] == 16000L && result["corruptChunks"] == 1)
+                check(result["discardedSamples"] == 32000L && result["rpoPass"] == false)
+                check(result["state"] == "completed_with_gaps")
+                chunks
+            }
+            SessionStore(directory).use { store ->
+                store.verifyChunks()
+                check(store.highWater() == 16000L && store.chunks().single().str("path") == files[0].path)
+                check(store.chunks(16000L).isEmpty())
+                check(store.number("SELECT COUNT(*) FROM chunks") == 3L)
+                check(store.number("SELECT COUNT(*) FROM transcript_segments") == 1L)
+                check(store.captureEvents().size == 1)
+                check(store.timeline().none { it["segmentId"] == "tail" || it.num("sampleOffset") > 16000L })
+                check(SessionRecovery.recover(store)["corruptChunks"] == 1)
+                check(store.summary()["recoveryCount"] == 1L)
+                store.commitTranscript(
+                    mapOf(
+                        "sessionId" to store.id,
+                        "segmentId" to "prefix",
+                        "startSample" to 0L,
+                        "endSample" to 16000L,
+                        "text" to "inside"
+                    )
+                )
+            }
+            val exported = transfer.export(directory.path)
+            val wav = File(exported.str("audioPath")).readBytes()
+            check(wav.copyOfRange(44, wav.size).contentEquals(audio[0]))
+            val archive = File(exported.str("archivePath"))
+            archive.inputStream().use { transfer.prepare(it, archive.name) }
+            transfer.cancel()
+            check(files[0].readBytes().contentEquals(audio[0]) && files[2].readBytes().contentEquals(audio[2]))
+            when (fault) {
+                "missing" -> check(!files[1].exists())
+                "truncated" -> check(files[1].readBytes().contentEquals(audio[1].copyOf(200)))
+                "checksum" -> check(files[1].readBytes().contentEquals(ByteArray(32000)))
+            }
+            checks += "recovery_verified_prefix_$fault"
         }
     }
 
@@ -289,11 +358,33 @@ class M3bContracts(private val instrumentation: Instrumentation, private val che
             } else {
                 SystemClock.sleep(1200)
             }
+            if (enduranceSeconds == 0) {
+                val directory = File(runtime.latest["directory"].toString())
+                SessionStore(directory).use { store ->
+                    // Inject a real SQLite rollback *after* session_stopped was inserted.
+                    store.db.execSQL(
+                        """CREATE TRIGGER fail_final_commit BEFORE UPDATE OF status ON session
+                            WHEN NEW.status IN ('completed','completed_with_gaps')
+                            BEGIN SELECT RAISE(ABORT, 'stop rollback test'); END"""
+                    )
+                    try {
+                        check(runCatching { call { runtime.stop(it) } }.isFailure)
+                        check(runtime.active && runtime.latest["state"] == "interrupted")
+                        check(store.status() == "interrupted")
+                        check(store.timeline().none { it["type"] == "session_stopped" })
+                    } finally {
+                        store.db.execSQL("DROP TRIGGER fail_final_commit")
+                    }
+                }
+                checks += "final_commit_failure_is_retryable"
+            }
             val stopped = call { runtime.stop(it) } as Map<*, *>
             check(stopped["state"] == "completed_with_gaps")
             check(stopped["capturedMs"] == stopped["committedMs"])
             SessionStore(File(stopped["directory"].toString())).use { store ->
                 store.verifyChunks()
+                check(!runtime.active && store.status() == stopped["state"])
+                check(store.timeline().count { it["type"] == "session_stopped" } == 1)
                 check(store.timeline().any { it["type"] == "audio_interruption_began" })
                 check(store.timeline().any { it["type"] == "audio_interruption_ended" })
                 val receipt = CaptureReceipt.read(store.directory)!!

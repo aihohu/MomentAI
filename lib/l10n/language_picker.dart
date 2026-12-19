@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../product/widgets/settings_navigation_row.dart';
 import 'app_localization.dart';
 import 'language_controller.dart';
 
@@ -16,54 +17,33 @@ class LanguagePicker extends StatelessWidget {
       AppLanguage.zh => strings.languageChinese,
       AppLanguage.en => strings.languageEnglish,
     };
-    return Card(
-      child: ListTile(
-        key: const Key('app-language'),
-        leading: const Icon(Icons.language),
-        title: Text(strings.appLanguage),
-        subtitle: Text(label(controller.selection)),
-        trailing: const Icon(Icons.chevron_right),
-        enabled: !controller.saving,
-        onTap: () async {
-          final selected = await showDialog<AppLanguage>(
-            context: context,
-            builder: (context) => SimpleDialog(
-              title: Text(strings.appLanguage),
-              children: [
-                Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 24,
-                    vertical: 8,
-                  ),
-                  child: Text(strings.languageDescription),
-                ),
-                for (final language in AppLanguage.values)
-                  SimpleDialogOption(
-                    key: ValueKey('language-${language.name}'),
-                    onPressed: () => Navigator.pop(context, language),
-                    child: Row(
-                      children: [
-                        Expanded(child: Text(label(language))),
-                        if (language == controller.selection)
-                          const Icon(Icons.check),
-                      ],
-                    ),
-                  ),
-              ],
-            ),
-          );
-          if (selected == null || !context.mounted) return;
-          try {
-            await controller.select(selected);
-          } catch (_) {
-            if (context.mounted) {
-              ScaffoldMessenger.of(context).showSnackBar(
-                SnackBar(content: Text(context.strings.languageSaveFailed)),
+    return SettingsNavigationRow(
+      key: const Key('app-language'),
+      icon: Icons.language,
+      title: strings.appLanguage,
+      value: label(controller.selection),
+      onTap: controller.saving
+          ? null
+          : () async {
+              final selected = await showPreferencePicker(
+                context,
+                title: strings.appLanguage,
+                keyPrefix: 'language',
+                options: AppLanguage.values,
+                selected: controller.selection,
+                label: label,
               );
-            }
-          }
-        },
-      ),
+              if (selected == null || !context.mounted) return;
+              try {
+                await controller.select(selected);
+              } catch (_) {
+                if (context.mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(content: Text(context.strings.languageSaveFailed)),
+                  );
+                }
+              }
+            },
     );
   }
 }

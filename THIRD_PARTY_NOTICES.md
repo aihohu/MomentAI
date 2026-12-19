@@ -57,6 +57,9 @@ upstream sample recordings are committed. The available inputs are:
 
 - Bundled Zipformer 14M: Apache-2.0; pinned model card and weight revision are
   identified in the provenance inventory and [build manifest](models/bundled.json).
+- The downloadable Chinese-English streaming Zipformer uses four files from
+  the pinned csukuangfj ONNX release of pfluo's model. The original and ONNX
+  model cards name Apache-2.0. [Model attribution](third_party/models/Zipformer-bilingual-metadata.json)
 - SenseVoice Small: separate [FunASR model agreement](third_party/models/FunASR-MODEL-LICENSE),
   with retained model names and author attribution; not licensed as Apache-2.0.
 - Pyannote segmentation 3.0 INT8: retained original and conversion MIT notices,

@@ -56,7 +56,9 @@ class RecordingService : Service() {
             START -> runtime.serviceStarted(
                 this,
                 intent.getStringExtra("title")
-                    ?: NativeStrings.text(R.string.native_new_recording_44)
+                    ?: NativeStrings.text(R.string.native_new_recording_44),
+                bailian = intent.getBooleanExtra("bailianRealtime", false),
+                recordingOnly = intent.getBooleanExtra("recordingOnly", false)
             )
             STOP -> runtime.stop { result -> if (result.isSuccess) finishRecording() }
             else -> finishRecording()

@@ -15,10 +15,14 @@ internal class ProductPlatformBridge(
     private val context: Context,
     messenger: BinaryMessenger,
     private val openCamera: (MethodChannel.Result) -> Unit,
-    private val transfer: SessionTransferBridge
+    private val transfer: SessionTransferBridge,
+    private val cancelDictation: () -> Unit
 ) {
     private val runtime = RecordingRuntime.get(context)
     private val player = CommittedAudioPlayer(context.applicationContext)
+    private var pendingAudioOperations = 0
+    val audioBusyForDictation: Boolean
+        get() = pendingAudioOperations > 0 || runtime.active || player.latest["state"] == "playing"
     private val database = Executors.newSingleThreadExecutor { Thread(it, "momentai-session-io") }
     private val main = Handler(Looper.getMainLooper())
 
@@ -39,6 +43,15 @@ internal class ProductPlatformBridge(
                 runtime.events = null
             }
         })
+        EventChannel(messenger, "org.hohu.momentai.poc/live_pcm")
+            .setStreamHandler(object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink) {
+                    runtime.pcmEvents = { events.success(it) }
+                }
+                override fun onCancel(arguments: Any?) {
+                    runtime.pcmEvents = null
+                }
+            })
         EventChannel(
             messenger,
             "org.hohu.momentai.poc/playback_events"
@@ -56,7 +69,7 @@ internal class ProductPlatformBridge(
     fun sessionCall(call: MethodCall, result: MethodChannel.Result): Boolean {
         when (call.method) {
             "listSessions" -> data(result) { SessionStore.list(SessionStore.root(context)) }
-            "getSession" -> data(result) { sessionById(call).use { it.summary() } }
+            "getSession" -> data(result) { sessionById(call).use { it.productSummary() } }
             "storageOverview" -> data(result) { SessionStore.storage(context) }
             "renameSession" -> data(result) {
                 check(!transfer.busy) {
@@ -65,14 +78,11 @@ internal class ProductPlatformBridge(
                 sessionById(call).use { store ->
                     check(runtime.latest["directory"] != store.directory.path || !runtime.active)
                     store.rename(call.argument<String>("title") ?: error("Missing title."))
-                    store.summary()
+                    store.productSummary()
                 }
             }
-            "deleteSession" -> data(result) {
-                check(!transfer.busy) {
-                    NativeStrings.text(R.string.native_wait_for_sharing_or_importing_to_finish_104)
-                }
-                val directory = sessionById(call).use { store ->
+            "deleteSession" -> transfer.deleteSession(result, database) {
+                sessionById(call).use { store ->
                     check(runtime.latest["directory"] != store.directory.path || !runtime.active)
                     check(store.status() in SessionStore.terminalStates)
                     check(
@@ -81,8 +91,6 @@ internal class ProductPlatformBridge(
                     ) { "Stop playback before deleting." }
                     store.directory
                 }
-                check(directory.deleteRecursively()) { "Could not delete Session." }
-                null
             }
             else -> return false
         }
@@ -90,7 +98,6 @@ internal class ProductPlatformBridge(
     }
 
     private fun captureCall(call: MethodCall, result: MethodChannel.Result) {
-        val reply = reply(result)
         if (call.method == "start" && transfer.busy) {
             result.error(
                 "transfer_busy",
@@ -98,6 +105,23 @@ internal class ProductPlatformBridge(
                 null
             )
             return
+        }
+        if (call.method == "startPlayback" && runtime.active) {
+            result.error("recording_active", "Stop recording before playback.", null)
+            return
+        }
+        val reply = when (call.method) {
+            "start", "resumeRecording", "startPlayback", "resumePlayback", "seekPlayback" -> {
+                pendingAudioOperations++
+                cancelDictation()
+                val complete = reply(result)
+                val release: NativeReply = { value ->
+                    pendingAudioOperations--
+                    complete(value)
+                }
+                release
+            }
+            else -> reply(result)
         }
         when (call.method) {
             "exportSession", "shareExport" -> transfer.handle(call, result)
@@ -108,11 +132,18 @@ internal class ProductPlatformBridge(
                     runtime.start(
                         call.argument<String>("title")
                             ?: NativeStrings.text(R.string.native_new_recording_44),
-                        reply
+                        reply,
+                        bailian = call.argument<Boolean>("bailianRealtime") == true,
+                        recordingOnly = call.argument<Boolean>("recordingOnly") == true
                     )
                 }
             }
             "stop" -> runtime.stop(reply)
+            "stopCloudAudio" -> runtime.stopCloudAudio(
+                call.argument<String>("sessionId"),
+                call.argument<Boolean>("useLocal") == true,
+                reply
+            )
             "pauseRecording" -> runtime.pause(reply)
             "resumeRecording" -> runtime.resume(reply)
             "snapshot" -> runtime.snapshot(reply)
@@ -162,20 +193,18 @@ internal class ProductPlatformBridge(
                     SessionRecovery.recover(store)
                 }
             }
-            "startPlayback" -> {
-                if (runtime.active) {
-                    result.error("recording_active", "Stop recording before playback.", null)
-                } else {
-                    player.play(
-                        call.argument<String>("directory") ?: "",
-                        call.argument<Number>("sampleOffset")?.toLong() ?: 0,
-                        call.argument<String>("anchorId") ?: "",
-                        call.argument<String>("anchorType") ?: "timeline",
-                        reply
-                    )
-                }
-            }
+            "startPlayback" -> player.play(
+                call.argument<String>("directory") ?: "",
+                call.argument<Number>("sampleOffset")?.toLong() ?: 0,
+                call.argument<String>("anchorId") ?: "",
+                call.argument<String>("anchorType") ?: "timeline",
+                reply,
+                speed = call.argument<Number>("speed")?.toFloat() ?: 1f,
+                endSample = call.argument<Number>("endSample")?.toLong(),
+                playImmediately = call.argument<Boolean>("playImmediately") ?: true
+            )
             "getPlaybackSound" -> player.soundSettings(reply)
+            "setPlaybackSpeed" -> player.setSpeed(call.argument<Number>("speed")?.toFloat() ?: Float.NaN, reply)
             "setPlaybackSound" -> player.setSound(
                 call.argument<Number>("volume")?.toFloat() ?: Float.NaN,
                 call.argument<Boolean>("enhanced") ?: false,
@@ -226,7 +255,8 @@ internal class ProductPlatformBridge(
             } catch (
                 failure: Exception
             ) {
-                android.util.Log.e("MomentAISession", "Session operation failed", failure)
+                // Exceptions can include private file paths and database values.
+                android.util.Log.e("MomentAISession", "Session operation failed: ${failure.javaClass.simpleName}")
                 main.post { result.error("session_failed", failure.message, null) }
             }
         }
@@ -237,6 +267,7 @@ internal class ProductPlatformBridge(
     }
 
     fun detach() {
+        runtime.pcmEvents = null
         runtime.events = null
         player.events = null
         player.close()

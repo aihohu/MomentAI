@@ -4,7 +4,19 @@ import 'dart:math';
 import 'package:crypto/crypto.dart';
 import 'package:momentai/l10n/app_localization.dart';
 
-const aiPromptVersion = 4;
+import 'ai_citation.dart';
+import 'ai_failure.dart';
+import 'ai_model_capabilities.dart';
+import 'ai_presets.dart';
+
+export 'ai_citation.dart';
+export 'ai_failure.dart';
+export 'ai_model_capabilities.dart';
+export 'ai_presets.dart' show AiApiKind, AiApiKindPresentation;
+
+const aiCitationPromptVersion = 5;
+const aiPromptVersion = aiCitationPromptVersion;
+const aiChatWorkspaceId = 'momentai-independent-chats-v1';
 // Transport and persistence protection, not a model capability or product limit.
 const aiMaximumOutputCharacters = 4 * 1024 * 1024;
 const aiMaximumServices = 20;
@@ -12,40 +24,10 @@ const aiMaximumModelsPerService = 50;
 const aiMaximumConversations = 30;
 const aiRemoteProcessingConsentVersion = 1;
 
-class AiFailure implements Exception {
-  const AiFailure(this.message);
-  final String message;
-  @override
-  String toString() => message;
-}
-
 class AiCancelled extends AiFailure {
   const AiCancelled() : super('');
   @override
   String get message => l10n.generationStoppedTheProviderMayStillCharge;
-}
-
-enum AiApiKind { openAiCompatible, anthropic }
-
-extension AiApiKindPresentation on AiApiKind {
-  String get label => switch (this) {
-    AiApiKind.openAiCompatible => 'OpenAI Compatible',
-    AiApiKind.anthropic => 'Anthropic Messages',
-  };
-}
-
-void _validateHttpsBaseUrl(String value) {
-  final uri = Uri.tryParse(value);
-  if (uri == null ||
-      uri.scheme != 'https' ||
-      uri.host.isEmpty ||
-      uri.userInfo.isNotEmpty ||
-      uri.hasQuery ||
-      uri.hasFragment ||
-      value.contains(RegExp(r'[\s\x00-\x1f\x7f]')) ||
-      value.length > 2048) {
-    throw AiFailure(l10n.theApiUrlMustUseHttpsAnd);
-  }
 }
 
 void _validateIdentifier(String value, String message) {
@@ -61,6 +43,7 @@ class AiModelProfile {
     required String id,
     required String name,
     required String modelId,
+    this.evidence,
     this.outputTokenLimit,
     this.tokenLimitParameter = 'max_tokens',
     this.includeUsage = false,
@@ -86,8 +69,10 @@ class AiModelProfile {
     outputTokenLimit: map['outputTokenLimit'] as int?,
     tokenLimitParameter: map['tokenLimitParameter'] as String? ?? 'max_tokens',
     includeUsage: map['includeUsage'] == true,
+    evidence: AiCapabilityEvidence.read(map['capabilities']),
   );
 
+  final AiCapabilityEvidence? evidence;
   final String id;
   final String name;
   final String modelId;
@@ -99,6 +84,7 @@ class AiModelProfile {
     'id': id,
     'name': name,
     'modelId': modelId,
+    'capabilities': ?evidence?.toMap(),
     'outputTokenLimit': ?outputTokenLimit,
     'tokenLimitParameter': tokenLimitParameter,
     'includeUsage': includeUsage,
@@ -113,13 +99,30 @@ class AiServiceProfile {
     required String baseUrl,
     required Iterable<AiModelProfile> models,
     this.revision = 1,
-  }) : id = id.trim(),
+    String? presetId,
+  }) : presetId = presetId ?? inferAiPreset(baseUrl.trim()),
+       id = id.trim(),
        name = name.trim(),
        baseUrl = baseUrl.trim().replaceAll(RegExp(r'/+$'), ''),
-       models = List.unmodifiable(models) {
+       models = List.unmodifiable(
+         models.map((model) {
+           final evidence = model.evidence;
+           if (evidence == null ||
+               evidence.matches(
+                 presetId ?? inferAiPreset(baseUrl.trim()),
+                 apiKind,
+                 baseUrl,
+                 model.modelId,
+               )) {
+             return model;
+           }
+           return AiModelProfile.fromMap(model.toMap()..remove('capabilities'));
+         }),
+       ) {
     _validateIdentifier(this.id, l10n.invalidServiceConfigurationId);
     _validateIdentifier(this.name, l10n.enterAServiceName);
-    _validateHttpsBaseUrl(this.baseUrl);
+    final invalid = aiAddressError(this.baseUrl, this.presetId);
+    if (invalid != null) throw AiFailure(invalid);
     if (this.models.isEmpty || this.models.length > aiMaximumModelsPerService) {
       throw AiFailure(l10n.eachServiceMustHaveModels);
     }
@@ -133,6 +136,7 @@ class AiServiceProfile {
   factory AiServiceProfile.fromMap(Map<String, dynamic> map) =>
       AiServiceProfile(
         id: map['id'] as String,
+        presetId: map['presetId'] as String?,
         name: map['name'] as String,
         apiKind: AiApiKind.values.byName(map['apiKind'] as String),
         baseUrl: map['baseUrl'] as String,
@@ -145,10 +149,30 @@ class AiServiceProfile {
 
   final String id;
   final String name;
+  final String presetId;
   final AiApiKind apiKind;
   final String baseUrl;
   final List<AiModelProfile> models;
   final int revision;
+
+  AiModelCapabilities? capabilitiesFor(AiModelProfile model) {
+    final report = model.evidence;
+    if (report != null &&
+        report.matches(presetId, apiKind, baseUrl, model.modelId)) {
+      return report.value;
+    }
+    return AiModelCapabilities.official(
+      presetId,
+      apiKind,
+      baseUrl,
+      model.modelId,
+    );
+  }
+
+  // Existing manually configured chat models remain usable without metadata.
+  bool allowsText(AiModelProfile model) =>
+      (capabilitiesFor(model)?.task ?? AiModelTask.chat) == AiModelTask.chat;
+  Iterable<AiModelProfile> get textModels => models.where(allowsText);
 
   Uri get endpoint {
     if (apiKind == AiApiKind.openAiCompatible) {
@@ -167,19 +191,33 @@ class AiServiceProfile {
     'id': id,
     'name': name,
     'apiKind': apiKind.name,
+    'presetId': presetId,
     'baseUrl': baseUrl,
     'models': models.map((model) => model.toMap()).toList(),
     'revision': revision,
   };
 }
 
+void validateAiKey(String key, String presetId, String address) {
+  final uri = Uri.parse(address);
+  final preset = aiPreset(presetId);
+  final privateDestination = isAiPrivateHost(uri.host);
+  if (key.isNotEmpty && uri.scheme != 'https') {
+    throw AiFailure(l10n.aiPrivateHttpNoKey);
+  }
+  if (key.isEmpty && (preset.local || preset.custom && privateDestination)) {
+    return;
+  }
+  if (key.isEmpty ||
+      key.length > 8192 ||
+      key.contains(RegExp(r'[\s\x00-\x1f\x7f]'))) {
+    throw AiFailure(l10n.enterAValidApiKeyWithoutWhitespace);
+  }
+}
+
 class AiServiceCredentials {
   AiServiceCredentials(this.service, String apiKey) : apiKey = apiKey.trim() {
-    if (this.apiKey.isEmpty ||
-        this.apiKey.length > 8192 ||
-        this.apiKey.contains(RegExp(r'[\s\x00-\x1f\x7f]'))) {
-      throw AiFailure(l10n.enterAValidApiKeyWithoutWhitespace);
-    }
+    validateAiKey(this.apiKey, service.presetId, service.baseUrl);
   }
   final AiServiceProfile service;
   final String apiKey;
@@ -246,39 +284,26 @@ class AiCredentialCatalog {
     String? serviceId,
     String? modelProfileId,
   }) {
-    if (services.isEmpty) {
-      throw AiFailure(l10n.addAModelServiceAndApiKey);
-    }
-    serviceId ??= kind == AiRunKind.summary
-        ? defaultSummaryServiceId
-        : defaultChatServiceId;
-    modelProfileId ??= kind == AiRunKind.summary
-        ? defaultSummaryModelId
-        : defaultChatModelId;
-    var selectedService = services.first;
-    if (serviceId != null) {
-      selectedService = services.firstWhere(
-        (value) => value.service.id == serviceId,
-        orElse: () => services.first,
-      );
-    } else if (modelProfileId != null) {
-      selectedService = services.firstWhere(
-        (value) =>
-            value.service.models.any((model) => model.id == modelProfileId),
-        orElse: () => services.first,
-      );
-    }
-    final models = selectedService.service.models;
-    final model = modelProfileId == null
-        ? models.first
-        : models.firstWhere(
-            (value) => value.id == modelProfileId,
-            orElse: () => models.first,
+    final selectedService =
+        serviceId ??
+        (kind == AiRunKind.chat
+            ? defaultChatServiceId
+            : defaultSummaryServiceId);
+    final selectedModel =
+        modelProfileId ??
+        (kind == AiRunKind.chat ? defaultChatModelId : defaultSummaryModelId);
+    for (final entry in services) {
+      if (entry.service.id != selectedService) continue;
+      for (final model in entry.service.models) {
+        if (model.id == selectedModel && entry.service.allowsText(model)) {
+          return AiCredentials(
+            AiConfiguration.fromProfiles(entry.service, model),
+            entry.apiKey,
           );
-    return AiCredentials(
-      AiConfiguration.fromProfiles(selectedService.service, model),
-      selectedService.apiKey,
-    );
+        }
+      }
+    }
+    throw AiFailure(l10n.chatChooseAvailableModel);
   }
 }
 
@@ -296,10 +321,13 @@ class AiConfiguration {
     this.modelProfileId = 'legacy-model',
     String? modelName,
     this.serviceRevision = 1,
-  }) : baseUrl = baseUrl.trim().replaceAll(RegExp(r'/+$'), ''),
+    String? presetId,
+  }) : presetId = presetId ?? inferAiPreset(baseUrl.trim()),
+       baseUrl = baseUrl.trim().replaceAll(RegExp(r'/+$'), ''),
        model = model.trim(),
        modelName = (modelName ?? model).trim() {
-    _validateHttpsBaseUrl(this.baseUrl);
+    final invalid = aiAddressError(this.baseUrl, this.presetId);
+    if (invalid != null) throw AiFailure(invalid);
     _validateIdentifier(this.model, l10n.enterAValidModelId);
     _validateIdentifier(this.modelName, l10n.enterAModelDisplayName);
     if ((outputTokenLimit != null && outputTokenLimit! <= 0) ||
@@ -329,6 +357,7 @@ class AiConfiguration {
     modelProfileId: model.id,
     modelName: model.name,
     serviceRevision: service.revision,
+    presetId: service.presetId,
   );
 
   factory AiConfiguration.fromMap(Map<String, dynamic> map) => AiConfiguration(
@@ -350,6 +379,7 @@ class AiConfiguration {
   final String serviceName;
   final String modelProfileId;
   final int serviceRevision;
+  final String presetId;
 
   Uri get endpoint {
     if (apiKind == AiApiKind.openAiCompatible) {
@@ -375,11 +405,7 @@ class AiConfiguration {
 
 class AiCredentials {
   AiCredentials(this.configuration, String apiKey) : apiKey = apiKey.trim() {
-    if (this.apiKey.isEmpty ||
-        this.apiKey.length > 8192 ||
-        this.apiKey.contains(RegExp(r'[\s\x00-\x1f\x7f]'))) {
-      throw AiFailure(l10n.enterAValidApiKeyWithoutWhitespace);
-    }
+    validateAiKey(this.apiKey, configuration.presetId, configuration.baseUrl);
   }
   final AiConfiguration configuration;
   final String apiKey;
@@ -396,13 +422,30 @@ class AiSourceSnapshot {
     required this.textLayer,
     required this.hasGaps,
     this.speakerText,
-  });
+    this.usesFallbackTitle = false,
+    Iterable<AiSourceSegment> segments = const [],
+  }) : segments = List.unmodifiable(segments);
   final String sessionId;
   final String title;
   final String text;
   final String textLayer;
   final bool hasGaps;
   final Map<String, Object?>? speakerText;
+  final bool usesFallbackTitle;
+  final List<AiSourceSegment> segments;
+
+  bool containsSentQuote(String quote) {
+    if (text.contains(quote)) return true;
+    final speakerSegments = speakerText?['segments'];
+    return speakerSegments is List &&
+        speakerSegments.any(
+          (row) => switch (row) {
+            {'text': final String words} => words.contains(quote),
+            _ => false,
+          },
+        );
+  }
+
   Map<String, Object> get payload => {
     'title': title,
     'textLayer': textLayer,
@@ -410,8 +453,23 @@ class AiSourceSnapshot {
     'text': text,
     'speakerText': ?speakerText,
   };
-  String get fingerprint => sha256
-      .convert(utf8.encode(jsonEncode({'sessionId': sessionId, ...payload})))
+  String get fingerprint =>
+      fingerprintWithLabels(title: title, textLayer: textLayer);
+
+  String fingerprintWithLabels({
+    required String title,
+    required String textLayer,
+  }) => sha256
+      .convert(
+        utf8.encode(
+          jsonEncode({
+            'sessionId': sessionId,
+            ...payload,
+            'title': title,
+            'textLayer': textLayer,
+          }),
+        ),
+      )
       .toString();
 }
 
@@ -438,9 +496,13 @@ class AiRun {
     this.error,
     this.totalTokens,
     this.promptVersion = aiPromptVersion,
+    this.citations = const [],
   });
 
-  factory AiRun.fromMap(Map<String, dynamic> map) => AiRun(
+  factory AiRun.fromMap(
+    Map<String, dynamic> map, {
+    bool Function(String)? allowsSource,
+  }) => AiRun(
     id: map['id'] as String,
     kind: AiRunKind.values.byName(map['kind'] as String),
     status: AiRunStatus.values.byName(map['status'] as String),
@@ -458,6 +520,20 @@ class AiRun {
     error: map['error'] as String?,
     totalTokens: map['totalTokens'] as int?,
     promptVersion: map['promptVersion'] as int? ?? 1,
+    citations:
+        map['kind'] == 'chat' &&
+            map['status'] == 'complete' &&
+            (map['promptVersion'] as int? ?? 1) >= aiCitationPromptVersion &&
+            map['citations'] is List
+        ? List.unmodifiable(
+            (map['citations'] as List)
+                .map(AiCitation.tryRead)
+                .whereType<AiCitation>()
+                .where(
+                  (citation) => allowsSource?.call(citation.sessionId) ?? true,
+                ),
+          )
+        : const [],
   );
   final String id;
   final AiRunKind kind;
@@ -476,12 +552,14 @@ class AiRun {
   final String? error;
   final int? totalTokens;
   final int promptVersion;
+  final List<AiCitation> citations;
 
   AiRun withResult({
     required AiRunStatus status,
     required String text,
     String? error,
     int? totalTokens,
+    List<AiCitation>? citations,
   }) => AiRun(
     id: id,
     kind: kind,
@@ -500,6 +578,7 @@ class AiRun {
     error: error,
     totalTokens: totalTokens,
     promptVersion: promptVersion,
+    citations: citations ?? this.citations,
   );
 
   Map<String, Object?> toMap() => {
@@ -520,38 +599,78 @@ class AiRun {
     'error': error,
     'totalTokens': totalTokens,
     'promptVersion': promptVersion,
+    if (citations.isNotEmpty)
+      'citations': citations.map((c) => c.toMap()).toList(),
   };
 }
 
 class AiConversation {
-  const AiConversation({
+  AiConversation({
     required this.id,
     required this.title,
     required this.createdAt,
     required this.updatedAt,
-  });
+    Map<String, String> records = const {},
+    this.serviceId,
+    this.modelProfileId,
+    this.draft = '',
+    this.sentTarget,
+  }) : records = Map.unmodifiable(records) {
+    if (records.keys.any((key) => key.trim().isEmpty) ||
+        (serviceId == null) != (modelProfileId == null)) {
+      throw AiFailure(l10n.chatScopeMismatch);
+    }
+  }
+
   factory AiConversation.fromMap(Map<String, dynamic> map) => AiConversation(
     id: map['id'] as String,
     title: map['title'] as String,
     createdAt: DateTime.parse(map['createdAt'] as String),
     updatedAt: DateTime.parse(map['updatedAt'] as String),
+    records: Map<String, String>.from(map['records'] as Map? ?? const {}),
+    serviceId: map['serviceId'] as String?,
+    modelProfileId: map['modelProfileId'] as String?,
+    draft: map['draft'] as String? ?? '',
+    sentTarget: map['sentTarget'] as String?,
   );
-  final String id;
-  final String title;
-  final DateTime createdAt;
-  final DateTime updatedAt;
-  AiConversation copyWith({String? title, DateTime? updatedAt}) =>
-      AiConversation(
-        id: id,
-        title: title ?? this.title,
-        createdAt: createdAt,
-        updatedAt: updatedAt ?? this.updatedAt,
-      );
+  final String id, title, draft;
+  final DateTime createdAt, updatedAt;
+  final Map<String, String> records;
+  List<String> get recordIds => List.unmodifiable(records.keys);
+  String? get recordId => records.length == 1 ? records.keys.single : null;
+  String? get recordTitle => records.length == 1 ? records.values.single : null;
+  final String? serviceId, modelProfileId;
+  // First submitted endpoint, protocol and wire model of an independent chat.
+  final String? sentTarget;
+
+  AiConversation copyWith({
+    String? title,
+    DateTime? updatedAt,
+    String? draft,
+    String? sentTarget,
+    String? serviceId,
+    String? modelProfileId,
+  }) => AiConversation(
+    id: id,
+    title: title ?? this.title,
+    createdAt: createdAt,
+    updatedAt: updatedAt ?? this.updatedAt,
+    records: records,
+    draft: draft ?? this.draft,
+    sentTarget: sentTarget ?? this.sentTarget,
+    serviceId: serviceId ?? this.serviceId,
+    modelProfileId: modelProfileId ?? this.modelProfileId,
+  );
   Map<String, Object> toMap() => {
     'id': id,
     'title': title,
     'createdAt': createdAt.toUtc().toIso8601String(),
     'updatedAt': updatedAt.toUtc().toIso8601String(),
+    if (records.isNotEmpty) 'records': records,
+    'serviceId': ?serviceId,
+    'modelProfileId': ?modelProfileId,
+    if (draft.isNotEmpty) 'draft': draft,
+    'sentTarget': ?sentTarget,
   };
 }
 
@@ -595,9 +714,6 @@ class AiDocument {
     if (![1, 2].contains(schemaVersion) || map['sessionId'] != sessionId) {
       throw AiFailure(l10n.theAiDataVersionOrRecordingDoes);
     }
-    var runs = (map['runs'] as List)
-        .map((value) => AiRun.fromMap(Map<String, dynamic>.from(value as Map)))
-        .toList();
     var conversations = <AiConversation>[];
     var grants = <AiConsentGrant>[];
     if (schemaVersion == 2) {
@@ -613,7 +729,18 @@ class AiDocument {
                 AiConsentGrant.fromMap(Map<String, dynamic>.from(value as Map)),
           )
           .toList();
-    } else if (runs.any((run) => run.kind == AiRunKind.chat)) {
+    }
+    final scopes = {for (final c in conversations) c.id: c.records};
+    var runs = (map['runs'] as List).map((raw) {
+      final run = Map<String, dynamic>.from(raw as Map);
+      return AiRun.fromMap(
+        run,
+        allowsSource: (id) => sessionId == aiChatWorkspaceId
+            ? scopes[run['conversationId']]?.containsKey(id) == true
+            : id == sessionId,
+      );
+    }).toList();
+    if (schemaVersion == 1 && runs.any((run) => run.kind == AiRunKind.chat)) {
       final chatRuns = runs.where((run) => run.kind == AiRunKind.chat).toList();
       const legacyId = 'legacy-conversation';
       conversations = [

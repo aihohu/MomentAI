@@ -1,3 +1,4 @@
+import CoreFoundation
 import CryptoKit
 import Foundation
 
@@ -64,6 +65,33 @@ private struct ExportTextProjection {
   let fallbackTranscriptCount: Int
 }
 
+// The v1 canonical segments correspond one-to-one with live transcripts.
+// File transcription has its own windows; keep those anchors separate.
+enum PortablePostTranscription {
+  static func windows(_ raw: Any, samples: Int64) throws -> [[String: Any]] {
+    let invalid = SessionExportError.invalidArchive(
+      NativeStrings.text("native_invalid_source_fingerprint_or_segment_mapping_170"))
+    guard let rows = raw as? [[String: Any]], rows.count <= 100_000 else { throw invalid }
+    var previousEnd: Int64 = 0
+    return try rows.map { row in
+      func sample(_ key: String) throws -> Int64 {
+        guard let value = row[key] as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID(),
+          value.doubleValue >= 0, value.doubleValue <= Double(samples),
+          value.doubleValue == Double(value.int64Value)
+        else { throw invalid }
+        return value.int64Value
+      }
+      let start = try sample("startSample")
+      let end = try sample("endSample")
+      guard start >= previousEnd, end > start, let text = row["text"] as? String,
+        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, text.utf8.count <= 1_048_576
+      else { throw invalid }
+      previousEnd = end
+      return ["startSample": start, "endSample": end, "text": text]
+    }
+  }
+}
+
 final class SessionExporter {
   static let schemaVersion = 1
   static let canonicalTextSchemaVersion = 1
@@ -91,7 +119,7 @@ final class SessionExporter {
 
   func exportShare(directoryPath: String, format: String, readingText: String? = nil) throws -> URL
   {
-    guard ["text", "markdown", "audio"].contains(format) else {
+    guard ["text", "markdown", "audio", "original"].contains(format) else {
       throw SessionExportError.invalidArchive(
         NativeStrings.text("native_unsupported_sharing_format_67"))
     }
@@ -105,15 +133,52 @@ final class SessionExporter {
     }
     let root = sessionURL.deletingLastPathComponent().appendingPathComponent("Exports")
     try fileManager.createDirectory(at: root, withIntermediateDirectories: true)
+    let volume = try root.resourceValues(forKeys: [
+      .volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey,
+    ])
+    // Some mounted volumes report zero for important usage even when the
+    // ordinary capacity is available. Both figures are for this volume.
+    let free = max(
+      volume.volumeAvailableCapacityForImportantUsage ?? 0,
+      Int64(volume.volumeAvailableCapacity ?? 0)
+    )
+    if format == "original" {
+      guard let original = ImportedAudioOriginal.read(sessionURL) else {
+        throw SessionExportError.invalidArchive(NativeStrings.text("share_original_unavailable"))
+      }
+      let size = try fileSize(original.url)
+      guard size > 0, size <= free - 512 * 1_048_576 else {
+        throw SessionExportError.invalidArchive(
+          NativeStrings.text(
+            "native_not_enough_storage_leave_at_least_512_mib_free_and_try_again_65"))
+      }
+      let job = root.appendingPathComponent(
+        "\(safeName(store.sessionID))_original_\(UUID().uuidString)", isDirectory: true)
+      try fileManager.createDirectory(at: job, withIntermediateDirectories: false)
+      do {
+        let copy = job.appendingPathComponent(original.name)
+        try fileManager.copyItem(at: original.url, to: copy)
+        guard
+          copy.resolvingSymlinksInPath().path
+            == job.resolvingSymlinksInPath().appendingPathComponent(original.name).path,
+          (try copy.resourceValues(forKeys: [.isRegularFileKey])).isRegularFile == true,
+          try Self.sha256File(copy) == original.hash
+        else {
+          throw SessionExportError.invalidArchive(
+            NativeStrings.text("native_the_source_file_changed_while_being_read_145"))
+        }
+        return copy
+      } catch {
+        try? fileManager.removeItem(at: job)
+        throw error
+      }
+    }
     let ext = format == "audio" ? "wav" : format == "markdown" ? "md" : "txt"
     let url = root.appendingPathComponent(
       "\(safeName(store.sessionID))_\(UUID().uuidString).\(ext)")
     let partial = root.appendingPathComponent(".\(url.lastPathComponent).part")
     defer { try? fileManager.removeItem(at: partial) }
     let samples = (snapshot["lastCommittedSample"] as? NSNumber)?.int64Value ?? 0
-    let free =
-      try root.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
-      .volumeAvailableCapacityForImportantUsage ?? 0
     guard free >= (format == "audio" ? samples * 2 + 44 : 16 * 1_048_576) + 512 * 1_048_576 else {
       throw SessionExportError.invalidArchive(
         NativeStrings.text("native_not_enough_storage_leave_at_least_512_mib_free_and_try_again_65")
@@ -140,10 +205,15 @@ final class SessionExporter {
         NativeStrings.text("export_source", markdownTextLayer(projection.canonicalText)),
       ]
       if state == "completed_with_gaps" { lines.append(NativeStrings.text("export_gaps")) }
-      let body =
-        (format == "text" ? readingText : nil)
-        ?? speakerText.map(SpeakerTextContract.rendered)
-        ?? (projection.canonicalText["fullText"] as? String ?? "")
+      let body: String
+      if isMarkdown, var labeled = speakerText, let readingText {
+        labeled["fullText"] = readingText
+        body = SpeakerTextContract.rendered(labeled)
+      } else {
+        body =
+          readingText ?? speakerText.map(SpeakerTextContract.rendered)
+          ?? (projection.canonicalText["fullText"] as? String ?? "")
+      }
       lines += ["", body]
       let thoughts = projection.timeline.filter {
         $0["type"] as? String == "thought" && $0["captureState"] as? String == "committed"
@@ -174,7 +244,9 @@ final class SessionExporter {
     let sessionURL = URL(fileURLWithPath: directoryPath, isDirectory: true)
     let store = try SessionStore(directoryURL: sessionURL, create: false)
     var snapshot = try store.snapshot()
-    snapshot["state"] = try store.productSummary()["state"]
+    let summary = try store.productSummary()
+    snapshot["state"] = summary["state"]
+    snapshot["isAudioImport"] = summary["isAudioImport"]
     let state = snapshot["state"] as? String ?? "unknown"
     guard state == "completed" || state == "completed_with_gaps" else {
       throw SessionExportError.invalidState(state)
@@ -381,7 +453,7 @@ final class SessionExporter {
     store: SessionStore,
     snapshot: [String: Any]
   ) throws -> [StoredChunk] {
-    let chunks = try store.chunks().values.sorted { $0.index < $1.index }
+    let chunks = try store.readableChunks()
     guard !chunks.isEmpty else {
       throw SessionExportError.invalidChunk("The Session has no committed audio chunks.")
     }
@@ -637,7 +709,7 @@ final class SessionExporter {
       persistedFullText.isEmpty
       ? segments.compactMap { $0["text"] as? String }.joined(separator: "\n\n")
       : persistedFullText
-    let canonicalText: [String: Any] = [
+    var canonicalText: [String: Any] = [
       "schemaVersion": Self.canonicalTextSchemaVersion,
       "format": "org.hohu.momentai.canonical-text",
       "status": status,
@@ -654,6 +726,10 @@ final class SessionExporter {
       "fallbackSegmentCount": fallbackCount,
       "segments": segments,
     ]
+    if sources.isEmpty, let raw = payload["segments"] {
+      let windows = try PortablePostTranscription.windows(raw, samples: sourceAudioSamples)
+      if !windows.isEmpty { canonicalText["postTranscriptionSegments"] = windows }
+    }
     return ExportTextProjection(
       timeline: enrichedTimeline,
       canonicalText: canonicalText,
@@ -823,6 +899,11 @@ final class SessionExporter {
       {
         lines += [canonicalText["fullText"] as? String ?? "", ""]
       }
+    } else if !timeline.contains(where: {
+      $0["kind"] as? String == "transcript" && !(($0["displayText"] as? String) ?? "").isEmpty
+    }), let fullText = canonicalText["fullText"] as? String, !fullText.isEmpty {
+      // Imported audio can have a complete post-transcription but no live rows.
+      lines += [fullText, ""]
     }
     let speakerRows = Dictionary(
       uniqueKeysWithValues: ((speakerText?["segments"] as? [[String: Any]]) ?? []).map {

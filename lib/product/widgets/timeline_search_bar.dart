@@ -3,6 +3,7 @@ import 'package:momentai/l10n/app_localization.dart';
 
 import '../local_search.dart';
 import '../product_formatters.dart';
+import '../product_theme.dart';
 import 'search_highlighted_text.dart';
 
 class TimelineSearchBar extends StatelessWidget {
@@ -69,9 +70,23 @@ class TimelineSearchBar extends StatelessWidget {
                 onTapUpOutside: (_) => focusNode.unfocus(),
                 textInputAction: TextInputAction.search,
                 decoration: InputDecoration(
+                  floatingLabelBehavior: FloatingLabelBehavior.never,
                   labelText: isFullText
                       ? l10n.searchFullText
                       : l10n.searchTimelineTextAndNotes,
+                  fillColor: context.productColors.surfaceContainerLow,
+                  filled: true,
+                  isDense: true,
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: ProductMetrics.itemGap,
+                    vertical: ProductMetrics.inlineGap,
+                  ),
+                  enabledBorder: const OutlineInputBorder(
+                    borderRadius: BorderRadius.all(
+                      Radius.circular(ProductMetrics.controlRadius),
+                    ),
+                    borderSide: BorderSide.none,
+                  ),
                   prefixIcon: viewSwitcher ?? const Icon(Icons.search_rounded),
                   suffixIcon: query.isEmpty
                       ? null

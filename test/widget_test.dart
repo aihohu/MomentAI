@@ -151,7 +151,8 @@ void main() {
     final interruptionButton = find.byKey(
       const Key('inject-audio-interruption'),
     );
-    await tester.scrollUntilVisible(interruptionButton, 300);
+    await tester.scrollUntilVisible(interruptionButton.hitTestable(), 300);
+    await tester.pumpAndSettle();
     await tester.tap(interruptionButton);
     await tester.pumpAndSettle();
 
@@ -561,6 +562,9 @@ class FakePoCBridge implements PoCBridge {
     required int sampleOffset,
     required String anchorId,
     required String anchorType,
+    double speed = 1,
+    int? endSample,
+    bool playImmediately = true,
   }) async {
     playbackStartCount += 1;
     lastPlaybackSample = sampleOffset;
@@ -577,6 +581,9 @@ class FakePoCBridge implements PoCBridge {
   }
 
   PlaybackSoundSettings soundSettings = const PlaybackSoundSettings();
+
+  @override
+  Future<void> setPlaybackSpeed(double speed) async {}
 
   @override
   Future<PlaybackSoundSettings> getPlaybackSound() async => soundSettings;
@@ -808,7 +815,11 @@ class FakePoCBridge implements PoCBridge {
   Future<PoCSnapshot> snapshot() async => current;
 
   @override
-  Future<PoCSnapshot> start({String title = 'Stage 1 Capture Alpha'}) async {
+  Future<PoCSnapshot> start({
+    String title = 'Stage 1 Capture Alpha',
+    bool bailianRealtime = false,
+    bool recordingOnly = false,
+  }) async {
     startCount += 1;
     current = const PoCSnapshot(
       state: 'recording',

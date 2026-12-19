@@ -115,6 +115,7 @@ class RefinedFullTextDocument {
     required this.decodeMs,
     required this.realTimeFactor,
     required this.peakRssBytes,
+    this.requestedLanguage = 'auto',
     this.sourceTimelineFingerprint = '',
     this.composerVersion = refinedTimelineComposerVersion,
     this.canonicalTokens = const [],
@@ -126,6 +127,7 @@ class RefinedFullTextDocument {
   ) => RefinedFullTextDocument(
     sessionId: map['sessionId']?.toString() ?? '',
     modelId: map['modelId']?.toString() ?? '',
+    requestedLanguage: map['requestedLanguage']?.toString() ?? 'auto',
     fullText: map['fullText']?.toString() ?? '',
     sourceAudioSamples: _integer(map['sourceAudioSamples']),
     sampleRate: _integer(map['sampleRate'], fallback: 16000),
@@ -166,6 +168,7 @@ class RefinedFullTextDocument {
 
   final String sessionId;
   final String modelId;
+  final String requestedLanguage;
   final String fullText;
   final int sourceAudioSamples;
   final int sampleRate;
@@ -185,6 +188,7 @@ class RefinedFullTextDocument {
     'status': 'ready',
     'sessionId': sessionId,
     'modelId': modelId,
+    'requestedLanguage': requestedLanguage,
     'fullText': fullText,
     'sourceAudioSamples': sourceAudioSamples,
     'sampleRate': sampleRate,

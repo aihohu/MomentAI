@@ -124,3 +124,5 @@
 "camera_preview_focus" = "Camera preview. Tap to focus.";
 
 "camera_recording_check" = "Return to check recording";
+
+"share_original_unavailable" = "The original audio is missing or has changed.";

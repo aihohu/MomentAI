@@ -33,8 +33,6 @@ object SessionRecovery {
     }
 
     fun recover(store: SessionStore): Map<String, Any?> {
-        // Fail closed on damaged committed audio; retain every original file and row.
-        store.verifyChunks()
         val previous = store.db.rawQuery("SELECT * FROM recovery_report", null).use { c ->
             if (!c.moveToFirst()) {
                 null
@@ -43,11 +41,13 @@ object SessionRecovery {
                     "rpoMs" to c.getLong(c.getColumnIndexOrThrow("rpo_ms")),
                     "observedSamples" to c.getLong(c.getColumnIndexOrThrow("observed_samples")),
                     "discardedSamples" to c.getLong(c.getColumnIndexOrThrow("discarded_samples")),
-                    "quarantinedFiles" to c.getLong(c.getColumnIndexOrThrow("quarantined_files"))
+                    "quarantinedFiles" to c.getLong(c.getColumnIndexOrThrow("quarantined_files")),
+                    "corruptChunks" to c.getInt(c.getColumnIndexOrThrow("corrupt_chunks"))
                 )
             }
         }
         if (previous != null) {
+            store.verifyChunks()
             reconcileImages(store)
             val evidence = store.timeline().lastOrNull {
                 it["type"] == "session_recovered"
@@ -60,10 +60,18 @@ object SessionRecovery {
         check(store.status() !in SessionStore.terminalStates) {
             "This record does not require recovery."
         }
+        val prefix = store.verifiedAudioPrefix()
         val estimate = preview(store)
+        val excluded = (store.highWater() - prefix.samples).coerceAtLeast(0L)
+        // Count the first broken block only. Later blocks are unverified, not necessarily damaged.
+        val corrupt = if (prefix.damaged) 1 else 0
         store.setStatus("recovering")
         reconcileImages(store)
-        val registered = store.chunks().map { File(it["path"].toString()).canonicalFile }.toSet()
+        // Preserve every original registered file, including blocks after the first bad one.
+        val registered = mutableSetOf<File>()
+        store.db.rawQuery("SELECT path FROM chunks", null).use { rows ->
+            while (rows.moveToNext()) registered.add(File(store.directory, rows.getString(0)).canonicalFile)
+        }
         val audio = File(store.directory, "audio")
         for (file in audio.listFiles().orEmpty()) {
             if (file.extension == "part" ||
@@ -73,26 +81,34 @@ object SessionRecovery {
             }
         }
         val quarantined = audio.listFiles().orEmpty().filter { it.extension == "quarantine" }
-        val discarded = quarantined.sumOf { it.length() / 2 }
-        val rpo = maxOf((estimate["rpoMs"] as Number).toLong(), (discarded + 15) / 16)
-        val report = estimate + mapOf(
+        val discarded = excluded + quarantined.sumOf { it.length() / 2 }
+        val rpo = maxOf(
+            (estimate["rpoMs"] as Number).toLong() + (excluded + 15) / 16,
+            (discarded + 15) / 16
+        )
+        val report = mapOf(
+            "rpoKnown" to estimate["rpoKnown"],
+            "observedSamples" to estimate["observedSamples"],
+            "corruptChunks" to corrupt,
             "rpoMs" to rpo,
             "discardedSamples" to discarded,
             "quarantinedFiles" to quarantined.size
         )
         store.transaction {
             closePause(store)
+            // Publish the verified boundary, stop event and recovery evidence atomically.
+            // Original chunks, annotations and transcript rows are never rewritten.
+            store.db.execSQL(
+                "UPDATE session SET last_committed_sample=?,next_chunk_index=?",
+                arrayOf<Any>(prefix.samples, prefix.count)
+            )
             store.event(
                 "session_recovered",
-                payload = mapOf(
-                    "reason" to "process_ended",
-                    "rpoMs" to rpo,
-                    "rpoKnown" to estimate["rpoKnown"],
+                payload = report + mapOf(
+                    "reason" to if (prefix.damaged) "damaged_audio" else "process_ended",
                     "rpoIsUpperBound" to true,
-                    "observedSamples" to estimate["observedSamples"],
-                    "discardedSamples" to discarded,
-                    "quarantinedFiles" to quarantined.size,
-                    "corruptChunks" to 0
+                    "excludedCommittedSamples" to excluded,
+                    "verifiedSamples" to prefix.samples
                 )
             )
             // An unexpected process end is explicit even when all durable blocks survive.
@@ -101,8 +117,8 @@ object SessionRecovery {
             store.db.execSQL(
                 "INSERT INTO recovery_report VALUES(?,?,?,?,?,?,?,?,?,?)",
                 arrayOf(
-                    store.id, "completed_with_gaps", store.highWater(), store.chunks().size,
-                    estimate["observedSamples"], discarded, rpo, quarantined.size, 0, SessionStore.now()
+                    store.id, "completed_with_gaps", prefix.samples, prefix.count,
+                    estimate["observedSamples"], discarded, rpo, quarantined.size, corrupt, SessionStore.now()
                 )
             )
         }
@@ -116,9 +132,11 @@ object SessionRecovery {
                 "state" to store.status(),
                 "lastCommittedSample" to store.highWater(),
                 "rpoPass" to
-                    (report["rpoKnown"] == true && (report["rpoMs"] as Number).toLong() <= 2000),
+                    (
+                        report["rpoKnown"] == true && report["corruptChunks"] == 0 &&
+                            (report["rpoMs"] as Number).toLong() <= 2000
+                        ),
                 "rpoIsUpperBound" to true,
-                "corruptChunks" to 0,
                 "imageCommittedCount" to
                     events.count { it["type"] == "image" && it["captureState"] == "committed" },
                 "imageFailedCount" to

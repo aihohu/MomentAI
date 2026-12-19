@@ -142,7 +142,11 @@ class SessionStore(val directory: File, schema: String? = null, title: String = 
         val result = mutableListOf<Map<String, Any?>>()
         var start = 0L
         db.rawQuery(
-            "SELECT chunk_index,path,sample_count FROM chunks ORDER BY chunk_index",
+            // The rows behind a damaged block remain in SQLite as evidence.
+            // Only the prefix committed by recovery can feed playback or ASR.
+            """SELECT chunk_index,path,sample_count FROM chunks
+                WHERE chunk_index >= 0 AND chunk_index < (SELECT next_chunk_index FROM session)
+                ORDER BY chunk_index""",
             null
         ).use {
             while (it.moveToNext()) {
@@ -226,10 +230,11 @@ class SessionStore(val directory: File, schema: String? = null, title: String = 
     }
 
     fun timeline(): List<Map<String, Any?>> {
+        val limit = highWater()
         val result = mutableListOf<Map<String, Any?>>()
         db.rawQuery(
-            "SELECT * FROM transcript_segments ORDER BY start_sample,created_at_wall",
-            null
+            "SELECT * FROM transcript_segments WHERE end_sample<=? ORDER BY start_sample,created_at_wall",
+            arrayOf(limit.toString())
         ).use { c ->
             while (c.moveToNext()) {
                 result.add(
@@ -251,6 +256,9 @@ class SessionStore(val directory: File, schema: String? = null, title: String = 
         }
         db.rawQuery("SELECT * FROM events ORDER BY seq", null).use { c ->
             while (c.moveToNext()) {
+                if (c.long("sample_offset") > limit) continue
+                val payload = JSONObject(c.text("payload_json"))
+                if ((payload.sample("toSample") ?: 0L) > limit) continue
                 result.add(
                     mapOf(
                         "kind" to "event",
@@ -259,12 +267,12 @@ class SessionStore(val directory: File, schema: String? = null, title: String = 
                         "sampleOffset" to c.long("sample_offset"),
                         "atMs" to c.long("sample_offset") / 16,
                         "wallTime" to c.text("wall_time"),
-                        "payload" to jsonMap(JSONObject(c.text("payload_json")))
+                        "payload" to jsonMap(payload)
                     )
                 )
             }
         }
-        result.addAll(captureEvents())
+        result.addAll(captureEvents().filter { (it["sampleOffset"] as Number).toLong() <= limit })
         return result.sortedWith(
             compareBy<Map<String, Any?>> {
                 (it["sampleOffset"] as Number).toLong()
@@ -281,11 +289,28 @@ class SessionStore(val directory: File, schema: String? = null, title: String = 
         )
     }
 
+    /** Include local import provenance for display without adding it to portable exports. */
+    fun productSummary(): Map<String, Any?> {
+        val facts = summary()
+        val file = File(directory, "import_provenance.json")
+        if (!file.isFile || file.length() !in 1L..65_535L) return facts
+        val sourceId = try {
+            JSONObject(file.readText()).opt("sourceSessionId") as? String
+        } catch (_: java.io.IOException) {
+            null
+        } catch (_: org.json.JSONException) {
+            null
+        }
+        return if (sourceId.isNullOrBlank()) facts else facts + ("importedFromSessionId" to sourceId)
+    }
+
     fun summary(): Map<String, Any?> = db.rawQuery("SELECT * FROM session", null).use { c ->
         check(c.moveToFirst())
         val state = c.text("status")
         mapOf(
             "sessionId" to id, "directory" to directory.path, "title" to c.text("title"),
+            "isAudioImport" to File(directory, "audio_import.json").isFile,
+            "originalAudioName" to (ImportedAudioOriginal.read(directory)?.name ?: ""),
             "state" to state, "startedAtWall" to c.text("started_at_wall"),
             "stoppedAtWall" to c.text("stopped_at_wall"),
             "sampleRate" to 16000, "durationSamples" to c.long("last_committed_sample"),
@@ -293,21 +318,71 @@ class SessionStore(val directory: File, schema: String? = null, title: String = 
             "chunkCount" to c.long("next_chunk_index"),
             "recoveryCount" to c.long("recovery_count"),
             "hasConfirmedGaps" to (state == "completed_with_gaps"),
+            "hasTranscriptionGaps" to hasPendingTranscriptionGaps(c.long("last_committed_sample")),
             "exportAvailable" to
                 (
                     state in setOf("completed", "completed_with_gaps") &&
                         c.long("last_committed_sample") > 0
                     ),
             "transcriptCount" to number(
-                "SELECT COUNT(*) FROM transcript_segments WHERE is_final=1"
+                "SELECT COUNT(*) FROM transcript_segments WHERE is_final=1 AND end_sample<=(SELECT last_committed_sample FROM session)"
             ),
             "imageCount" to captureCount("image"), "thoughtCount" to captureCount("thought"),
             "bookmarkCount" to captureCount("bookmark")
         )
     }
 
+    private fun hasPendingTranscriptionGaps(limit: Long): Boolean {
+        val gaps = mutableSetOf<Pair<Long, Long>>()
+        val filled = mutableSetOf<Pair<Long, Long>>()
+        val sql = """SELECT type,sample_offset,payload_json FROM events
+            WHERE type IN ('bailian_transcription_gap','bailian_transcription_gap_filled')"""
+        db.rawQuery(sql, null).use { rows ->
+            while (rows.moveToNext()) {
+                val data = try {
+                    JSONObject(rows.getString(2))
+                } catch (_: org.json.JSONException) {
+                    continue
+                }
+                val start = data.sample("fromSample") ?: continue
+                val end = data.sample("toSample") ?: continue
+                if (start != rows.getLong(1) || start < 0 || end <= start || end > limit) continue
+                if (rows.getString(0) == "bailian_transcription_gap") {
+                    gaps.add(start to end)
+                    continue
+                }
+                if ((data.opt("modelId") as? String).isNullOrBlank()) continue
+                val segments = data.optJSONArray("segments") ?: continue
+                var cursor = start
+                if (segments.length() > 0 && (0 until segments.length()).all { index ->
+                        val segment = segments.optJSONObject(index) ?: return@all false
+                        val first = segment.sample("startSample") ?: return@all false
+                        val last = segment.sample("endSample") ?: return@all false
+                        if (first < cursor || last <= first || last > end ||
+                            (segment.opt("text") as? String).isNullOrBlank()
+                        ) {
+                            return@all false
+                        }
+                        cursor = last
+                        true
+                    }
+                ) {
+                    filled.add(start to end)
+                }
+            }
+        }
+        return !filled.containsAll(gaps)
+    }
+
+    private fun JSONObject.sample(key: String): Long? = when (val value = opt(key)) {
+        is Int -> value.toLong()
+        is Long -> value
+        else -> null
+    }
+
     private fun captureCount(type: String) = number(
-        "SELECT COUNT(*) FROM capture_events WHERE type=? AND capture_state='committed'",
+        """SELECT COUNT(*) FROM capture_events WHERE type=? AND capture_state='committed'
+            AND sample_offset<=(SELECT last_committed_sample FROM session)""",
         arrayOf(type)
     )
 
@@ -490,36 +565,41 @@ class SessionStore(val directory: File, schema: String? = null, title: String = 
     }
 
     fun rename(title: String) {
-        require(
-            title.trim().isNotEmpty() && title.trim().codePointCount(0, title.trim().length) <= 120
-        )
+        require(RecordingTitle.valid(title.trim()))
         check(status() in terminalStates)
         db.execSQL("UPDATE session SET title=?", arrayOf(title.trim()))
     }
 
-    fun verifyChunks() {
-        var count = 0
-        var samples = 0L
+    internal fun verifiedAudioPrefix(): AudioPrefix {
+        val expected = highWater()
+        val expectedCount = number("SELECT next_chunk_index FROM session")
         db.rawQuery("SELECT * FROM chunks ORDER BY chunk_index", null).use { c ->
-            while (c.moveToNext()) {
-                check(c.long("chunk_index") == count.toLong()) { "Non-contiguous audio chunks." }
-                val file = File(directory, c.text("path")).canonicalFile
-                check(file.parentFile == File(directory, "audio").canonicalFile)
-                check(file.length() == c.long("byte_count") && file.length() <= 16L * 1024 * 1024)
-                val bytes = file.readBytes()
-                check(
-                    bytes.size.toLong() == c.long("byte_count") &&
-                        bytes.size.toLong() == c.long("sample_count") * 2
-                )
-                check(sha256(bytes) == c.text("sha256")) { "Audio checksum mismatch." }
-                samples += bytes.size / 2
-                count++
+            val rows = generateSequence {
+                if (!c.moveToNext()) {
+                    null
+                } else {
+                    AudioChunkRow(
+                        c.long("chunk_index"),
+                        c.text("path"),
+                        c.long("sample_count"),
+                        c.long("byte_count"),
+                        c.text("sha256")
+                    )
+                }
+            }
+            // Only a previously sealed recovery may have intentionally retained a tail.
+            return verifyAudioPrefix(directory, expected, expectedCount, rows) {
+                number(
+                    """SELECT COUNT(*) FROM recovery_report WHERE corrupt_chunks>0
+                        AND last_committed_sample=? AND next_chunk_index=?""",
+                    arrayOf(expected.toString(), expectedCount.toString())
+                ) == 1L
             }
         }
-        check(
-            samples == highWater() &&
-                count.toLong() == number("SELECT next_chunk_index FROM session")
-        )
+    }
+
+    fun verifyChunks() {
+        check(!verifiedAudioPrefix().damaged) { "Committed audio is incomplete or corrupt." }
     }
 
     override fun close() {
@@ -569,18 +649,24 @@ class SessionStore(val directory: File, schema: String? = null, title: String = 
                 title
             )
         }
-        fun list(root: File): List<Map<String, Any?>> = (root.listFiles() ?: emptyArray())
+        fun list(root: File): List<Map<String, Any?>> = checkNotNull(root.listFiles()) {
+            "Could not read the recordings directory."
+        }
             .filter {
                 it.isDirectory && it.name.startsWith("session_") &&
                     File(it, "session.sqlite").isFile
             }
-            .map { SessionStore(resolve(root, it.path)).use { store -> store.summary() } }
+            .map { SessionStore(resolve(root, it.path)).use { store -> store.productSummary() } }
             .sortedByDescending { it["startedAtWall"].toString() }
         fun storage(context: Context): Map<String, Any?> {
             val root = root(context)
             val stat = StatFs(root.path)
+            val exports = File(context.cacheDir, "MomentAIExports")
             return mapOf(
-                "appUsedBytes" to root.walkTopDown().filter(File::isFile).sumOf(File::length),
+                "appUsedBytes" to listOf(root, exports).sumOf { location ->
+                    location.walkTopDown().onFail { _, error -> throw error }
+                        .filter(File::isFile).sumOf(File::length)
+                },
                 "availableBytes" to stat.availableBytes,
                 "totalBytes" to stat.totalBytes,
                 "minimumRequiredBytes" to MINIMUM_FREE_BYTES,
@@ -618,3 +704,42 @@ class SessionStore(val directory: File, schema: String? = null, title: String = 
 
 private fun Cursor.text(name: String) = getString(getColumnIndexOrThrow(name)) ?: ""
 private fun Cursor.long(name: String) = getLong(getColumnIndexOrThrow(name))
+
+internal data class ImportedAudioOriginal(val file: File, val name: String, val hash: String) {
+    companion object {
+        fun read(directory: File): ImportedAudioOriginal? {
+            val root = directory.canonicalFile
+            val marker = File(root, "audio_import.json")
+            if (marker != marker.canonicalFile || !marker.isFile || marker.length() !in 1L..65536L) return null
+            val meta = runCatching { JSONObject(marker.readText()) }.getOrNull() ?: return null
+            val hash = meta.optString("sha256")
+            val path = meta.optString("sourcePath")
+            val ext = path.substringAfterLast('.', "")
+            if (meta.optString("type") != "audio-import" || !Regex("[0-9a-f]{64}").matches(hash) ||
+                ext !in setOf("mp3", "m4a", "wav") || path != "source/$hash.$ext"
+            ) {
+                return null
+            }
+            val original = File(root, path)
+            if (original != original.canonicalFile || !original.isFile) return null
+            val leaf = meta.optString("originalName").replace('\\', '/').substringAfterLast('/')
+            val clean = leaf.map {
+                if (it.isISOControl() || Character.getType(it) == Character.FORMAT.toInt() ||
+                    it == ':'
+                ) {
+                    '_'
+                } else {
+                    it
+                }
+            }.joinToString("")
+            val name = if (!clean.startsWith(".") && clean.toByteArray().size <= 255 &&
+                clean.substringAfterLast('.', "").lowercase() == ext
+            ) {
+                clean
+            } else {
+                "audio.$ext"
+            }
+            return ImportedAudioOriginal(original, name, hash)
+        }
+    }
+}

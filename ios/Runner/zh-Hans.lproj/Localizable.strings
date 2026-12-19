@@ -124,3 +124,5 @@
 "camera_preview_focus" = "相机取景，点按对焦";
 
 "camera_recording_check" = "请返回查看录音状态";
+
+"share_original_unavailable" = "导入的原音频已丢失或发生变化。";

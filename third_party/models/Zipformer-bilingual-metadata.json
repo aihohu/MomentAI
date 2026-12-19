@@ -1,0 +1,6 @@
+{
+  "id": "csukuangfj/k2fsa-zipformer-bilingual-zh-en-t",
+  "sha": "e2382758de9a0219b4efe682b95af30b399db3b8",
+  "license": "apache-2.0",
+  "originalModel": "https://huggingface.co/pfluo/k2fsa-zipformer-chinese-english-mixed"
+}

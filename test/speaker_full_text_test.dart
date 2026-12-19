@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:momentai/core/asr/full_text_refinement_service.dart';
 import 'package:momentai/domain/speaker/speaker_diarization.dart';
 import 'package:momentai/domain/timeline/timeline_item.dart';
 import 'package:momentai/domain/transcript/refined_full_text.dart';
@@ -70,6 +71,53 @@ void main() {
       expect(removed.text, output.text);
     },
   );
+
+  FullTextSearchDocument projectImported(List<Map<String, Object?>> windows) =>
+      projectFullTextForSearch(
+        sessionId: speakers.sessionId,
+        timeline: const [],
+        speakers: speakers,
+        refinement: FullTextRefinementSnapshot(
+          status: FullTextRefinementStatus.ready,
+          document: RefinedFullTextDocument.fromMap({
+            'sessionId': speakers.sessionId,
+            'sourceAudioSamples': speakers.sourceAudioSamples,
+            'sampleRate': speakers.sampleRate,
+            'composerVersion': refinedTimelineComposerVersion,
+            'sourceTimelineFingerprint': sourceTimelineFingerprint(const []),
+            'fullText': '第一段，第二段。',
+            'segments': windows,
+          }),
+        ),
+      );
+
+  test('speaker view retains imported post-transcription window anchors', () {
+    final output = projectImported([
+      {'startSample': 0, 'endSample': 3200, 'text': '第一段'},
+      {'startSample': 4000, 'endSample': 8000, 'text': '第二段'},
+    ]);
+    expect(
+      output.paragraphs.map((p) => p.item.type),
+      everyElement('postTranscript'),
+    );
+    expect(output.paragraphs.map((p) => p.label), ['林[主持]', '林[主持]']);
+    expect(output.paragraphs.map((p) => p.textLayer.name), [
+      'refined',
+      'refined',
+    ]);
+    final hit = output.search('第二段').single;
+    expect(hit.sourceLabel, '精修分段全文');
+    expect(hit.playbackItem?.sampleOffset, 4000);
+    expect(hit.playbackItem?.endSample, 8000);
+  });
+
+  test('speaker view keeps untimed archive text readable and searchable', () {
+    final output = projectImported([]);
+    expect(output.text, '第一段，第二段。');
+    expect(output.paragraphs, isEmpty);
+    expect(output.anchors, isEmpty);
+    expect(output.search('第二段').single.playbackItem, isNull);
+  });
 
   test('speaker result from another recording cannot label the text', () {
     final output = projectFullTextForSearch(

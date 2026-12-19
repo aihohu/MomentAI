@@ -60,6 +60,9 @@ class SessionSummary {
     required this.hasConfirmedGaps,
     required this.exportAvailable,
     this.stoppedAt,
+    this.isAudioImport = false,
+    this.originalAudioName = '',
+    this.hasTranscriptionGaps = false,
     this.importedFromSessionId = '',
   });
 
@@ -83,6 +86,9 @@ class SessionSummary {
       recoveryCount: _integer(map['recoveryCount']),
       hasConfirmedGaps: map['hasConfirmedGaps'] == true,
       exportAvailable: map['exportAvailable'] == true,
+      isAudioImport: map['isAudioImport'] == true,
+      originalAudioName: map['originalAudioName']?.toString() ?? '',
+      hasTranscriptionGaps: map['hasTranscriptionGaps'] == true,
       importedFromSessionId: map['importedFromSessionId']?.toString() ?? '',
     );
   }
@@ -102,8 +108,11 @@ class SessionSummary {
   final int bookmarkCount;
   final int recoveryCount;
   final bool hasConfirmedGaps;
+  final bool hasTranscriptionGaps;
   final bool exportAvailable;
   final String importedFromSessionId;
+  final bool isAudioImport;
+  final String originalAudioName;
 
   int get anchorCount => imageCount + thoughtCount + bookmarkCount;
 }

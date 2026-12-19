@@ -48,6 +48,13 @@ class RecordingRuntime private constructor(private val context: Context) {
     private var interruptionAt = 0L
     private var testAvailableBytes: Long? = null
     private var state = "idle"
+    private var recordingOnly = false
+    private var bailianRealtime = false
+    private var cloudStoppedAtSample: Long? = null
+    private var localFromSample: Long? = null
+
+    @Volatile var pcmEvents: ((Map<String, Any?>) -> Unit)? = null
+    private val pcmSlots = java.util.concurrent.Semaphore(12)
     private var acceptedSamples = 0L
     private var committedSamples = 0L
     private var chunkCount = 0
@@ -109,7 +116,7 @@ class RecordingRuntime private constructor(private val context: Context) {
 
     val active: Boolean get() = latest["state"] in activeStates || startReply != null
 
-    fun start(title: String, reply: NativeReply) {
+    fun start(title: String, reply: NativeReply, bailian: Boolean = false, recordingOnly: Boolean = false) {
         check(Looper.myLooper() == Looper.getMainLooper())
         if (active) {
             reply(Result.failure(IllegalStateException("Recording is already active.")))
@@ -126,7 +133,10 @@ class RecordingRuntime private constructor(private val context: Context) {
             val intent = Intent(
                 context,
                 RecordingService::class.java
-            ).setAction(RecordingService.START).putExtra("title", title)
+            ).setAction(RecordingService.START)
+                .putExtra("title", title)
+                .putExtra("bailianRealtime", bailian)
+                .putExtra("recordingOnly", recordingOnly)
             if (Build.VERSION.SDK_INT >=
                 26
             ) {
@@ -147,7 +157,7 @@ class RecordingRuntime private constructor(private val context: Context) {
         }
     }
 
-    fun serviceStarted(owner: RecordingService, title: String) {
+    fun serviceStarted(owner: RecordingService, title: String, bailian: Boolean, recordingOnly: Boolean) {
         // Never resurrect capture after a service timeout or process recreation.
         if (startReply == null) {
             owner.finishRecording()
@@ -171,6 +181,10 @@ class RecordingRuntime private constructor(private val context: Context) {
                 pauseCount = 0
                 error = null
                 interrupted = false
+                this.recordingOnly = recordingOnly
+                bailianRealtime = bailian && !recordingOnly
+                cloudStoppedAtSample = null
+                localFromSample = null
                 store = SessionStore.create(context, title)
                 receipt = CaptureReceipt(store!!.directory, store!!.id)
                 startedNs = SystemClock.elapsedRealtimeNanos()
@@ -187,7 +201,7 @@ class RecordingRuntime private constructor(private val context: Context) {
                 state = "recording"
                 store!!.transaction {
                     store!!.setStatus(state)
-                    store!!.event("session_started")
+                    store!!.event("session_started", payload = if (recordingOnly) mapOf("recordingOnly" to true) else emptyMap())
                 }
                 receipt!!.save(acceptedSamples, committedSamples, state, true)
                 publish("session_started")
@@ -319,6 +333,21 @@ class RecordingRuntime private constructor(private val context: Context) {
                     val now = SystemClock.elapsedRealtime()
                     maximumReadGapMs = maxOf(maximumReadGapMs, now - lastAudioAt)
                     lastAudioAt = now
+                    val handler = pcmEvents
+                    if (bailianRealtime && cloudStoppedAtSample == null && handler != null && pcmSlots.tryAcquire()) {
+                        val frame = mapOf(
+                            "sessionId" to store!!.id,
+                            "startSample" to acceptedSamples,
+                            "pcm" to buffer.copyOf(count)
+                        )
+                        main.post {
+                            try {
+                                if (handler === pcmEvents) runCatching { handler(frame) }
+                            } finally {
+                                pcmSlots.release()
+                            }
+                        }
+                    }
                     acceptedSamples += count / 2
                     val screenOff = !power.isInteractive
                     val background = visibleActivities.get() == 0
@@ -374,6 +403,14 @@ class RecordingRuntime private constructor(private val context: Context) {
         }
         runCatching { receipt?.save(acceptedSamples, committedSamples, state, true) }
         publish("audio_interruption_began")
+    }
+
+    fun stopCloudAudio(sessionId: String?, useLocal: Boolean, reply: NativeReply) = operation(reply, false) {
+        check(bailianRealtime && store?.id == sessionId && state in setOf("recording", "interrupted", "paused"))
+        if (cloudStoppedAtSample == null) cloudStoppedAtSample = acceptedSamples
+        if (useLocal && localFromSample == null) localFromSample = acceptedSamples
+        publish("cloud_audio_stopped")
+        null
     }
 
     fun pause(reply: NativeReply) = operation(reply) {
@@ -466,7 +503,9 @@ class RecordingRuntime private constructor(private val context: Context) {
         assets.submit { }.get(20, java.util.concurrent.TimeUnit.SECONDS)
         store!!.finishPendingImages()
         check(acceptedSamples == committedSamples) { "Not all received audio was committed." }
-        state = if (interrupted) "completed_with_gaps" else "completed"
+        // Keep finalizing active until SQLite has committed both facts. A failed
+        // commit must go through interruptCapture so Stop can be retried.
+        val terminalState = if (interrupted) "completed_with_gaps" else "completed"
         store!!.transaction {
             store!!.event(
                 "session_stopped",
@@ -480,8 +519,10 @@ class RecordingRuntime private constructor(private val context: Context) {
                     "maximumUncommittedSamples" to maximumUncommittedSamples
                 )
             )
-            store!!.setStatus(state, stopped = true)
+            store!!.setStatus(terminalState, stopped = true)
         }
+        state = terminalState
+        error = null
         runCatching { receipt?.save(acceptedSamples, committedSamples, state, true) }
         publish("session_stopped")
         main.post {
@@ -639,9 +680,11 @@ class RecordingRuntime private constructor(private val context: Context) {
 
     private fun publish(event: String? = null, chunk: Map<String, Any?>? = null) {
         val value = mapOf(
-            "state" to state, "sessionId" to (store?.id ?: ""),
+            "state" to state, "sessionId" to (store?.id ?: ""), "bailianRealtime" to bailianRealtime,
+            "recordingOnly" to recordingOnly,
+            "cloudStoppedAtSample" to cloudStoppedAtSample, "localFromSample" to localFromSample,
             "directory" to (store?.directory?.path ?: ""), "capturedMs" to acceptedSamples / 16,
-            "committedMs" to committedSamples / 16,
+            "committedMs" to committedSamples / 16, "lastCommittedSample" to committedSamples,
             "rpoMs" to (acceptedSamples - committedSamples) / 16,
             "canResumeAfterInterruption" to true, "chunkCount" to chunkCount, "event" to event,
             "chunk" to chunk, "error" to error,

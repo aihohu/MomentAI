@@ -17,6 +17,10 @@ void main() {
       expect(texts['MomentAI logo'], contains('Copyright 2026 hohu.org'));
       expect(texts['Zipformer 14M'], contains('Apache License'));
       expect(
+        texts['Zipformer small bilingual Chinese-English'],
+        contains('Apache License'),
+      );
+      expect(
         texts['SenseVoice Small'],
         contains('FunASR Model Open Source License Agreement'),
       );

@@ -109,4 +109,5 @@
     <string name="camera_saving_before_return">Saving photo… Returning to recording</string>
     <string name="camera_saved_count">%1$s saved</string>
     <string name="camera_preview_focus">Camera preview. Tap to focus.</string>
+    <string name="share_original_unavailable">The original audio is missing or has changed.</string>
 </resources>

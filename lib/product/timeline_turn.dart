@@ -1,6 +1,7 @@
 import 'package:flutter/widgets.dart' show StringCharacters;
 
 import '../domain/speaker/speaker_diarization.dart';
+import '../domain/timeline/transcription_gap.dart';
 import 'local_search.dart';
 import 'reading_text.dart';
 import 'speaker_localization.dart';
@@ -99,6 +100,8 @@ List<TimelineTurn> groupTimelineTurns(
     if (pending.isNotEmpty &&
         item.isTranscript &&
         pending.last.source.isTranscript &&
+        (item.type == gapTranscriptType) ==
+            (pending.last.source.type == gapTranscriptType) &&
         sameVoice &&
         (id != null || natural) &&
         display.textLayer == pending.last.textLayer &&

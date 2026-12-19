@@ -4,9 +4,13 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:momentai/l10n/app_localization.dart';
 
+import 'core/asr/bailian_recording.dart';
+import 'core/asr/bailian_settings.dart';
 import 'core/asr/full_text_refinement_service.dart';
 import 'core/asr/sherpa_onnx_transcription_provider.dart';
+import 'core/asr/speech_usage.dart';
 import 'core/asr/stage1_transcription_controller.dart';
+import 'core/asr/transcription_provider.dart';
 import 'core/capture/capture_gateway.dart';
 import 'core/models/local_model_manager.dart';
 import 'core/playback/stage1_playback_controller.dart';
@@ -18,15 +22,23 @@ import 'core/system/product_system_gateway.dart';
 import 'l10n/language_controller.dart';
 import 'poc/poc_bridge.dart';
 import 'poc/poc_page.dart';
+import 'product/appearance_preference.dart';
 import 'product/product_shell.dart';
 import 'product/product_theme.dart';
+import 'product/widgets/product_system_bars.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   registerProjectLicenses();
   final languageController = LanguageController();
-  await languageController.initialize();
+  final appearancePreference = AppearancePreference();
+  await Future.wait([
+    languageController.initialize(),
+    appearancePreference.initialize(),
+  ]);
   final bridge = NativePoCBridge();
+  final speechSettings = BailianSettings();
+  await speechSettings.initialize();
   late final SenseVoiceFullTextRefinementService fullTextRefinementService;
   late final Stage1TranscriptionController transcriptionController;
   late final SherpaSpeakerDiarizationService speakerDiarizationService;
@@ -47,6 +59,31 @@ Future<void> main() async {
   );
   localModelManager.attachRuntimeSwitcher(transcriptionProvider);
   transcriptionController = Stage1TranscriptionController(
+    shouldWarmUpRealtime: () async {
+      final snapshot = await bridge.snapshot();
+      if (snapshot.recordingOnly && snapshot.isActiveCapture) return false;
+      return await localModelManager.missingSelectedRealtimeModel() == null;
+    },
+    bailian: BailianRecording(
+      bridge,
+      speechSettings,
+      saveUsage: (directory, attempt) => SpeechUsageStore.save(
+        directory,
+        attempt,
+        prepareDirectory: defaultTargetPlatform == TargetPlatform.iOS
+            ? (path) => const PlatformLocalModelStorageProbe().prepareStorage(
+                path,
+                verifyBackupExclusion: true,
+              )
+            : null,
+      ),
+      localWorkerActive: (id) =>
+          transcriptionController.isLocalWorkerActive(id),
+      localModelReady: () =>
+          transcriptionController.workerState.status ==
+              TranscriptionWorkerStatus.ready &&
+          !transcriptionController.modelFaultActive,
+    ),
     bridge: bridge,
     provider: transcriptionProvider,
     fullTextRefinementService: fullTextRefinementService,
@@ -70,6 +107,7 @@ Future<void> main() async {
   runApp(
     MomentAIApp(
       languageController: languageController,
+      appearancePreference: appearancePreference,
       bridge: bridge,
       fullTextRefinementService: fullTextRefinementService,
       localModelManager: localModelManager,
@@ -96,9 +134,11 @@ class MomentAIApp extends StatelessWidget {
     this.captureGateway,
     this.systemGateway,
     this.languageController,
+    this.appearancePreference,
   });
 
   final LanguageController? languageController;
+  final AppearancePreference? appearancePreference;
   final PoCBridge bridge;
   final FullTextRefinementService? fullTextRefinementService;
   final LocalModelManager? localModelManager;
@@ -122,6 +162,8 @@ class MomentAIApp extends StatelessWidget {
             captureGateway != null &&
             systemGateway != null
         ? MomentAIProductShell(
+            appearancePreference: appearancePreference,
+            bailian: transcriptionController?.bailian,
             sessionRepository: sessionRepository!,
             captureGateway: captureGateway!,
             systemGateway: systemGateway!,
@@ -154,19 +196,21 @@ class MomentAIApp extends StatelessWidget {
       onGenerateTitle: (context) => context.strings.momentai,
       debugShowCheckedModeBanner: false,
       theme: buildProductTheme(),
+      darkTheme: buildProductTheme(brightness: Brightness.dark),
+      themeMode: appearancePreference?.mode ?? ThemeMode.system,
+      builder: (context, child) => ProductSystemBars(child: child!),
       locale: languageController?.locale ?? applicationLocale,
       supportedLocales: AppLocalizations.supportedLocales,
       localizationsDelegates: AppLocalizations.localizationsDelegates,
       home: home,
     );
     final controller = languageController;
-    if (controller == null) return application();
-    return LanguageScope(
-      controller: controller,
-      child: AnimatedBuilder(
-        animation: controller,
-        builder: (context, child) => application(),
-      ),
+    final app = ListenableBuilder(
+      listenable: Listenable.merge([controller, appearancePreference]),
+      builder: (context, child) => application(),
     );
+    return controller == null
+        ? app
+        : LanguageScope(controller: controller, child: app);
   }
 }

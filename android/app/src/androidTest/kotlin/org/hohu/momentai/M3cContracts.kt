@@ -17,6 +17,7 @@ internal class M3cContracts(private val instrumentation: Instrumentation, privat
         val exports = File(temp, "Exports")
         val transfer = SessionArchive(context, root, exports, { 10_000_000_000 })
         try {
+            audioImportContracts(File(temp, "AudioSessions").apply { mkdirs() })
             val golden = fixture("speaker-text-v1.json").use {
                 SessionStore.jsonMap(org.json.JSONObject(it.bufferedReader().readText()))
             }
@@ -85,7 +86,7 @@ internal class M3cContracts(private val instrumentation: Instrumentation, privat
             check(StoredSessionZip.sha(File(directory, "session.sqlite")) == before)
             val copy = transfer.commit(conflict.str("token"), true)
             check(
-                copy["sessionId"] != imported["sessionId"] && copy.str("title").endsWith("（导入副本）")
+                copy["sessionId"] != imported["sessionId"] && copy.str("title").endsWith(NativeStrings.text(R.string.export_copy))
             )
             SessionStore(File(copy.str("directory"))).use {
                 check(PortableText.loadSpeakers(it)!!["sessionId"] == copy["sessionId"])
@@ -169,7 +170,7 @@ internal class M3cContracts(private val instrumentation: Instrumentation, privat
             val readingFile = transfer.share(imported.str("sessionId"), "text", readingText)
             val readingCopy = transfer.readText(imported.str("sessionId"), readingText)
             check(readingFile.readText() == readingCopy && readingCopy.contains(readingText))
-            check(readingCopy.contains("文字来源：") && !readingCopy.contains(PortableText.NOTICE))
+            check(readingCopy.contains(NativeStrings.text(R.string.export_source, "")) && !readingCopy.contains(PortableText.NOTICE))
             check(PortableText.read(speakerFile) == previousSpeaker)
             checks += "reading_paragraphs_match_txt_and_copy_without_changing_speakers"
             val low = SessionArchive(context, root, exports, { 1 })
@@ -427,5 +428,119 @@ internal class M3cContracts(private val instrumentation: Instrumentation, privat
         // Leave only public Android output in the test cache for independent iOS validation.
         val output = File(context.cacheDir, "m3c-public-export.momentai")
         File(exported.str("archivePath")).copyTo(output, overwrite = true)
+    }
+    private fun audioImportContracts(root: File) {
+        val importer = AudioFileImport(context, root)
+        val originalExports = File(root.parentFile, "OriginalExports")
+        val transfer = SessionArchive(context, root, originalExports, { 10_000_000_000 })
+        for (ext in listOf("wav", "m4a", "mp3")) {
+            val name = "tone.$ext"
+            val bytes = fixture(name).use { it.readBytes() }
+            importer.begin()
+            val preview = importer.prepare(bytes.inputStream(), name, bytes.size.toLong())
+            check(preview["duplicate"] == false)
+            val token = preview["token"] as String
+            val title = if (ext == "m4a") "a".repeat(119) + "👍🏽" else "Renamed $ext"
+            if (ext == "m4a") {
+                val failure = runCatching { importer.commit(token, title + "b") }.exceptionOrNull()
+                check(failure is AudioImportException && failure.kind == "audioInvalidTitle")
+                check(RecordingTitle.prefix("a".repeat(109) + "👍🏽z", 110) == "a".repeat(109) + "👍🏽")
+            }
+            val saved = importer.commit(token, title)
+            check(saved["title"] == title)
+            val directory = File(saved["directory"] as String)
+            SessionStore(directory).use { store ->
+                store.verifyChunks()
+                check(store.highWater() in 7200L..9600L) { "$ext samples: ${store.highWater()}" }
+                check(store.summary()["isAudioImport"] == true && store.status() == "completed")
+            }
+            val original = File(directory, "source").listFiles()!!.single()
+            check(original.readBytes().contentEquals(bytes))
+            val marker = File(directory, "audio_import.json")
+            val metadata = marker.readText()
+            val modified = org.json.JSONObject(metadata).put("originalName", "../访谈." + ext.uppercase())
+            marker.writeText(modified.toString())
+            val id = saved["sessionId"] as String
+            val shared = transfer.share(id, "original")
+            check(shared.name == "访谈." + ext.uppercase() && shared.readBytes().contentEquals(bytes))
+            check(SessionStore(directory).use { it.summary()["originalAudioName"] } == shared.name)
+            check(runCatching { SessionArchive(context, root, originalExports, { 1L }).share(id, "original") }.isFailure)
+            marker.writeText(modified.put("sourcePath", "../" + original.name).toString())
+            check(ImportedAudioOriginal.read(directory) == null && runCatching { transfer.share(id, "original") }.isFailure)
+            marker.writeText(metadata)
+            original.writeBytes(byteArrayOf(0))
+            check(runCatching { transfer.share(id, "original") }.isFailure)
+            check(originalExports.listFiles()!!.size == 1)
+            transfer.discardFailedOriginalShare(shared)
+            check(originalExports.listFiles()!!.isEmpty())
+            original.writeBytes(bytes)
+            if (ext == "m4a") {
+                val archive = File(transfer.export(directory.path).str("archivePath"))
+                val prepared = archive.inputStream().use { transfer.prepare(it, archive.name) }
+                check(prepared["title"] == title)
+                transfer.cancel()
+                SessionExportCache(originalExports).removeFor(id)
+                check(originalExports.listFiles()!!.isEmpty())
+                checks += "audio_title_grapheme_limit_retry_and_archive_round_trip"
+            }
+            importer.begin()
+            val again = importer.prepare(bytes.inputStream(), name, bytes.size.toLong())
+            check(again["duplicate"] == true)
+            importer.cancelled = true
+            check(runCatching { importer.commit(again["token"] as String, "Cancelled") }.exceptionOrNull() is AudioImportException)
+        }
+        importer.begin()
+        check(runCatching { importer.prepare(byteArrayOf(1, 2, 3).inputStream(), "broken.wav", 3) }.isFailure)
+        check(SessionStore.list(root).size == 3)
+        checks += "wav_mp3_m4a_import_preview_save_cancel_and_source_bytes"
+        checks += "original_share_name_bytes_space_checksum_path_and_cleanup"
+        val wav = SessionStore.list(root).single { it["title"] == "Renamed wav" }
+        timedPostTranscriptionArchive(root, File(wav.str("directory")))
+    }
+
+    private fun timedPostTranscriptionArchive(root: File, directory: File) {
+        val transfer = SessionArchive(context, root, File(root.parentFile, "PostExports"), { 10_000_000_000 })
+        val full = "第一段，第二段。"
+        val windows = SessionStore(directory).use { store ->
+            val rows = listOf(
+                mapOf("startSample" to 0L, "endSample" to 3200L, "text" to "第一段"),
+                mapOf("startSample" to 4000L, "endSample" to store.highWater(), "text" to "第二段")
+            )
+            SessionArchive.writeJson(
+                File(directory, "full_text_refinement.json"),
+                mapOf(
+                    "schemaVersion" to 4, "composerVersion" to 4, "status" to "ready",
+                    "sessionId" to store.id, "modelId" to "fixture", "sampleRate" to 16000,
+                    "sourceAudioSamples" to store.highWater(), "fullText" to full,
+                    "sourceTimelineFingerprint" to PortableText.fingerprint(store.timeline()),
+                    "timelineProjection" to emptyList<Any>(), "segments" to rows
+                )
+            )
+            rows
+        }
+        val exported = transfer.export(directory.path)
+        val preview = File(exported.str("archivePath")).inputStream().use { transfer.prepare(it, "post.momentai") }
+        check(preview["conflict"] == true)
+        val copy = transfer.commit(preview.str("token"), true)
+        val copyDir = File(copy.str("directory"))
+        check(copy["isAudioImport"] == true && copyDir != directory && !File(copyDir, "source").exists())
+        check(copy["originalAudioName"] == "" && runCatching { transfer.share(copy.str("sessionId"), "original") }.isFailure)
+        val result = PortableText.read(File(copyDir, "full_text_refinement.json"))
+        check(result["fullText"] == full && SessionArchive.jsonEqual(result.rows("segments"), windows))
+        checks += "imported_audio_archive_preserves_post_transcription_anchors_and_origin"
+        val swiftPreview = fixture("ios-post-windows.momentai").use { transfer.prepare(it, "访谈.momentai") }
+        val swiftCopy = transfer.commit(swiftPreview.str("token"), false)
+        val swiftDirectory = File(swiftCopy.str("directory"))
+        val restored = PortableText.read(File(swiftDirectory, "full_text_refinement.json"))
+        check(swiftCopy["isAudioImport"] == true && restored["fullText"] == full)
+        check(restored.rows("segments").map { it.num("startSample") } == listOf(0L, 4000L))
+        SessionStore(swiftDirectory).use { store ->
+            val fill = store.timeline().single { it["type"] == "bailian_transcription_gap_filled" }
+            check(fill.num("sampleOffset") == fill.obj("payload").num("fromSample"))
+            check(fill.obj("payload").rows("segments").single().str("text") == "补齐")
+        }
+        val swiftReturn = transfer.export(swiftDirectory.path)
+        File(swiftReturn.str("archivePath")).copyTo(File(context.cacheDir, "android-return-post.momentai"), overwrite = true)
+        checks += "swift_file_transcription_with_gap_fill_imports_and_reexports_on_android"
     }
 }

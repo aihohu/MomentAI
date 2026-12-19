@@ -4,6 +4,10 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:momentai/l10n/app_localization.dart';
 
+import '../core/ai/ai_models.dart' show AiCitation;
+import '../core/ai/ai_session_engine.dart';
+import '../core/asr/bailian_recording.dart';
+import '../core/asr/post_transcription.dart';
 import '../core/capture/capture_gateway.dart';
 import '../core/models/local_model_manager.dart';
 import '../core/session/session_experience_gateway.dart';
@@ -14,15 +18,25 @@ import '../domain/session/session_summary.dart';
 import '../poc/poc_bridge.dart';
 import 'ai_services.dart';
 import 'app_coordinator.dart';
+import 'appearance_preference.dart';
+import 'canonical_session_text.dart';
+import 'home_preferences.dart';
 import 'local_search.dart';
+import 'pages/ai_hub_page.dart';
+import 'pages/audio_import_page.dart';
 import 'pages/capture_page.dart';
 import 'pages/home_page.dart';
 import 'pages/local_models_page.dart';
-import 'pages/records_page.dart';
+import 'pages/privacy_permissions_page.dart';
 import 'pages/recovery_page.dart';
 import 'pages/session_detail_page.dart';
 import 'pages/session_import_page.dart';
 import 'pages/settings_page.dart';
+import 'pages/storage_management_page.dart';
+import 'post_recording_ai_preference.dart';
+import 'session_ai_source.dart';
+
+enum _ImportType { audio, archive }
 
 class MomentAIProductShell extends StatefulWidget {
   const MomentAIProductShell({
@@ -36,6 +50,10 @@ class MomentAIProductShell extends StatefulWidget {
     this.aiServices,
     this.localModelManager,
     this.backgroundModelWorkActivity,
+    this.postPreference,
+    this.appearancePreference,
+    this.postRecordingAiPreference,
+    this.bailian,
   });
 
   final CaptureGateway captureGateway;
@@ -47,6 +65,10 @@ class MomentAIProductShell extends StatefulWidget {
   final AiServices? aiServices;
   final LocalModelManager? localModelManager;
   final ValueListenable<bool>? backgroundModelWorkActivity;
+  final PostLanguagePreference? postPreference;
+  final AppearancePreference? appearancePreference;
+  final PostRecordingAiPreference? postRecordingAiPreference;
+  final BailianRecording? bailian;
 
   @override
   State<MomentAIProductShell> createState() => _MomentAIProductShellState();
@@ -55,14 +77,29 @@ class MomentAIProductShell extends StatefulWidget {
 class _MomentAIProductShellState extends State<MomentAIProductShell> {
   late final AppCoordinator _coordinator;
   late final AiServices _aiServices;
+  late final AiSessionEngine _chatEngine;
+  final _hubKey = GlobalKey<AiHubPageState>();
+  final _homePreferences = HomePreferences();
+  late final _postAi =
+      widget.postRecordingAiPreference ?? PostRecordingAiPreference();
+  bool _selecting = false;
+  bool _aiTabVisited = false;
+  late final _postPreference =
+      widget.postPreference ?? PostLanguagePreference();
   var _selectedIndex = 0;
   var _importOpen = false;
 
   @override
   void initState() {
     super.initState();
-    _aiServices = widget.aiServices ?? AiServices.platform();
+    _aiServices =
+        widget.aiServices ??
+        AiServices.platform(speechSettings: widget.bailian?.settings);
+    _chatEngine = _aiServices.createChatEngine();
+    unawaited(_homePreferences.initialize());
+    unawaited(_postAi.initialize());
     _coordinator = AppCoordinator(
+      bailian: widget.bailian,
       captureGateway: widget.captureGateway,
       sessionRepository: widget.sessionRepository,
       systemGateway: widget.systemGateway,
@@ -74,12 +111,15 @@ class _MomentAIProductShellState extends State<MomentAIProductShell> {
         widget.backgroundModelWorkActivity,
       ]),
     );
+    unawaited(_postPreference.initialize());
     unawaited(_coordinator.initialize());
     unawaited(widget.localModelManager?.initialize());
   }
 
   @override
   void dispose() {
+    _chatEngine.dispose();
+    _homePreferences.dispose();
     _coordinator.dispose();
     super.dispose();
   }
@@ -89,30 +129,39 @@ class _MomentAIProductShellState extends State<MomentAIProductShell> {
     context.strings; // Rebuild when the application language changes.
     final pages = [
       ProductHomePage(
+        aiServices: _aiServices,
+        modelManager: widget.localModelManager,
         coordinator: _coordinator,
-        active: _selectedIndex == 0,
-        onOpenCapture: _openCapture,
-        onOpenRecords: () => setState(() => _selectedIndex = 1),
-        onOpenSession: _openSession,
-        onOpenRecovery: _openRecovery,
-        onOpenSettings: () => setState(() => _selectedIndex = 2),
-        localModelManager: widget.localModelManager,
-        onOpenModels: _openLocalModels,
-      ),
-      ProductRecordsPage(
-        coordinator: _coordinator,
-        onOpenSession: _openSession,
         gateway: widget.sessionExperienceGateway,
-        active: _selectedIndex == 1,
-        onImport: _openImport,
+        preferences: _homePreferences,
+        active: _selectedIndex == 0,
+        onAskAi: _openSelectedChat,
+        onShareSelection: _shareSelection,
         onOpenSearchHit: (session, target) =>
             _openSession(session, searchTarget: target),
+        onSelectionModeChanged: (value) => setState(() => _selecting = value),
+        onOpenCapture: _openCapture,
+        onImport: _openImport,
+        onOpenStorage: _openStorage,
+        onOpenSession: _openSession,
+        onOpenRecovery: _openRecovery,
+        onOpenPrivacy: _openPrivacy,
+        onOpenModels: _openLocalModels,
       ),
+      _aiTabVisited
+          ? _hub(active: _selectedIndex == 1)
+          : const SizedBox.shrink(),
       ProductSettingsPage(
+        appearancePreference: widget.appearancePreference,
+        postRecordingAiPreference: _postAi,
+        active: _selectedIndex == 2,
+        homePreferences: _homePreferences,
+        postPreference: _postPreference,
         coordinator: _coordinator,
         aiServices: _aiServices,
         localModelManager: widget.localModelManager,
-        onOpenRecords: () => setState(() => _selectedIndex = 1),
+        onOpenStorage: _openStorage,
+        onOpenPrivacy: _openPrivacy,
         openDiagnostics: widget.diagnosticsBuilder == null
             ? null
             : _openDiagnostics,
@@ -121,33 +170,150 @@ class _MomentAIProductShellState extends State<MomentAIProductShell> {
     return Scaffold(
       body: SafeArea(
         bottom: false,
-        child: IndexedStack(index: _selectedIndex, children: pages),
+        child: IndexedStack(
+          index: _selectedIndex,
+          children: [
+            for (var i = 0; i < pages.length; i++)
+              TickerMode(
+                enabled: i == _selectedIndex,
+                child: ExcludeFocus(
+                  excluding: i != _selectedIndex,
+                  child: pages[i],
+                ),
+              ),
+          ],
+        ),
       ),
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: _selectedIndex,
-        onDestinationSelected: (index) {
-          setState(() => _selectedIndex = index);
-          if (index == 1) unawaited(_coordinator.refreshSessions());
-        },
-        destinations: [
-          NavigationDestination(
-            icon: Icon(Icons.home_outlined),
-            selectedIcon: Icon(Icons.home_rounded),
-            label: l10n.home,
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.view_timeline_outlined),
-            selectedIcon: Icon(Icons.view_timeline_rounded),
-            label: l10n.recordings,
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.settings_outlined),
-            selectedIcon: Icon(Icons.settings_rounded),
-            label: l10n.settings,
-          ),
-        ],
-      ),
+      bottomNavigationBar:
+          (_selectedIndex == 0 && _selecting) ||
+              (_selectedIndex == 1 &&
+                  MediaQuery.viewInsetsOf(context).bottom > 0)
+          ? null
+          : NavigationBar(
+              selectedIndex: _selectedIndex,
+              onDestinationSelected: _selectTab,
+              destinations: [
+                NavigationDestination(
+                  icon: Icon(Icons.home_outlined),
+                  selectedIcon: Icon(Icons.home_rounded),
+                  label: l10n.home,
+                ),
+                NavigationDestination(
+                  key: const Key('tab-ai'),
+                  icon: Icon(Icons.auto_awesome_outlined),
+                  selectedIcon: Icon(Icons.auto_awesome),
+                  label: 'AI',
+                ),
+                NavigationDestination(
+                  icon: Icon(Icons.settings_outlined),
+                  selectedIcon: Icon(Icons.settings_rounded),
+                  label: l10n.settings,
+                ),
+              ],
+            ),
     );
+  }
+
+  void _selectTab(int index) {
+    if (index == _selectedIndex) return;
+    FocusManager.instance.primaryFocus?.unfocus();
+    setState(() {
+      _selectedIndex = index;
+      if (index == 1) _aiTabVisited = true;
+    });
+    if (index == 0 || index == 1) unawaited(_coordinator.refreshSessions());
+  }
+
+  Widget _hub({required bool active, SessionSummary? origin}) =>
+      AnimatedBuilder(
+        animation: _coordinator,
+        builder: (context, _) => AiHubPage(
+          key: origin == null ? _hubKey : null,
+          services: _aiServices,
+          engine: _chatEngine,
+          active: active,
+          recordings: _coordinator.sessions,
+          initialRecords: origin == null ? null : [origin],
+          loadSource: (id) => loadSessionAiSource(
+            sessionId: id,
+            coordinator: _coordinator,
+            gateway: widget.sessionExperienceGateway,
+          ),
+          onOpenRecord: (record, {citation}) async {
+            late final SessionSummary source;
+            try {
+              source = await widget.sessionRepository.getSession(
+                record.sessionId,
+              );
+            } catch (_) {
+              if (!mounted || !context.mounted) return;
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(content: Text(l10n.citationRecordingMissing)),
+              );
+              await _coordinator.refreshSessions();
+              return;
+            }
+            if (context.mounted &&
+                (origin != null || _selectedIndex == 1) &&
+                ModalRoute.isCurrentOf(context) == true) {
+              await _openSession(source, citation: citation);
+            }
+          },
+          onReturnToRecord: origin == null
+              ? null
+              : () => Navigator.of(context).pop(),
+          onShareText: widget.transferGateway.sharePlainText,
+        ),
+      );
+
+  bool _openSelectedChat(List<SessionSummary> records) {
+    if (records.isEmpty) return false;
+    if (_chatEngine.busy ||
+        (_hubKey.currentState?.changingOrSending ?? false)) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(l10n.aiIsProcessingOrDataIsNot)));
+      return false;
+    }
+    _selectTab(1);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) unawaited(_hubKey.currentState?.startWithRecords(records));
+    });
+    return true;
+  }
+
+  Future<void> _askFromDetail(SessionSummary session) =>
+      Navigator.of(context).push<void>(
+        MaterialPageRoute(
+          builder: (_) => Scaffold(
+            body: SafeArea(child: _hub(active: true, origin: session)),
+          ),
+        ),
+      );
+
+  Future<void> _shareSelection(List<SessionSummary> selection) async {
+    if (selection.isEmpty) return;
+    final parts = <String>[];
+    for (final selected in selection) {
+      final session = await widget.sessionRepository.getSession(
+        selected.sessionId,
+      );
+      final gateway = widget.sessionExperienceGateway;
+      final text = canonicalSessionText(
+        timeline: await gateway.timeline(session.directory),
+        refinement: await gateway.fullTextRefinement(session.directory),
+      ).fullText;
+      final title = session.title.trim().isEmpty
+          ? l10n.untitledRecording
+          : session.title;
+      parts.add(text.isEmpty ? title : '$title\n$text');
+    }
+    if (mounted) {
+      await widget.transferGateway.sharePlainText(
+        parts.join('\n\n'),
+        sessionIds: [for (final s in selection) s.sessionId],
+      );
+    }
   }
 
   void _openCapture() {
@@ -172,18 +338,38 @@ class _MomentAIProductShellState extends State<MomentAIProductShell> {
     ),
   );
 
-  void _openSession(
+  Future<void> _openStorage() => Navigator.of(context).push<void>(
+    MaterialPageRoute(
+      builder: (_) => StorageManagementPage(
+        coordinator: _coordinator,
+        gateway: widget.sessionExperienceGateway,
+      ),
+    ),
+  );
+
+  Future<void> _openPrivacy() => Navigator.of(context).push<void>(
+    MaterialPageRoute(
+      builder: (_) => PrivacyPermissionsPage(coordinator: _coordinator),
+    ),
+  );
+
+  Future<void> _openSession(
     SessionSummary session, {
     SearchNavigationTarget? searchTarget,
+    AiCitation? citation,
   }) {
-    Navigator.of(context)
+    return Navigator.of(context)
         .push<void>(
           MaterialPageRoute(
             builder: (_) => ProductSessionDetailPage(
+              postPreference: _postPreference,
+              modelManager: widget.localModelManager,
               session: session,
               gateway: widget.sessionExperienceGateway,
               coordinator: _coordinator,
               initialSearchTarget: searchTarget,
+              initialCitation: citation,
+              onAskAi: _askFromDetail,
               aiServices: _aiServices,
               transferGateway: widget.transferGateway,
               onOpenModels: _openLocalModels,
@@ -198,7 +384,11 @@ class _MomentAIProductShellState extends State<MomentAIProductShell> {
         .push<void>(
           MaterialPageRoute(
             builder: (_) => ProductRecoveryPage(
+              postPreference: _postPreference,
+              modelManager: widget.localModelManager,
+              onOpenModels: _openLocalModels,
               candidate: candidate,
+              onAskAi: _askFromDetail,
               coordinator: _coordinator,
               gateway: widget.sessionExperienceGateway,
               aiServices: _aiServices,
@@ -214,14 +404,41 @@ class _MomentAIProductShellState extends State<MomentAIProductShell> {
     }
     _importOpen = true;
     try {
+      final type = await showModalBottomSheet<_ImportType>(
+        context: context,
+        showDragHandle: true,
+        builder: (context) => SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ListTile(
+                key: const Key('choose-audio-import'),
+                leading: const Icon(Icons.audio_file_outlined),
+                title: Text(l10n.importAudioFile),
+                subtitle: const Text('M4A · MP3 · WAV'),
+                onTap: () => Navigator.pop(context, _ImportType.audio),
+              ),
+              ListTile(
+                key: const Key('choose-session-import'),
+                leading: const Icon(Icons.inventory_2_outlined),
+                title: Text(l10n.chooseMomentAIFile),
+                onTap: () => Navigator.pop(context, _ImportType.archive),
+              ),
+            ],
+          ),
+        ),
+      );
+      if (type == null || !mounted) return;
       final session = await Navigator.of(context).push<SessionSummary>(
         MaterialPageRoute(
-          builder: (_) => SessionImportPage(gateway: widget.transferGateway),
+          builder: (_) => type == _ImportType.audio
+              ? const AudioImportPage()
+              : SessionImportPage(gateway: widget.transferGateway),
         ),
       );
       if (!mounted) return;
       await _coordinator.refreshSessions();
-      if (mounted && session != null) _openSession(session);
+      if (mounted && session != null) await _openSession(session);
     } finally {
       _importOpen = false;
     }
@@ -233,17 +450,22 @@ class _MomentAIProductShellState extends State<MomentAIProductShell> {
     await Navigator.of(context).pushReplacement<void, void>(
       MaterialPageRoute(
         builder: (_) => ProductSessionDetailPage(
+          postPreference: _postPreference,
+          modelManager: widget.localModelManager,
           session: session,
           gateway: widget.sessionExperienceGateway,
           coordinator: _coordinator,
-          transcriptionMayBeFinishing: true,
+          transcriptionMayBeFinishing: !_coordinator.capture.recordingOnly,
+          onAskAi: _askFromDetail,
           showSavedConfirmation: true,
+          postRecordingAi: _postAi,
           aiServices: _aiServices,
           transferGateway: widget.transferGateway,
           onOpenModels: _openLocalModels,
         ),
       ),
     );
+    if (mounted) await _coordinator.refreshSessions();
   }
 
   void _openDiagnostics() {

@@ -59,6 +59,39 @@ void main() {
     },
   );
 
+  test(
+    'routine device changes leave the reader and its audio anchors intact',
+    () {
+      final events = [
+        for (final type in [
+          'audio_route_changed',
+          'audio_interruption_began',
+          'stage1_s1_5_protected_data_available',
+          'storage_pressure_detected',
+        ])
+          TimelineItem.fromMap({
+            'kind': 'event',
+            'type': type,
+            'sampleOffset': 64000,
+          }),
+      ];
+      final saved = [...timeline, ...events];
+      for (final preference in TimelineTextPreference.values) {
+        final projection = projectTimelineForDisplay(
+          timeline: saved,
+          refinement: _readySnapshot(timeline),
+          preference: preference,
+        );
+        expect(projection.items.map((e) => e.source), [
+          ...timeline,
+          events[1],
+          events[3],
+        ]);
+      }
+      expect(saved, hasLength(timeline.length + 4));
+    },
+  );
+
   test('live preference changes only transcript display text', () {
     final projection = projectTimelineForDisplay(
       timeline: timeline,
@@ -72,7 +105,7 @@ void main() {
     expect(projection.items[2].source.type, 'bookmark');
     expect(
       projection.statusMessage(preference: TimelineTextPreference.live),
-      '录音时实时生成的原始转写',
+      '录音时的实时转写',
     );
   });
 
@@ -155,11 +188,11 @@ void main() {
     );
     expect(
       projections[0].statusMessage(preference: TimelineTextPreference.refined),
-      '正在设备内精修文字…当前显示实时原文',
+      '正在本机精修，当前显示实时原文',
     );
     expect(
       projections[1].statusMessage(preference: TimelineTextPreference.refined),
-      '本地精修暂未完成，当前显示实时原文',
+      '精修未完成，当前显示实时原文',
     );
   });
 }

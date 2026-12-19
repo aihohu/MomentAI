@@ -112,7 +112,7 @@ CanonicalSessionText canonicalSessionText({
         ? TimelineTextLayer.refined
         : TimelineTextLayer.live,
     fullText: persistedFullText.isNotEmpty
-        ? persistedFullText
+        ? continuousTextWithGapFills(persistedFullText, projection.items)
         : segments.map((segment) => segment.text).join('\n\n'),
     modelId: validRefinement ? refinement.document?.modelId ?? '' : '',
     sourceTimelineFingerprint: sourceFingerprint,

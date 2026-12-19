@@ -49,7 +49,14 @@ void main() {
       await tester.tap(find.text('编辑'));
       await tester.pumpAndSettle();
       await tester.ensureVisible(find.byKey(const Key('speaker-name-input')));
+      expect(
+        tester
+            .widget<FilledButton>(find.byKey(const Key('save-speaker-name')))
+            .onPressed,
+        isNull,
+      );
       await tester.enterText(find.byKey(const Key('speaker-name-input')), '小林');
+      await tester.pump();
       await tester.ensureVisible(find.byKey(const Key('save-speaker-name')));
       await tester.tap(find.byKey(const Key('save-speaker-name')));
       await tester.pump();

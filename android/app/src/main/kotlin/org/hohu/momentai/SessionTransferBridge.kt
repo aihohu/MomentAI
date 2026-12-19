@@ -11,6 +11,7 @@ import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 
 /** SAF opens user-selected documents; only generated exports receive temporary URI grants. */
@@ -19,6 +20,9 @@ internal class SessionTransferBridge(private val activity: Activity, messenger: 
     private val queue = Executors.newSingleThreadExecutor { Thread(it, "momentai-transfer") }
     private val main = Handler(Looper.getMainLooper())
     private val archive = SessionArchive(activity.applicationContext)
+    private val cache = SessionExportCache(File(activity.cacheDir, "MomentAIExports"))
+    private val audio = AudioFileImport(activity.applicationContext)
+    private var audioPicker = false
     private val channel = MethodChannel(messenger, "org.hohu.momentai.product/transfer")
     private var picker: MethodChannel.Result? = null
     private var sharing: MethodChannel.Result? = null
@@ -32,6 +36,15 @@ internal class SessionTransferBridge(private val activity: Activity, messenger: 
 
     @Suppress("DEPRECATION")
     fun handle(call: MethodCall, result: MethodChannel.Result) {
+        if (call.method == "audioProgress") {
+            result.success(audio.progress)
+            return
+        }
+        if (call.method == "interruptAudioImport") {
+            audio.cancelled = true
+            result.success(null)
+            return
+        }
         if (disposed ||
             busy
         ) {
@@ -60,7 +73,25 @@ internal class SessionTransferBridge(private val activity: Activity, messenger: 
             return
         }
         when (call.method) {
-            "pickImport" -> {
+            "discardAudioImport" -> work(result) {
+                audio.discard()
+                null
+            }
+            "audioPreviewState" -> work(result) { audio.previewState() }
+            "audioAudition" -> work(result) {
+                audio.audition(
+                    call.argument<String>("token").orEmpty(),
+                    call.argument<Boolean>("playing") == true,
+                    call.argument<Int>("positionMs")
+                )
+            }
+            "commitAudioImport" -> {
+                audio.begin()
+                work(result) { audio.commit(call.argument<String>("token").orEmpty(), call.argument<String>("title").orEmpty()) }
+            }
+            "pickImport", "pickAudioImport" -> {
+                audioPicker = call.method == "pickAudioImport"
+                if (audioPicker) audio.begin()
                 busy = true
                 picker = result
                 try {
@@ -69,7 +100,7 @@ internal class SessionTransferBridge(private val activity: Activity, messenger: 
                     activity.startActivityForResult(
                         Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                             addCategory(Intent.CATEGORY_OPENABLE)
-                            type = "*/*"
+                            type = if (audioPicker) "audio/*" else "*/*"
                             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                         },
                         PICK
@@ -90,6 +121,16 @@ internal class SessionTransferBridge(private val activity: Activity, messenger: 
                     call.argument<String>("sessionId") ?: "",
                     call.argument<String>("readingText")
                 )
+            }
+            "sharePlainText" -> work(result, share = true) {
+                val text = requireNotNull(call.argument<String>("text"))
+                val ids = call.argument<List<String>>("sessionIds").orEmpty()
+                for (id in ids) {
+                    val sessions = SessionStore.root(activity)
+                    val source = SessionStore.resolve(sessions, File(sessions, id).path)
+                    check(source.name == id && File(source, "session.sqlite").isFile)
+                }
+                cache.shareText(text, ids)
             }
             "shareSession" -> work(result, share = true) {
                 archive.share(
@@ -124,9 +165,25 @@ internal class SessionTransferBridge(private val activity: Activity, messenger: 
             else -> result.notImplemented()
         }
     }
-    private fun work(result: MethodChannel.Result, share: Boolean = false, action: () -> Any?) {
+
+    // Reserve the same main-thread slot as sharing before any disk operation.
+    // A second share cannot publish new files between cache and session removal.
+    fun deleteSession(result: MethodChannel.Result, database: Executor, validatedDirectory: () -> File) {
+        if (busy || disposed) {
+            result.error("transfer_busy", NativeStrings.text(R.string.native_wait_for_sharing_or_importing_to_finish_104), null)
+            return
+        }
+        work(result, executor = database) {
+            val directory = validatedDirectory()
+            cache.removeFor(directory.name)
+            check(directory.deleteRecursively()) { "Could not delete Session." }
+            null
+        }
+    }
+
+    private fun work(result: MethodChannel.Result, share: Boolean = false, executor: Executor = queue, action: () -> Any?) {
         busy = true
-        queue.execute {
+        executor.execute {
             val outcome = runCatching(action)
             main.post {
                 if (disposed) return@post
@@ -146,7 +203,9 @@ internal class SessionTransferBridge(private val activity: Activity, messenger: 
     private fun present(file: File, result: MethodChannel.Result) {
         try {
             val uri = FileProvider.getUriForFile(activity, activity.packageName + ".exports", file)
-            val mime = when (file.extension) {
+            val mime = when (file.extension.lowercase()) {
+                "mp3" -> "audio/mpeg"
+                "m4a" -> "audio/mp4"
                 "txt" -> "text/plain"
                 "md" -> "text/markdown"
                 "wav" -> "audio/wav"
@@ -171,6 +230,7 @@ internal class SessionTransferBridge(private val activity: Activity, messenger: 
             // Receivers can read asynchronously after chooser completion. Keep files.
         } catch (failure: Exception) {
             sharing = null
+            archive.discardFailedOriginalShare(file)
             fail(result, failure)
         }
     }
@@ -187,7 +247,7 @@ internal class SessionTransferBridge(private val activity: Activity, messenger: 
         val uri = data?.data
         if (code != Activity.RESULT_OK || uri == null) {
             queue.execute {
-                archive.cancel()
+                if (audioPicker) audio.discard() else archive.cancel()
                 main.post {
                     if (!disposed) {
                         busy = false
@@ -204,11 +264,17 @@ internal class SessionTransferBridge(private val activity: Activity, messenger: 
                 )
             }
             val resolver = activity.contentResolver
+            var expectedBytes = -1L
             val name =
-                resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
-                    if (it.moveToFirst()) it.getString(0) else null
+                resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use {
+                    if (it.moveToFirst()) {
+                        if (!it.isNull(1)) expectedBytes = it.getLong(1)
+                        it.getString(0)
+                    } else {
+                        null
+                    }
                 } ?: error(NativeStrings.text(R.string.native_could_not_read_the_filename_55))
-            resolver.openInputStream(uri)?.use { archive.prepare(it, name) }
+            resolver.openInputStream(uri)?.use { if (audioPicker) audio.prepare(it, name, expectedBytes) else archive.prepare(it, name) }
                 ?: error(
                     NativeStrings.text(R.string.native_the_file_provider_returned_no_content_56)
                 )
@@ -218,7 +284,7 @@ internal class SessionTransferBridge(private val activity: Activity, messenger: 
     private fun fail(result: MethodChannel.Result, failure: Throwable) {
         busy = false
         result.error(
-            "session_transfer_failed",
+            (failure as? AudioImportException)?.kind ?: "session_transfer_failed",
             failure.message
                 ?: NativeStrings.text(
                     R.string.native_the_operation_failed_existing_recordings_are_unchanged_57
@@ -240,7 +306,11 @@ internal class SessionTransferBridge(private val activity: Activity, messenger: 
             null
         sharing?.success(null)
         sharing = null
-        queue.execute { archive.cancel() }
+        audio.cancelled = true
+        queue.execute {
+            archive.cancel()
+            audio.discard()
+        }
         queue.shutdown()
     }
     companion object {

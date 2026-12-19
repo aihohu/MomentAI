@@ -94,15 +94,16 @@ class SearchableFullTextState extends State<SearchableFullText> {
         .whereType<SearchTextRange>()
         .toList();
     final text = widget.text.substring(start, end);
-    const style = TextStyle(
+    final style = TextStyle(
       height: 1.75,
-      color: ProductColors.ink,
+      color: context.productColors.onSurface,
       fontSize: 16,
     );
     return localMatches.isEmpty
         ? Text(text, key: key, style: style)
         : Text.rich(
             searchHighlightedSpan(
+              context,
               text,
               localMatches,
               activeRange: localRange(widget.activeRange),
@@ -138,7 +139,7 @@ class SearchableFullTextState extends State<SearchableFullText> {
                 Text(
                   l10n.speakerEstimateNotice,
                   style: TextStyle(
-                    color: ProductColors.mutedInk,
+                    color: context.productColors.onSurfaceVariant,
                     fontSize: 12,
                     height: 1.5,
                   ),
@@ -151,8 +152,8 @@ class SearchableFullTextState extends State<SearchableFullText> {
                       Expanded(
                         child: Text(
                           paragraph.label,
-                          style: const TextStyle(
-                            color: ProductColors.forest,
+                          style: TextStyle(
+                            color: context.productColors.primary,
                             fontWeight: FontWeight.w700,
                           ),
                         ),
@@ -179,7 +180,7 @@ class SearchableFullTextState extends State<SearchableFullText> {
                     Text(
                       l10n.thisSegmentUsesTheOriginalTranscript,
                       style: TextStyle(
-                        color: ProductColors.mutedInk,
+                        color: context.productColors.onSurfaceVariant,
                         fontSize: 12,
                       ),
                     ),

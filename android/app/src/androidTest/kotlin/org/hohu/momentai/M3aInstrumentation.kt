@@ -182,7 +182,9 @@ class M3aInstrumentation : Instrumentation() {
         )
         SystemClock.sleep(2500)
         val runtime = RecordingRuntime.get(targetContext)
-        call { runtime.start("M3a 自动验收", it) }
+        verifySingleRecordingWithoutTranscription(runtime)
+        val localStart = call { runtime.start("M3a 自动验收", it) } as Map<*, *>
+        check(localStart["recordingOnly"] == false && localStart["bailianRealtime"] == false)
         SystemClock.sleep(3100)
         val paused = call { runtime.pause(it) } as Map<*, *>
         check(paused["state"] == "paused")
@@ -209,6 +211,7 @@ class M3aInstrumentation : Instrumentation() {
         }
         checks += "real_microphone_pause_resume_safe_stop"
         checks += "consumer_failure_does_not_stop_capture"
+        verifyCloudMicrophoneFrames(runtime)
         val playbackContext = PlaybackReceiverContext(targetContext)
         val player = CommittedAudioPlayer(playbackContext)
         try {
@@ -241,6 +244,120 @@ class M3aInstrumentation : Instrumentation() {
             checks += "real_playback_pause_seek_resume"
         } finally {
             runOnMainSync { player.close() }
+        }
+    }
+
+    // AudioRecord can start before the input route delivers its first PCM.
+    // Require actual progress within the same deadline as the native watchdog.
+    private fun awaitAudio(runtime: RecordingRuntime, priorMs: Long = 0L) {
+        val started = SystemClock.elapsedRealtime()
+        do {
+            SystemClock.sleep(50)
+            val snapshot = call { runtime.snapshot(it) } as Map<*, *>
+            val state = snapshot["state"]
+            check(state == "recording") { "Capture stopped before audio arrived: $state" }
+            if ((snapshot["capturedMs"] as Number).toLong() > priorMs) {
+                android.util.Log.i("M3aTiming", "Audio progress after ${SystemClock.elapsedRealtime() - started}ms")
+                return
+            }
+        } while (SystemClock.elapsedRealtime() - started < 3000)
+        error("No new PCM within the 3-second capture deadline")
+    }
+
+    private fun verifySingleRecordingWithoutTranscription(runtime: RecordingRuntime) {
+        val frames = java.util.concurrent.atomic.AtomicInteger()
+        val previousPCM = runtime.pcmEvents
+        runOnMainSync { runtime.pcmEvents = { frames.incrementAndGet() } }
+        try {
+            // The opt-out must win even if a caller accidentally also requests cloud audio.
+            val started = call { runtime.start("本次先录音", it, bailian = true, recordingOnly = true) } as Map<*, *>
+            check(started["recordingOnly"] == true && started["bailianRealtime"] == false)
+            SystemClock.sleep(1300)
+            val paused = call { runtime.pause(it) } as Map<*, *>
+            val pausedSample = (paused["lastCommittedSample"] as Number).toLong()
+            check(pausedSample > 0 && paused["recordingOnly"] == true)
+            call { runtime.resume(it) }
+            awaitAudio(runtime, (paused["capturedMs"] as Number).toLong())
+            val stopped = call { runtime.stop(it) } as Map<*, *>
+            check((stopped["lastCommittedSample"] as Number).toLong() > pausedSample)
+            check(stopped["state"] == "completed" && stopped["recordingOnly"] == true)
+            check(frames.get() == 0)
+            SessionStore(File(stopped["directory"].toString())).use { store ->
+                store.verifyChunks()
+                val start = store.timeline().single { it["type"] == "session_started" }
+                check((start["payload"] as Map<*, *>)["recordingOnly"] == true)
+                check(store.timeline().none { it["kind"] == "transcript" })
+                check(store.summary()["isAudioImport"] == false)
+            }
+            checks += "record_only_scoped_saved_pcm_pause_resume_no_cloud"
+        } finally {
+            runOnMainSync { runtime.pcmEvents = previousPCM }
+        }
+    }
+
+    private fun verifyCloudMicrophoneFrames(runtime: RecordingRuntime) {
+        val previousPCM = runtime.pcmEvents
+        val previousEvents = runtime.events
+        val frames = java.util.concurrent.CopyOnWriteArrayList<Map<String, Any?>>()
+        try {
+            runOnMainSync {
+                runtime.events = null // Isolated consumer; never open a network connection.
+                runtime.pcmEvents = { frames.add(it) }
+            }
+            call { runtime.start("On-device PCM control", it) }
+            awaitAudio(runtime)
+            call { runtime.stop(it) }
+            check(frames.isEmpty())
+            call { runtime.start("Streaming PCM contract", it, bailian = true) }
+            SystemClock.sleep(1500)
+            val paused = call { runtime.pause(it) } as Map<*, *>
+            val before = frames.size
+            check(before > 0)
+            SystemClock.sleep(400)
+            check(frames.size == before)
+            call { runtime.resume(it) }
+            awaitAudio(runtime, (paused["capturedMs"] as Number).toLong())
+            // Detach recognition while native audio continues to be saved.
+            runOnMainSync { runtime.pcmEvents = null }
+            SystemClock.sleep(600)
+            val stopped = call { runtime.stop(it) } as Map<*, *>
+            val pcm = java.io.ByteArrayOutputStream()
+            frames.forEach { frame ->
+                check(frame["sessionId"] == stopped["sessionId"])
+                check((frame["startSample"] as Number).toLong() == pcm.size() / 2L)
+                pcm.write(frame["pcm"] as ByteArray)
+            }
+            check(frames.size > before)
+            check(stopped["bailianRealtime"] == true)
+            check((stopped["capturedMs"] as Number).toLong() > (paused["capturedMs"] as Number).toLong())
+            SessionStore(File(stopped["directory"].toString())).use { store ->
+                store.verifyChunks()
+                val saved = java.io.ByteArrayOutputStream()
+                store.chunks(0).forEach { chunk -> saved.write(File(chunk["path"].toString()).readBytes()) }
+                check(saved.size() > pcm.size())
+                check(saved.toByteArray().copyOf(pcm.size()).contentEquals(pcm.toByteArray()))
+            }
+            val player = CommittedAudioPlayer(PlaybackReceiverContext(targetContext))
+            try {
+                val tail = pcm.size() / 2L
+                call { player.play(stopped["directory"].toString(), tail, "cloud-test", "timeline", it) }
+                val deadline = SystemClock.elapsedRealtime() + 5000
+                while (player.latest["state"] == "playing" && SystemClock.elapsedRealtime() < deadline) {
+                    SystemClock.sleep(30)
+                }
+                check(player.latest["state"] == "completed") { "Offline tail playback: ${player.latest}" }
+                check(player.latest["positionSample"] == stopped["lastCommittedSample"])
+                call { player.stop(it) }
+            } finally {
+                runOnMainSync { player.close() }
+            }
+            checks += "cloud_pcm_scoped_pause_gate_and_exact_native_samples"
+            checks += "offline_audio_tail_saved_and_playable"
+        } finally {
+            runOnMainSync {
+                runtime.pcmEvents = previousPCM
+                runtime.events = previousEvents
+            }
         }
     }
 

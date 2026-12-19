@@ -1,3 +1,5 @@
 "CFBundleDisplayName" = "MomentAI";
 "NSCameraUsageDescription" = "MomentAI uses the camera to attach photos to moments in your recording. Audio recording continues while taking photos.";
-"NSMicrophoneUsageDescription" = "MomentAI uses the microphone to record audio when you start a recording. Audio stays on this device and recording can continue in the background or with the screen locked.";
+"NSMicrophoneUsageDescription" = "MomentAI records microphone audio on this device, including in the background and while locked. If you confirm Model Studio live transcription, microphone audio from that recording is sent to Model Studio.";
+"NSLocalNetworkUsageDescription" = "MomentAI connects to the model server you choose on your local network.";
+"NSSpeechRecognitionUsageDescription" = "MomentAI uses on-device speech recognition to turn your voice into an editable chat draft.";

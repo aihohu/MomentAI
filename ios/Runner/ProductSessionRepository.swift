@@ -8,6 +8,7 @@ enum ProductSessionRepositoryError: LocalizedError {
   case sessionNotFound(String)
   case sessionActive
   case sessionBusy(String)
+  case availableCapacityUnknown
 
   var errorDescription: String? {
     switch self {
@@ -19,6 +20,8 @@ enum ProductSessionRepositoryError: LocalizedError {
       return "The active Session cannot be changed or deleted."
     case .sessionBusy(let state):
       return "Session cannot be deleted while it is \(state)."
+    case .availableCapacityUnknown:
+      return "Available device storage could not be read."
     }
   }
 }
@@ -143,27 +146,45 @@ final class ProductSessionRepository {
       .fileAllocatedSizeKey,
       .totalFileAllocatedSizeKey,
     ]
-    if let enumerator = fileManager.enumerator(
-      at: rootURL,
-      includingPropertiesForKeys: Array(keys),
-      options: [],
-      errorHandler: { _, _ in true }
-    ) {
-      for case let fileURL as URL in enumerator {
-        guard let values = try? fileURL.resourceValues(forKeys: keys),
-          values.isRegularFile == true
-        else {
-          continue
+    var scanError: Error?
+    guard
+      let enumerator = fileManager.enumerator(
+        at: rootURL,
+        includingPropertiesForKeys: Array(keys),
+        options: [],
+        errorHandler: { _, error in
+          scanError = error
+          return false
         }
-        appUsedBytes += Int64(values.totalFileAllocatedSize ?? values.fileAllocatedSize ?? 0)
+      )
+    else {
+      throw CocoaError(.fileReadUnknown)
+    }
+    for case let fileURL as URL in enumerator {
+      let values = try fileURL.resourceValues(forKeys: keys)
+      if values.isRegularFile == true {
+        guard let bytes = values.totalFileAllocatedSize ?? values.fileAllocatedSize else {
+          throw CocoaError(.fileReadUnknown)
+        }
+        appUsedBytes += Int64(bytes)
       }
+    }
+    if let scanError {
+      throw scanError
     }
 
     let volumeValues = try rootURL.resourceValues(forKeys: [
       .volumeAvailableCapacityForImportantUsageKey,
+      .volumeAvailableCapacityKey,
       .volumeTotalCapacityKey,
     ])
-    let availableBytes = volumeValues.volumeAvailableCapacityForImportantUsage ?? 0
+    guard
+      let availableBytes = volumeValues.volumeAvailableCapacityForImportantUsage
+        ?? volumeValues.volumeAvailableCapacity.map({ Int64($0) }),
+      availableBytes >= 0
+    else {
+      throw ProductSessionRepositoryError.availableCapacityUnknown
+    }
     let totalBytes = Int64(volumeValues.volumeTotalCapacity ?? 0)
     return [
       "appUsedBytes": appUsedBytes,

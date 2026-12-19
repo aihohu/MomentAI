@@ -23,10 +23,34 @@ private final class PlaybackEventStreamHandler: NSObject, FlutterStreamHandler {
   }
 }
 
+private final class PCMStreamHandler: NSObject, FlutterStreamHandler {
+  func onListen(withArguments arguments: Any?, eventSink events: @escaping FlutterEventSink)
+    -> FlutterError?
+  {
+    RecordingRuntime.shared.setPCMHandler { frame in
+      guard let data = frame["pcm"] as? Data else { return }
+      var value = frame
+      value["pcm"] = FlutterStandardTypedData(bytes: data)
+      events(value)
+    }
+    return nil
+  }
+
+  func onCancel(withArguments arguments: Any?) -> FlutterError? {
+    RecordingRuntime.shared.setPCMHandler(nil)
+    return nil
+  }
+}
+
 final class PoCBridge: NSObject, FlutterStreamHandler, CameraProbeControllerDelegate {
   private let runtime = RecordingRuntime.shared
   private let recovery = RecoveryCoordinator()
   private let playback = CommittedAudioPlayer()
+  private var startingCapture = false
+  private lazy var dictation = ChatDictation { [weak self] in
+    guard let self else { return true }
+    return self.startingCapture || self.runtime.ownsCaptureSession || self.playback.isPlaying
+  }
   private let exporter = SessionExporter()
   private let stage1Queue = DispatchQueue(
     label: "org.hohu.momentai.stage1.commit", qos: .userInitiated)
@@ -47,11 +71,19 @@ final class PoCBridge: NSObject, FlutterStreamHandler, CameraProbeControllerDele
       self?.handle(call, result: result)
     }
 
+    let voiceChannel = FlutterMethodChannel(
+      name: "org.hohu.momentai/chat_dictation", binaryMessenger: messenger)
+    voiceChannel.setMethodCallHandler { [weak self] call, result in
+      self?.dictation.handle(call, result: result)
+    }
+
     let eventChannel = FlutterEventChannel(
       name: "org.hohu.momentai.poc/events",
       binaryMessenger: messenger
     )
     eventChannel.setStreamHandler(self)
+    FlutterEventChannel(name: "org.hohu.momentai.poc/live_pcm", binaryMessenger: messenger)
+      .setStreamHandler(PCMStreamHandler())
 
     let playbackStreamHandler = PlaybackEventStreamHandler(player: playback)
     self.playbackStreamHandler = playbackStreamHandler
@@ -89,17 +121,36 @@ final class PoCBridge: NSObject, FlutterStreamHandler, CameraProbeControllerDele
   private func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
     switch call.method {
     case "start":
+      dictation.cancel()
+      startingCapture = true
       let arguments = call.arguments as? [String: Any]
       playback.stop { _ in
-        self.runtime.start(title: arguments?["title"] as? String ?? "Stage 0 PoC") {
+        self.runtime.start(
+          title: arguments?["title"] as? String ?? "Stage 0 PoC",
+          bailian: arguments?["bailianRealtime"] as? Bool == true,
+          recordingOnly: arguments?["recordingOnly"] as? Bool == true
+        ) {
+          self.startingCapture = false
           self.complete($0, flutterResult: result)
         }
       }
     case "stop":
       runtime.stop { self.complete($0, flutterResult: result) }
+    case "stopCloudAudio":
+      let args = call.arguments as? [String: Any]
+      runtime.stopCloudAudio(
+        sessionID: args?["sessionId"] as? String,
+        useLocal: args?["useLocal"] as? Bool == true
+      ) { response in
+        switch response {
+        case .success: result(nil)
+        case .failure(let error): result(self.flutterError(error))
+        }
+      }
     case "pauseRecording":
       runtime.pause { self.complete($0, flutterResult: result) }
     case "resumeRecording":
+      dictation.cancel()
       runtime.resume { self.complete($0, flutterResult: result) }
     case "snapshot":
       runtime.snapshot { self.complete($0, flutterResult: result) }
@@ -254,6 +305,7 @@ final class PoCBridge: NSObject, FlutterStreamHandler, CameraProbeControllerDele
       }
       shareExport(at: path, result: result)
     case "startPlayback":
+      dictation.cancel()
       let arguments = call.arguments as? [String: Any]
       guard let path = arguments?["directory"] as? String,
         let sampleNumber = arguments?["sampleOffset"] as? NSNumber
@@ -279,10 +331,18 @@ final class PoCBridge: NSObject, FlutterStreamHandler, CameraProbeControllerDele
         directoryPath: path,
         sampleOffset: sampleNumber.int64Value,
         anchorID: arguments?["anchorId"] as? String ?? "",
-        anchorType: arguments?["anchorType"] as? String ?? "timeline"
+        anchorType: arguments?["anchorType"] as? String ?? "timeline",
+        speed: (arguments?["speed"] as? NSNumber)?.floatValue ?? 1,
+        endSample: (arguments?["endSample"] as? NSNumber)?.int64Value,
+        playImmediately: arguments?["playImmediately"] as? Bool ?? true
       ) { self.complete($0, flutterResult: result) }
     case "getPlaybackSound":
       playback.soundSettings { self.complete($0, flutterResult: result) }
+    case "setPlaybackSpeed":
+      let arguments = call.arguments as? [String: Any]
+      playback.setSpeed((arguments?["speed"] as? NSNumber)?.floatValue ?? .nan) {
+        self.complete($0, flutterResult: result)
+      }
     case "setPlaybackSound":
       let arguments = call.arguments as? [String: Any]
       playback.setSound(
@@ -292,8 +352,10 @@ final class PoCBridge: NSObject, FlutterStreamHandler, CameraProbeControllerDele
     case "pausePlayback":
       playback.pause { self.complete($0, flutterResult: result) }
     case "resumePlayback":
+      dictation.cancel()
       playback.resume { self.complete($0, flutterResult: result) }
     case "seekPlayback":
+      dictation.cancel()
       let arguments = call.arguments as? [String: Any]
       guard let sampleNumber = arguments?["sampleOffset"] as? NSNumber else {
         result(
@@ -469,10 +531,14 @@ final class PoCBridge: NSObject, FlutterStreamHandler, CameraProbeControllerDele
   }
 
   private func flutterError(_ error: Error) -> FlutterError {
-    FlutterError(
+    var detail: String?
+    if let failure = error as? RecordingRuntimeError, case .invalidInputFormat = failure {
+      detail = "audio_input_unavailable"
+    }
+    return FlutterError(
       code: String(describing: type(of: error)),
       message: error.localizedDescription,
-      details: nil
+      details: detail
     )
   }
 }

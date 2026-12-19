@@ -9,12 +9,139 @@ import 'package:momentai/core/ai/ai_provider.dart';
 import 'package:momentai/core/ai/ai_request.dart';
 import 'package:momentai/core/ai/ai_session_engine.dart';
 import 'package:momentai/core/ai/ai_storage.dart';
+import 'package:momentai/core/asr/full_text_refinement_service.dart';
 import 'package:momentai/domain/session/session_summary.dart';
 import 'package:momentai/domain/timeline/timeline_item.dart';
 import 'package:momentai/domain/transcript/refined_full_text.dart';
+import 'package:momentai/l10n/app_localization.dart';
+import 'package:momentai/product/ai_services.dart';
 import 'package:momentai/product/session_ai_source.dart';
 
 void main() {
+  test(
+    'file compare-and-save serializes simultaneous writes from two windows',
+    () async {
+      final dir = await Directory.systemTemp.createTemp('ai-simultaneous-');
+      addTearDown(() => dir.delete(recursive: true));
+      final a = FileAiDocumentStore(dir.path),
+          b = FileAiDocumentStore(dir.path);
+      final first = await a.read('session_1'),
+          second = await b.read('session_1');
+      final write = AiDocument(
+        'session_1',
+        [],
+        conversations: [_conversation()],
+      );
+      await Future.wait([
+        a.saveIfUnchanged(first, write),
+        expectLater(
+          b.saveIfUnchanged(second, second),
+          throwsA(isA<AiDocumentChanged>()),
+        ),
+      ]);
+      expect(
+        (await b.read('session_1')).conversations.single.id,
+        _conversation().id,
+      );
+    },
+  );
+  test(
+    'same recording shares nested details and survives an approved task',
+    () async {
+      final dir = await Directory.systemTemp.createTemp('ai-detail-');
+      addTearDown(() => dir.delete(recursive: true));
+      final services = AiServices(
+        credentials: _CredentialStore(_catalog()),
+        provider: _Provider(),
+        documentStore: FileAiDocumentStore.new,
+      );
+      AiSessionEngine open() => services.acquireDetailEngine(
+        'session_1',
+        services.documentStore(dir.path),
+      );
+      final parent = open();
+      await parent.ensureLoaded();
+      final source = _source('访谈');
+      await parent.run(
+        await parent.prepare(source, AiRunKind.summary),
+        consent: true,
+      );
+      final old = parent.document.runs.single.id;
+      final nested = open();
+      expect(nested, same(parent));
+      await nested.clear(AiRunKind.summary);
+      expect(parent.document.runs, isEmpty);
+      services.releaseDetailEngine(nested);
+      services.retainDetailEngine(parent);
+      services.releaseDetailEngine(parent);
+      await services.runPostRecordingTask(parent, () async {
+        services.releaseDetailEngine(parent);
+        final reopened = services.attachPostRecordingTask('session_1')!;
+        expect(reopened, same(parent));
+        services.releaseDetailEngine(reopened);
+        await parent.run(
+          await parent.prepare(source, AiRunKind.summary),
+          consent: true,
+        );
+      });
+      final fresh = open();
+      expect(fresh, isNot(same(parent)));
+      await fresh.ensureLoaded();
+      expect(fresh.document.runs.single.id, isNot(old));
+      expect(fresh.document.runs.single.status, AiRunStatus.complete);
+      services.releaseDetailEngine(fresh);
+    },
+  );
+
+  test(
+    'stale recording writer cannot restore a deleted summary or erase a newer one',
+    () async {
+      final directory = await Directory.systemTemp.createTemp('ai-version-');
+      addTearDown(() => directory.delete(recursive: true));
+      final store = FileAiDocumentStore(directory.path);
+      final provider = _Provider();
+      AiSessionEngine open() {
+        final engine = AiSessionEngine(
+          sessionId: 'session_1',
+          provider: provider,
+          credentialStore: _CredentialStore(_catalog()),
+          documentStore: store,
+        );
+        addTearDown(engine.dispose);
+        return engine;
+      }
+
+      Future<void> generate(AiSessionEngine engine) async {
+        await engine.run(
+          await engine.prepare(_source('访谈'), AiRunKind.summary),
+          consent: true,
+        );
+      }
+
+      final a = open();
+      await a.ensureLoaded();
+      await generate(a);
+      final old = a.document.runs.single.id;
+      final b = open();
+      await b.ensureLoaded();
+      await b.clear(AiRunKind.summary);
+      expect((await store.read('session_1')).runs, isEmpty);
+      await generate(a);
+      expect(provider.calls, 1);
+      expect(a.document.runs, isEmpty);
+      expect(a.saveError, isNotNull);
+      await generate(b);
+      final updated = b.document.runs.single.id;
+      await a.clear(AiRunKind.summary);
+      expect(a.saveError, isNotNull);
+      expect(a.document.runs.single.id, updated);
+      await generate(a);
+      final saved = await store.read('session_1');
+      expect(saved.runs.length, 2);
+      expect(saved.runs.first.id, updated);
+      expect(saved.runs.any((r) => r.id == old), isFalse);
+    },
+  );
   test(
     'shared workspace retains chat on disk after summary regeneration and clear',
     () async {
@@ -158,11 +285,61 @@ void main() {
       expect(instruction, contains('## 简短概览'));
       expect(instruction, contains('## 关键要点'));
       expect(instruction, contains('## 主要结论'));
-      expect(aiPromptVersion, 4);
+      expect(aiPromptVersion, 5);
     });
   });
 
   group('Chat Completions stream', () {
+    test(
+      'distinguishes region evidence in the error body from generic permission and credential failures',
+      () async {
+        for (final sample in [
+          (
+            403,
+            '{"error":{"code":"unsupported_country_region_territory"}}',
+            l10n.serviceReportedRegionUnavailable,
+          ),
+          (
+            400,
+            '{"error":{"message":"User location is not supported for the API use."}}',
+            l10n.serviceReportedRegionUnavailable,
+          ),
+          (
+            403,
+            '{"error":{"details":[{"reason":"LOCATION_NOT_SUPPORTED"}]}}',
+            l10n.serviceReportedRegionUnavailable,
+          ),
+          (
+            403,
+            '{"error":{"message":"fixture private error"}}',
+            l10n.accessWasDeniedCheckAccountPermissionsAnd,
+          ),
+          (403, 'malformed', l10n.accessWasDeniedCheckAccountPermissionsAnd),
+          (
+            401,
+            '{"error":{"code":"location_not_supported"}}',
+            l10n.theApiKeyIsInvalidOrExpired,
+          ),
+        ]) {
+          final provider = ChatCompletionsAiProvider(
+            transportFactory: () => _Transport(
+              sample.$1,
+              'application/json',
+              _chunks([sample.$2], splitBytes: true),
+            ),
+          );
+          await expectLater(
+            provider
+                .generate(_credentials(), const [], AiCancellation())
+                .drain<void>(),
+            throwsA(
+              isA<AiFailure>().having((e) => e.message, 'message', sample.$3),
+            ),
+          );
+        }
+      },
+    );
+
     test('parses split SSE text, usage and normal stop', () async {
       final transport = _Transport(
         200,
@@ -252,7 +429,7 @@ void main() {
         200,
         'text/event-stream',
         _chunks([
-          'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":7}}}\n\n',
+          'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":7,"cache_read_input_tokens":20,"cache_creation_input_tokens":5}}}\n\n',
           'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"你好"}}\n\n',
           'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}\n\n',
           'event: message_stop\ndata: {"type":"message_stop"}\n\n',
@@ -268,7 +445,7 @@ void main() {
       ], AiCancellation()).toList();
       expect(events.map((event) => event.text).join(), '你好');
       expect(events.last.finished, isTrue);
-      expect(events.last.totalTokens, 10);
+      expect(events.last.totalTokens, 35);
       expect(transport.headers?['x-api-key'], 'anthropic-test-key');
       expect(
         transport.headers,
@@ -287,6 +464,27 @@ void main() {
   });
 
   group('AI persistence and engine', () {
+    test('Anthropic keeps missing token counters unknown', () async {
+      final transport = _Transport(
+        200,
+        'text/event-stream',
+        _chunks([
+          'data: {"type":"message_start","message":{}}\n\n',
+          'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"ok"}}\n\n',
+          'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\n',
+          'data: {"type":"message_stop"}\n\n',
+        ]),
+      );
+      final result =
+          await AnthropicMessagesAiProvider(
+            transportFactory: () => transport,
+          ).generate(_anthropicCredentials(), const [
+            AiMessage('user', 'hello'),
+          ], AiCancellation()).toList();
+      expect(result.last.finished, isTrue);
+      expect(result.every((event) => event.totalTokens == null), isTrue);
+    });
+
     test(
       'file store is additive, atomic and never recreates deleted session',
       () async {
@@ -319,7 +517,7 @@ void main() {
     );
 
     test(
-      'persists one app-wide consent before calls and reuses it across records',
+      'summary approval is single use and ignores legacy grants on other records',
       () async {
         final provider = _Provider();
         final store = _MemoryDocumentStore();
@@ -342,8 +540,16 @@ void main() {
         expect(store.saved.first.runs.single.status, AiRunStatus.running);
         expect(engine.document.runs.single.status, AiRunStatus.complete);
         expect(store.saved.last.runs.single.text, '模拟结果');
-        expect(credentials.value.hasRemoteProcessingConsent, isTrue);
+        expect(credentials.value.hasRemoteProcessingConsent, isFalse);
+        await expectLater(
+          engine.run(request, consent: true),
+          throwsA(isA<AiFailure>()),
+        );
+        expect(provider.calls, 1);
         engine.dispose();
+        credentials.value = credentials.value.withRemoteProcessingConsent(
+          granted: true,
+        );
 
         final secondEngine = AiSessionEngine(
           sessionId: 'session_2',
@@ -362,8 +568,10 @@ void main() {
           ),
           AiRunKind.summary,
         );
-        expect(secondEngine.requiresConsent(secondRequest), isFalse);
+        expect(secondEngine.requiresConsent(secondRequest), isTrue);
         await secondEngine.run(secondRequest, consent: false);
+        expect(provider.calls, 1);
+        await secondEngine.run(secondRequest, consent: true);
         expect(provider.calls, 2);
         secondEngine.dispose();
       },
@@ -399,6 +607,96 @@ void main() {
       },
     );
 
+    test(
+      'editing the endpoint behind the same service and model IDs needs a fresh preview',
+      () async {
+        final initial = _catalog();
+        final credentials = _CredentialStore(initial);
+        final provider = _Provider();
+        final engine = AiSessionEngine(
+          sessionId: 'session_1',
+          provider: provider,
+          credentialStore: credentials,
+          documentStore: _MemoryDocumentStore(),
+        );
+        addTearDown(engine.dispose);
+        await engine.load();
+        final source = _source('访谈正文');
+        final destination = initial.resolve(AiRunKind.summary).configuration;
+        final first = await engine.prepare(source, AiRunKind.summary);
+        final previous = initial.services.single.service;
+        final edited = AiServiceProfile.fromMap({
+          ...previous.toMap(),
+          'baseUrl': 'https://changed.example.test/v1',
+        });
+        credentials.value = AiCredentialCatalog(
+          services: [AiServiceCredentials(edited, 'changed-key')],
+          defaultSummaryServiceId: edited.id,
+          defaultSummaryModelId: edited.models.single.id,
+        );
+        await expectLater(
+          engine.run(first, consent: true),
+          throwsA(isA<AiFailure>()),
+        );
+        final next = await engine.prepare(source, AiRunKind.summary);
+        expect(
+          engine.matchesSummaryPreview(next, source, destination),
+          isFalse,
+        );
+        expect(provider.calls, 0);
+        expect(
+          engine.matchesSummaryPreview(
+            next,
+            source,
+            next.credentials.configuration,
+          ),
+          isTrue,
+        );
+        await engine.run(next, consent: true);
+        expect(provider.calls, 1);
+        expect(
+          engine.document.runs.single.endpoint,
+          edited.endpoint.toString(),
+        );
+      },
+    );
+
+    test(
+      'a default cleared while saving the running intent requires a new review',
+      () async {
+        final credentials = _CredentialStore(_catalog());
+        final provider = _Provider();
+        final store = _MemoryDocumentStore(
+          onSave: (doc) {
+            if (doc.runs.lastOrNull?.status == AiRunStatus.running) {
+              credentials.value = AiCredentialCatalog(
+                services: credentials.value.services,
+              );
+            }
+          },
+        );
+        final engine = AiSessionEngine(
+          sessionId: 'session_1',
+          provider: provider,
+          credentialStore: credentials,
+          documentStore: store,
+        );
+        addTearDown(engine.dispose);
+        await engine.load();
+        final request = await engine.prepare(
+          _source('record text'),
+          AiRunKind.summary,
+        );
+        await expectLater(
+          engine.run(request, consent: true),
+          throwsA(isA<AiFailure>()),
+        );
+        expect(provider.calls, 0);
+        expect(store.saved.last.runs, isEmpty);
+        expect(engine.busy, isFalse);
+      },
+    );
+
     test('storage failure before request prevents network call', () async {
       final provider = _Provider();
       final store = _MemoryDocumentStore(failSave: true);
@@ -420,7 +718,7 @@ void main() {
       engine.dispose();
     });
 
-    test('consent storage failure prevents network call', () async {
+    test('legacy chat consent storage failure prevents network call', () async {
       final provider = _Provider();
       final engine = AiSessionEngine(
         sessionId: 'session_1',
@@ -431,7 +729,9 @@ void main() {
       await engine.load();
       final request = await engine.prepare(
         _source('record text'),
-        AiRunKind.summary,
+        AiRunKind.chat,
+        question: '问题',
+        conversationId: await engine.createConversation(),
       );
       await engine.run(request, consent: true);
       expect(provider.calls, 0);
@@ -460,6 +760,71 @@ void main() {
     expect(snapshot.hasGaps, isTrue);
     expect(snapshot.fingerprint, isNot(_source('实时原文').fingerprint));
   });
+
+  test(
+    'record chat resolves an imported transcript window at its original sample',
+    () {
+      final recording = {
+        'sessionId': 'session_1',
+        'fullText': '今天确认了第一版计划。',
+        'sourceAudioSamples': 16000,
+        'sampleRate': 16000,
+        'composerVersion': refinedTimelineComposerVersion,
+        'sourceTimelineFingerprint': sourceTimelineFingerprint([]),
+        'segments': [
+          {'startSample': 6400, 'endSample': 12500, 'text': '今天确认了第一版计划。'},
+        ],
+      };
+      AiSourceSnapshot snapshotFor(Map<String, Object> metadata) =>
+          sessionAiSource(
+            session: _summary(),
+            timeline: [],
+            refinement: FullTextRefinementSnapshot(
+              status: FullTextRefinementStatus.ready,
+              document: RefinedFullTextDocument.fromMap(metadata),
+            ),
+          );
+      final snapshot = snapshotFor(recording);
+      expect(
+        () => snapshotFor({...recording, 'sessionId': 'different-session'}),
+        throwsA(isA<AiFailure>()),
+      );
+      for (final invalid in [
+        {...recording, 'sessionId': ''},
+        {...recording, 'sampleRate': 48000},
+        {...recording, 'sourceAudioSamples': 24000},
+      ]) {
+        final unanchored = snapshotFor(invalid);
+        expect(unanchored.segments, isEmpty);
+        expect(unanchored.text, snapshot.text);
+      }
+      final document = AiDocument(
+        'session_1',
+        [],
+        conversations: [_conversation()],
+      );
+      final chat = AiPreparedRequest.create(
+        credentials: _credentials(),
+        source: snapshot,
+        kind: AiRunKind.chat,
+        document: document,
+        conversationId: 'conversation-1',
+        question: '计划是什么？',
+      );
+      expect(snapshot.segments.single.segmentId, 'post-6400-0');
+      final citation = chat.resolveCitations('原文是「确认了第一版计划」。').single;
+      expect(citation.startSample, 6400);
+      expect(citation.segmentId, 'post-6400-0');
+      expect(chat.preview, isNot(contains('post-6400-0')));
+      final summary = AiPreparedRequest.create(
+        credentials: _credentials(),
+        source: snapshot,
+        kind: AiRunKind.summary,
+        document: document,
+      );
+      expect(summary.resolveCitations('「确认了第一版计划」'), isEmpty);
+    },
+  );
 }
 
 AiCredentials _credentials() => AiCredentials(
@@ -619,7 +984,8 @@ class _CredentialStore implements AiCredentialStore {
 }
 
 class _MemoryDocumentStore implements AiDocumentStore {
-  _MemoryDocumentStore({this.failSave = false, this.initial});
+  _MemoryDocumentStore({this.failSave = false, this.initial, this.onSave});
+  final void Function(AiDocument)? onSave;
   final bool failSave;
   final AiDocument? initial;
   final saved = <AiDocument>[];
@@ -629,6 +995,7 @@ class _MemoryDocumentStore implements AiDocumentStore {
   @override
   Future<void> save(AiDocument document) async {
     if (failSave) throw const AiFailure('disk');
+    onSave?.call(document);
     saved.add(
       AiDocument(
         document.sessionId,

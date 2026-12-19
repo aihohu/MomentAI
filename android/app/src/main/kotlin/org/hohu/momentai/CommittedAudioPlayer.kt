@@ -76,6 +76,19 @@ class CommittedAudioPlayer(private val context: Context) {
         configure(if (saved.isFinite()) saved.coerceIn(0f, 1f) else 1f, soundPreferences.getBoolean("automatic_level", true))
     }
     private var track: AudioTrack? = null
+    private var playbackSpeed = 1f
+
+    fun setSpeed(speed: Float, reply: NativeReply) {
+        worker.post {
+            val result = runCatching {
+                require(speed in 0.75f..2f) { "Invalid playback speed." }
+                track?.let { it.playbackParams = it.playbackParams.setSpeed(speed).setPitch(1f) }
+                playbackSpeed = speed
+                null
+            }
+            main.post { reply(result) }
+        }
+    }
 
     fun soundSettings(reply: NativeReply) = operation(reply) { soundSettings() }
 
@@ -114,7 +127,17 @@ class CommittedAudioPlayer(private val context: Context) {
     @Volatile var latest: Map<String, Any?> = mapOf("state" to "idle")
         private set
 
-    fun play(path: String, sample: Long, id: String, type: String, reply: NativeReply) = operation(reply) {
+    fun play(
+        path: String,
+        sample: Long,
+        id: String,
+        type: String,
+        reply: NativeReply,
+        speed: Float = 1f,
+        endSample: Long? = null,
+        playImmediately: Boolean = true
+    ) = operation(reply) {
+        require(speed in 0.75f..2f) { "Invalid playback speed." }
         closeTrack()
         val file = SessionStore.resolve(SessionStore.root(context), path)
         val source = preparation.prepare(file.path) {
@@ -133,13 +156,17 @@ class CommittedAudioPlayer(private val context: Context) {
             }
         }
         chunks = source.chunks
-        duration = source.duration
+        require(endSample == null || (sample >= 0 && sample < endSample && endSample <= source.duration)) {
+            "Invalid playback range."
+        }
+        duration = endSample ?: source.duration
         sessionId = source.sessionId
         directory = file.path
         signalProcessor.compensationGain = source.compensationGain
         anchorId = id
         anchorType = type
-        prepare(sample.coerceIn(0, duration - 1), true)
+        playbackSpeed = speed
+        prepare(sample.coerceIn(0, duration), playImmediately)
         snapshot()
     }
 
@@ -169,7 +196,7 @@ class CommittedAudioPlayer(private val context: Context) {
 
     fun seek(sample: Long, reply: NativeReply) = operation(reply) {
         check(state != "idle" && duration > 0)
-        prepare(sample.coerceIn(0, duration - 1), state == "playing")
+        prepare(sample.coerceIn(0, duration), state == "playing")
         snapshot()
     }
 
@@ -208,6 +235,12 @@ class CommittedAudioPlayer(private val context: Context) {
 
     private fun prepare(sample: Long, playing: Boolean) {
         closeTrack()
+        if (sample == duration) {
+            abandonFocus()
+            position = duration
+            state = "completed"
+            return
+        }
         chunkIndex =
             chunks.indexOfFirst { sample < (it["endSample"] as Number).toLong() }.coerceAtLeast(0)
         base = sample
@@ -230,9 +263,12 @@ class CommittedAudioPlayer(private val context: Context) {
                     .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build()
             )
             .setBufferSizeInBytes(
-                maxOf(minimum, 6400)
+                maxOf(minimum * 2, 6400)
             ).setTransferMode(AudioTrack.MODE_STREAM).build()
         check(track!!.state == AudioTrack.STATE_INITIALIZED)
+        if (playbackSpeed != 1f) {
+            track!!.playbackParams = track!!.playbackParams.setSpeed(playbackSpeed).setPitch(1f)
+        }
         peakBufferedBytes = maxOf(peakBufferedBytes, track!!.bufferSizeInFrames * 2 + 3200)
         state = if (playing) "playing" else "paused"
         if (playing) {
@@ -255,7 +291,7 @@ class CommittedAudioPlayer(private val context: Context) {
                     val chunk = chunks[chunkIndex]
                     val start = (chunk["startSample"] as Number).toLong()
                     val end = (chunk["endSample"] as Number).toLong()
-                    val count = minOf(1600L, end - cursor).toInt()
+                    val count = minOf(1600L, end - cursor, duration - cursor).toInt()
                     pending = ByteArray(count * 2)
                     pendingOffset = 0
                     RandomAccessFile(File(chunk["path"].toString()), "r").use {

@@ -102,7 +102,9 @@ final class RecoveryCoordinator {
     var corruptChunks = 0
     while let chunk = databaseChunks[index] {
       let fileURL = directory.appendingPathComponent(chunk.path)
-      guard let data = try? Data(contentsOf: fileURL),
+      guard chunk.sampleCount > 0, chunk.byteCount > 0,
+        chunk.byteCount.isMultiple(of: 2), chunk.byteCount / 2 == chunk.sampleCount,
+        let data = try? Data(contentsOf: fileURL),
         Int64(data.count) == chunk.byteCount,
         SessionStore.sha256(data) == chunk.sha256
       else {
