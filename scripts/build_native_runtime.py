@@ -204,6 +204,9 @@ def framework(binary, directory, source, simulator, minimum):
         "CFBundleSupportedPlatforms": ["iPhoneSimulator" if simulator else "iPhoneOS"],
     }
     (destination / "Info.plist").write_bytes(plistlib.dumps(metadata))
+    # The dynamic library reads model metadata inside the app container.
+    privacy = ROOT / "packages/sherpa_onnx_ios/ios/sherpa_onnx_ios/PrivacyInfo.xcprivacy"
+    shutil.copyfile(privacy, destination / privacy.name)
     return destination
 
 

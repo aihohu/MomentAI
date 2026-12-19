@@ -3,12 +3,29 @@ import 'dart:async';
 import 'package:flutter/widgets.dart';
 import 'package:momentai/l10n/app_localization.dart';
 
+import '../core/asr/bailian_recording.dart';
+import '../core/asr/bailian_settings.dart';
 import '../core/capture/capture_gateway.dart';
+import '../core/session/session_experience_gateway.dart';
 import '../core/session/session_repository.dart';
 import '../core/system/product_system_gateway.dart';
 import '../domain/session/session_summary.dart';
 import '../domain/timeline/timeline_item.dart';
 import '../poc/poc_bridge.dart';
+
+class SessionDeletionResult {
+  const SessionDeletionResult({
+    required this.deletedIds,
+    required this.remainingIds,
+    this.refreshError,
+    this.deletionError,
+  });
+
+  final Set<String> deletedIds;
+  final Set<String> remainingIds;
+  final Object? refreshError;
+  final Object? deletionError;
+}
 
 class AppCoordinator extends ChangeNotifier with WidgetsBindingObserver {
   AppCoordinator({
@@ -16,9 +33,11 @@ class AppCoordinator extends ChangeNotifier with WidgetsBindingObserver {
     required this.sessionRepository,
     required this.systemGateway,
     this.modelOperationActive,
+    this.bailian,
     this.modelOperationChanges,
   });
 
+  final BailianRecording? bailian;
   final CaptureGateway captureGateway;
   final SessionRepository sessionRepository;
   final ProductSystemGateway systemGateway;
@@ -35,8 +54,14 @@ class AppCoordinator extends ChangeNotifier with WidgetsBindingObserver {
   List<SessionSummary> _sessions = const [];
   List<RecoveryCandidate> _recoveryCandidates = const [];
   StorageOverview _storage = const StorageOverview.empty();
+  Future<Object?> _inventoryRead = Future.value();
+  bool _hasSessionList = false;
+  bool _hasStorageOverview = false;
+  Object? _sessionsError;
+  Object? _storageError;
   ProductSystemOverview _system = const ProductSystemOverview.empty();
   Object? _systemError;
+  Future<void> _systemReadTail = Future<void>.value();
   List<TimelineItem> _captureTimeline = const [];
   Object? _timelineError;
   String? _captureAction;
@@ -49,8 +74,24 @@ class AppCoordinator extends ChangeNotifier with WidgetsBindingObserver {
   Object? get error => _error;
   PoCSnapshot get capture => _capture;
   List<SessionSummary> get sessions => _sessions;
-  List<RecoveryCandidate> get recoveryCandidates => _recoveryCandidates;
+  List<RecoveryCandidate> get recoveryCandidates {
+    if (!hasActiveCapture) return _recoveryCandidates;
+    return _recoveryCandidates
+        .where(
+          (candidate) =>
+              (_capture.sessionId.isEmpty ||
+                  candidate.sessionId != _capture.sessionId) &&
+              (_capture.directory.isEmpty ||
+                  candidate.directory != _capture.directory),
+        )
+        .toList(growable: false);
+  }
+
   StorageOverview get storage => _storage;
+  bool get hasSessionList => _hasSessionList;
+  bool get hasStorageOverview => _hasStorageOverview;
+  Object? get sessionsError => _sessionsError;
+  Object? get storageError => _storageError;
   ProductSystemOverview get system => _system;
   Object? get systemError => _systemError;
   List<TimelineItem> get captureTimeline => _captureTimeline;
@@ -65,6 +106,9 @@ class AppCoordinator extends ChangeNotifier with WidgetsBindingObserver {
   bool get needsBackgroundExitConfirmation =>
       _capture.sessionId.isNotEmpty &&
       _backgroundExitAcknowledgedSessionId != _capture.sessionId;
+
+  bool _disposed = false;
+  bool get isDisposed => _disposed;
 
   bool get hasActiveCapture =>
       _capture.isActiveCapture || _capture.isTransitioning;
@@ -82,38 +126,37 @@ class AppCoordinator extends ChangeNotifier with WidgetsBindingObserver {
   Future<void> initialize() async {
     if (_initialized) return;
     _initialized = true;
+    bailian?.addListener(notifyListeners);
     modelOperationChanges?.addListener(notifyListeners);
     WidgetsBinding.instance.addObserver(this);
     _captureSubscription = captureGateway.events.listen(
       _handleCaptureEvent,
       onError: _handleBackgroundError,
     );
-    _sessionSubscription = sessionRepository.watchSessions().listen((sessions) {
-      _sessions = sessions;
-      notifyListeners();
-    }, onError: _handleBackgroundError);
+    _sessionSubscription = sessionRepository.watchSessions().listen(
+      (sessions) {
+        _sessions = sessions;
+        _hasSessionList = true;
+        _sessionsError = null;
+        notifyListeners();
+      },
+      onError: (Object error, StackTrace stack) {
+        _sessionsError = error;
+        _handleBackgroundError(error, stack);
+      },
+    );
     await refresh();
   }
 
   Future<void> refresh() async {
+    final inventory = _refreshInventory();
     Object? refreshError;
     try {
-      _sessions = await sessionRepository.listSessions();
-    } catch (error) {
-      refreshError = error;
+      await refreshSystemOverview();
+    } catch (_) {
+      // A retry on the permissions page can resolve this while inventory loads.
     }
-    try {
-      _storage = await sessionRepository.storageOverview();
-    } catch (error) {
-      refreshError ??= error;
-    }
-    try {
-      _system = await systemGateway.overview();
-      _systemError = null;
-    } catch (error) {
-      _systemError = error;
-      refreshError ??= error;
-    }
+    refreshError = await inventory;
     try {
       _capture = await captureGateway.snapshot();
       await refreshCaptureTimeline();
@@ -125,51 +168,104 @@ class AppCoordinator extends ChangeNotifier with WidgetsBindingObserver {
     } catch (error) {
       refreshError ??= error;
     } finally {
-      _error = refreshError;
+      _error = refreshError ?? _systemError;
       _loading = false;
       notifyListeners();
     }
   }
 
   Future<void> refreshSessions() async {
-    Object? refreshError;
+    _error = await _refreshInventory();
+    notifyListeners();
+  }
+
+  // A pre-deletion read must finish before a post-deletion refresh can publish.
+  Future<Object?> _refreshInventory() =>
+      _inventoryRead = _inventoryRead.then((_) => _loadInventory());
+
+  Future<Object?> _loadInventory() async {
     try {
       _sessions = await sessionRepository.listSessions();
+      _hasSessionList = true;
+      _sessionsError = null;
     } catch (error) {
-      refreshError = error;
+      _sessionsError = error;
     }
     try {
       _storage = await sessionRepository.storageOverview();
+      _hasStorageOverview = true;
+      _storageError = null;
     } catch (error) {
-      refreshError ??= error;
-    } finally {
-      _error = refreshError;
-      notifyListeners();
+      _storageError = error;
     }
+    return _sessionsError ?? _storageError;
   }
 
-  Future<PoCSnapshot> startRecording(String title) async {
+  Future<PoCSnapshot> startRecording(
+    String title, {
+    BailianConnection? confirmedConnection,
+    bool recordingOnly = false,
+  }) async {
+    if (recordingOnly && confirmedConnection != null) {
+      throw ArgumentError('A recording-only session cannot stream to Bailian.');
+    }
+    void checkTarget() {
+      if (confirmedConnection != null &&
+          bailian?.settings.isConfirmedTarget(confirmedConnection) != true) {
+        throw const BailianConfirmationChanged();
+      }
+    }
+
+    checkTarget();
     if (isModelOperationActive) {
       throw StateError(l10n.aLocalModelTaskIsRunningWait);
     }
     if (_busy || hasActiveCapture) return _capture;
     _busy = true;
-    _error = null;
     notifyListeners();
     try {
       await _requirePermission(ProductPermission.microphone);
+      checkTarget();
       _captureTimeline = const [];
       _timelineError = null;
-      _capture = await captureGateway.start(title: title);
+      _capture = await captureGateway.start(
+        title: title,
+        bailianRealtime: confirmedConnection != null,
+        recordingOnly: recordingOnly,
+      );
+      if (confirmedConnection != null) {
+        await bailian!.authorizeNewRecording(
+          _capture,
+          confirmedConnection: confirmedConnection,
+        );
+        if (_capture.bailianRealtime &&
+            _capture.canStop &&
+            !bailian!.isAuthorized(_capture.sessionId)) {
+          // The device may have finished starting after the connection changed.
+          // Keep the recording, with its cloud route closed.
+          await bailian!.stopCloudAudio(_capture, useLocal: false);
+        }
+      }
       await refreshCaptureTimeline();
       await refreshSessions();
       return _capture;
-    } catch (error) {
-      _error = error;
-      rethrow;
     } finally {
       _busy = false;
       notifyListeners();
+    }
+  }
+
+  Future<PoCSnapshot> _suspendCapture(
+    Future<PoCSnapshot> Function() action,
+  ) async {
+    final cloud = _capture.bailianRealtime ? bailian : null;
+    if (cloud == null) return action();
+    cloud.suspend(_capture.sessionId);
+    try {
+      return await action();
+    } catch (_) {
+      cloud.restoreAfterFailedAction(await captureGateway.snapshot());
+      rethrow;
     }
   }
 
@@ -179,7 +275,7 @@ class AppCoordinator extends ChangeNotifier with WidgetsBindingObserver {
     _error = null;
     notifyListeners();
     try {
-      _capture = await captureGateway.stop();
+      _capture = await _suspendCapture(captureGateway.stop);
       await refreshCaptureTimeline();
       await _refreshRecoveryCandidates();
       await refreshSessions();
@@ -199,7 +295,7 @@ class AppCoordinator extends ChangeNotifier with WidgetsBindingObserver {
     _error = null;
     notifyListeners();
     try {
-      _capture = await captureGateway.pause();
+      _capture = await _suspendCapture(captureGateway.pause);
       await refreshCaptureTimeline();
       await refreshSessions();
       return _capture;
@@ -242,7 +338,7 @@ class AppCoordinator extends ChangeNotifier with WidgetsBindingObserver {
     try {
       final currentCandidates = await captureGateway.scanRecovery();
       _recoveryCandidates = currentCandidates;
-      final isStillRecoverable = currentCandidates.any(
+      final isStillRecoverable = recoveryCandidates.any(
         (current) =>
             current.sessionId == candidate.sessionId &&
             current.directory == candidate.directory,
@@ -289,20 +385,76 @@ class AppCoordinator extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
+  bool canDeleteSession(
+    SessionSummary session,
+    SessionExperienceGateway? gateway,
+  ) =>
+      !session.status.isActive &&
+      session.status != SessionStatus.recovering &&
+      !(hasActiveCapture && _capture.sessionId == session.sessionId) &&
+      !_recoveryCandidates.any((r) => r.sessionId == session.sessionId) &&
+      !(gateway?.isTranscriptionFinishing(session.sessionId) ?? false);
+
   Future<void> deleteSession(SessionSummary session) async {
-    if (_busy ||
-        session.status.isActive ||
-        session.status == SessionStatus.recovering) {
+    if (!canDeleteSession(session, null)) {
       throw StateError(l10n.thisRecordingCannotBeDeletedInIts);
+    }
+    final result = await deleteSessions([session.sessionId], null);
+    if (result.remainingIds.isNotEmpty) {
+      throw result.deletionError ??
+          StateError(l10n.thisRecordingCannotBeDeletedInIts);
+    }
+  }
+
+  Future<SessionDeletionResult> deleteSessions(
+    Iterable<String> sessionIds,
+    SessionExperienceGateway? gateway,
+  ) async {
+    final selected = sessionIds.toSet();
+    final deleted = <String>{};
+    if (_busy || selected.isEmpty) {
+      return SessionDeletionResult(deletedIds: deleted, remainingIds: selected);
     }
     _busy = true;
     notifyListeners();
+    Object? deletionError;
     try {
-      await sessionRepository.deleteSession(session.sessionId);
-      _sessions = _sessions
-          .where((item) => item.sessionId != session.sessionId)
-          .toList(growable: false);
-      _storage = await sessionRepository.storageOverview();
+      // A record may have been removed or started processing while the user
+      // was looking at the confirmation. Only act on the confirmed IDs.
+      final current = await sessionRepository.listSessions();
+      final byId = {for (final row in current) row.sessionId: row};
+      for (final id in selected) {
+        final record = byId[id];
+        if (record != null) {
+          if (!canDeleteSession(record, gateway)) {
+            throw StateError(l10n.thisRecordingCannotBeDeletedInIts);
+          }
+          await sessionRepository.deleteSession(id);
+        }
+        deleted.add(id);
+      }
+    } catch (error) {
+      deletionError = error;
+    }
+    try {
+      // Keep acknowledged deletes even when the list or disk counters fail
+      // to reload; those reads cannot undo a completed filesystem deletion.
+      final refreshError = await _refreshInventory();
+      if (_sessionsError != null && deleted.isNotEmpty) {
+        _sessions = _sessions
+            .where((r) => !deleted.contains(r.sessionId))
+            .toList();
+      } else if (_sessionsError == null && deletionError != null) {
+        final present = _sessions.map((r) => r.sessionId).toSet();
+        deleted.addAll(selected.difference(present));
+      }
+      _error = refreshError;
+      return SessionDeletionResult(
+        deletedIds: Set.unmodifiable(deleted),
+        remainingIds: selected.difference(deleted),
+        refreshError: refreshError,
+        deletionError: deletionError,
+      );
     } finally {
       _busy = false;
       notifyListeners();
@@ -331,12 +483,22 @@ class AppCoordinator extends ChangeNotifier with WidgetsBindingObserver {
     ProductPermission permission,
   ) async {
     await systemGateway.requestPermission(permission);
-    await _refreshSystemOverview();
+    await refreshSystemOverview();
   }
 
-  Future<void> _refreshSystemOverview() async {
+  // A read started before a permission prompt must not overwrite its result.
+  Future<void> refreshSystemOverview() {
+    final next = _systemReadTail.then((_) => _readSystemOverview());
+    _systemReadTail = next.catchError((Object _) {});
+    return next;
+  }
+
+  Future<void> _readSystemOverview() async {
     try {
       _system = await systemGateway.overview();
+      if (_systemError != null && identical(_error, _systemError)) {
+        _error = null;
+      }
       _systemError = null;
     } catch (error) {
       _systemError = error;
@@ -351,7 +513,7 @@ class AppCoordinator extends ChangeNotifier with WidgetsBindingObserver {
       final pending = _permissionRequest;
       if (pending != null) await pending;
       // Re-read at the point of use: Settings may have revoked a cached grant.
-      await _refreshSystemOverview();
+      await refreshSystemOverview();
       if (_permissionStatus(permission).canRequest) {
         await requestPermission(permission);
       }
@@ -455,7 +617,6 @@ class AppCoordinator extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> _refreshRecoveryCandidates() async {
-    _recoveryCandidates = const [];
     try {
       _recoveryCandidates = await captureGateway.scanRecovery();
     } catch (error) {
@@ -491,6 +652,8 @@ class AppCoordinator extends ChangeNotifier with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    _disposed = true;
+    bailian?.removeListener(notifyListeners);
     modelOperationChanges?.removeListener(notifyListeners);
     WidgetsBinding.instance.removeObserver(this);
     unawaited(_captureSubscription?.cancel());

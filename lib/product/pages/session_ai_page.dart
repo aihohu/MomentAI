@@ -12,7 +12,13 @@ import '../../core/ai/ai_session_engine.dart';
 import '../ai_services.dart';
 import '../product_formatters.dart';
 import '../product_theme.dart';
+import '../recording_summary_text.dart';
+import '../session_ai_source.dart';
+import '../widgets/ai_answer_sources.dart';
 import '../widgets/ai_markdown_view.dart';
+import '../widgets/dialog_destructive_action.dart';
+import '../widgets/record_gap_notice.dart';
+import '../widgets/rename_conversation_dialog.dart';
 import 'ai_settings_page.dart';
 
 class SessionAiSummaryPane extends StatefulWidget {
@@ -24,7 +30,8 @@ class SessionAiSummaryPane extends StatefulWidget {
     this.engine,
     required this.loadSource,
     this.onBusyChanged,
-    this.sourceVersion = '',
+    this.sourceVersion,
+    this.defaultRecordingTitle,
   });
   final String sessionId;
   final AiServices services;
@@ -34,7 +41,8 @@ class SessionAiSummaryPane extends StatefulWidget {
   final AiSessionEngine? engine;
   final Future<AiSourceSnapshot> Function() loadSource;
   final ValueChanged<bool>? onBusyChanged;
-  final String sourceVersion;
+  final Object? sourceVersion;
+  final String? defaultRecordingTitle;
 
   @override
   State<SessionAiSummaryPane> createState() => _SessionAiSummaryPaneState();
@@ -44,8 +52,35 @@ class _SessionAiSummaryPaneState extends State<SessionAiSummaryPane> {
   late final AiSessionEngine _engine;
   StreamSubscription<void>? _subscription;
   AiSourceSnapshot? _source;
-  _AiModelOption? _selectedModel;
+  Set<String> _displayVersions = const {};
+
+  bool _matchesGeneratedTitle(AiRun run) {
+    final source = _source;
+    final original = widget.defaultRecordingTitle;
+    if (source == null ||
+        original == null ||
+        RecordingSummaryText.tryParse(run.text)?.suggestedTitle !=
+            source.title) {
+      return false;
+    }
+    return source.fingerprintWithLabels(
+          title: original,
+          textLayer: run.textLayer,
+        ) ==
+        run.sourceFingerprint;
+  }
+
+  void _setSource(AiSourceSnapshot? source) {
+    _source = source;
+    _displayVersions = source == null
+        ? const {}
+        : displayVersionsForAiSources([source]);
+  }
+
+  AiChatModelOption? _selectedModel;
+  bool _explicitModel = false;
   var _preparing = false;
+  bool _reviewingAgain = false;
   String? _error;
   int _sourceRefresh = 0;
 
@@ -62,11 +97,17 @@ class _SessionAiSummaryPaneState extends State<SessionAiSummaryPane> {
     try {
       final source = await widget.loadSource();
       if (mounted && revision == _sourceRefresh) {
-        setState(() => _source = source);
+        setState(() {
+          if (_source == null) _error = null;
+          _setSource(source);
+        });
       }
     } catch (error) {
       if (mounted && revision == _sourceRefresh) {
-        setState(() => _error = l10n.couldNotReadTheRecordingSourceTry);
+        setState(() {
+          _setSource(null);
+          _error = l10n.couldNotReadTheRecordingSourceTry;
+        });
       }
     }
   }
@@ -89,21 +130,24 @@ class _SessionAiSummaryPaneState extends State<SessionAiSummaryPane> {
   }
 
   Future<void> _load() async {
+    final revision = ++_sourceRefresh;
     await _engine.ensureLoaded();
     try {
       final source = await widget.loadSource();
       if (!mounted) return;
       setState(() {
-        _source = source;
+        if (revision == _sourceRefresh) {
+          _setSource(source);
+          _error = null;
+        }
         _selectedModel = _defaultModel(
           _engine.catalog,
           AiRunKind.summary,
-          current: _selectedModel,
+          current: _explicitModel ? _selectedModel : null,
         );
-        _error = null;
       });
     } catch (error) {
-      if (mounted) {
+      if (mounted && revision == _sourceRefresh) {
         setState(
           () => _error = error is AiFailure
               ? error.message
@@ -122,19 +166,24 @@ class _SessionAiSummaryPaneState extends State<SessionAiSummaryPane> {
     if (!mounted) return;
     try {
       await _engine.refreshCatalog();
+      if (!mounted) return;
       setState(
         () => _selectedModel = _defaultModel(
           _engine.catalog,
           AiRunKind.summary,
-          current: _selectedModel,
+          current: _explicitModel ? _selectedModel : null,
         ),
       );
     } catch (_) {
+      if (!mounted) return;
       setState(() => _error = l10n.couldNotReadModelServiceSettingsTry);
     }
   }
 
-  Future<void> _generate() async {
+  Future<void> _generate(
+    AiSourceSnapshot displayedSource,
+    AiChatModelOption displayedModel,
+  ) async {
     if (_preparing || _engine.busy || _engine.dirty) return;
     setState(() {
       _preparing = true;
@@ -143,107 +192,119 @@ class _SessionAiSummaryPaneState extends State<SessionAiSummaryPane> {
     _reportBusy(true);
     try {
       final source = await widget.loadSource();
-      final selected = _selectedModel;
-      if (selected == null) throw AiFailure(l10n.configureASummaryModelFirst);
+      if (!mounted) return;
+      if (source.text.trim().isEmpty) {
+        setState(() {
+          _setSource(source);
+          _error = l10n.summaryReviewChanged;
+        });
+        return;
+      }
       final request = await _engine.prepare(
         source,
         AiRunKind.summary,
-        serviceId: selected.serviceId,
-        modelProfileId: selected.model.id,
+        serviceId: _explicitModel ? displayedModel.serviceId : null,
+        modelProfileId: _explicitModel ? displayedModel.model.id : null,
       );
-      if (!mounted) return;
-      final needsConsent = _engine.requiresConsent(request);
-      final approved =
-          !needsConsent ||
-          await showModalBottomSheet<bool>(
-                context: context,
-                isScrollControlled: true,
-                backgroundColor: Colors.transparent,
-                builder: (_) => AiConsentSheet(request: request),
-              ) ==
-              true;
-      if (!approved || !mounted) return;
-      setState(() {
-        _source = source;
-        _preparing = false;
-      });
+      if (!mounted || ModalRoute.of(context)?.isCurrent == false) return;
+      final target = AiConfiguration.fromProfiles(
+        displayedModel.credentials.service,
+        displayedModel.model,
+      );
+      if (!_engine.matchesSummaryPreview(request, displayedSource, target)) {
+        setState(() {
+          _selectedModel = _defaultModel(
+            _engine.catalog,
+            AiRunKind.summary,
+            current: _explicitModel ? displayedModel : null,
+          );
+          _setSource(source);
+          _error = l10n.summaryReviewChanged;
+        });
+        return;
+      }
       await _engine.run(request, consent: true);
+      if (mounted && !_engine.dirty && _engine.saveError == null) {
+        setState(() => _reviewingAgain = false);
+      }
     } catch (error) {
       if (mounted) {
-        setState(
-          () => _error = error is AiFailure
+        setState(() {
+          _selectedModel = _defaultModel(
+            _engine.catalog,
+            AiRunKind.summary,
+            current: _explicitModel ? displayedModel : null,
+          );
+          _error = error is AiFailure
               ? error.message
-              : l10n.aiSummaryFailedTryAgain,
-        );
+              : l10n.aiSummaryFailedTryAgain;
+        });
       }
     } finally {
-      if (mounted) setState(() => _preparing = false);
-      _reportBusy(false);
+      if (mounted) {
+        setState(() => _preparing = false);
+        _reportBusy(false);
+      }
     }
   }
 
   void _reportBusy(bool value) {
+    final callback = widget.onBusyChanged;
+    if (callback == null) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted || !value) widget.onBusyChanged?.call(value);
+      if (mounted || !value) callback(value);
     });
   }
 
   Future<void> _showSummarySource() async {
-    if (_engine.busy) return;
+    if (_engine.busy || _preparing) return;
+    final choices = aiChatModelOptions(_engine.catalog);
+    if (choices.isEmpty) {
+      await _openSettings();
+      return;
+    }
     await showModalBottomSheet<void>(
       context: context,
+      useSafeArea: true,
       isScrollControlled: true,
       showDragHandle: true,
-      builder: (sheetContext) => StatefulBuilder(
-        builder: (context, setSheetState) => SafeArea(
-          top: false,
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Text(
-                  l10n.summarySourceAndModel,
-                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800),
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  l10n.basedOnAudioImagesAndApiKeys(
-                    (localizedTextLayer(_source?.textLayer) ??
-                            l10n.currentRecordingText)
-                        .toString(),
-                  ),
-                  style: const TextStyle(
-                    color: ProductColors.mutedInk,
-                    height: 1.45,
-                  ),
-                ),
-                const SizedBox(height: 16),
-                _AiModelPicker(
-                  catalog: _engine.catalog,
-                  selected: _selectedModel,
-                  onChanged: (value) {
-                    setState(() => _selectedModel = value);
-                    setSheetState(() {});
-                  },
-                ),
-                if (_selectedModel != null)
-                  _DestinationNotice(engine: _engine, model: _selectedModel!),
-                const SizedBox(height: 8),
-                OutlinedButton.icon(
-                  key: const Key('ai-open-settings'),
-                  onPressed: () {
-                    Navigator.pop(sheetContext);
-                    unawaited(_openSettings());
-                  },
-                  icon: const Icon(Icons.tune_rounded),
-                  label: Text(l10n.manageModelServices),
-                ),
-              ],
+      builder: (sheetContext) => ListView(
+        shrinkWrap: true,
+        padding: const EdgeInsets.fromLTRB(12, 0, 12, 16),
+        children: [
+          ListTile(
+            title: Text(
+              l10n.summaryModelMissing,
+              style: Theme.of(sheetContext).textTheme.titleMedium,
             ),
           ),
-        ),
+          for (final choice in choices)
+            ListTile(
+              key: ValueKey('summary-choice-${choice.model.id}'),
+              title: Text(choice.model.name),
+              subtitle: Text('${choice.serviceName} · ${choice.model.modelId}'),
+              trailing: choice == _selectedModel
+                  ? const Icon(Icons.check)
+                  : null,
+              onTap: () {
+                setState(() {
+                  _explicitModel = true;
+                  _selectedModel = choice;
+                  _error = null;
+                });
+                Navigator.pop(sheetContext);
+              },
+            ),
+          ListTile(
+            key: const Key('ai-open-settings'),
+            leading: const Icon(Icons.tune_rounded),
+            title: Text(l10n.manageModelServices),
+            onTap: () {
+              Navigator.pop(sheetContext);
+              unawaited(_openSettings());
+            },
+          ),
+        ],
       ),
     );
   }
@@ -252,6 +313,7 @@ class _SessionAiSummaryPaneState extends State<SessionAiSummaryPane> {
     final approved = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
+        scrollable: true,
         title: Text(l10n.deleteThisRecordingSAiSummary),
         content: Text(l10n.onlyAiGeneratedContentWillBeDeleted),
         actions: [
@@ -259,7 +321,7 @@ class _SessionAiSummaryPaneState extends State<SessionAiSummaryPane> {
             onPressed: () => Navigator.pop(context, false),
             child: Text(l10n.cancel),
           ),
-          TextButton(
+          DialogDestructiveAction(
             key: const Key('ai-confirm-clear'),
             onPressed: () => Navigator.pop(context, true),
             child: Text(l10n.delete353),
@@ -287,57 +349,38 @@ class _SessionAiSummaryPaneState extends State<SessionAiSummaryPane> {
         .reversed
         .toList();
     final latest = summaries.firstOrNull;
+    final saved = summaries
+        .where((run) => run.status == AiRunStatus.complete)
+        .firstOrNull;
+    final source = _source, model = _selectedModel;
+    final showReview = saved == null || _reviewingAgain;
     final blocked =
-        !_engine.loaded ||
-        _engine.busy ||
-        _preparing ||
-        _engine.dirty ||
-        _source == null;
+        !_engine.loaded || _engine.busy || _preparing || _engine.dirty;
     return Column(
       key: const Key('session-ai-summary-pane'),
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Row(
-          children: [
-            const Icon(
-              Icons.auto_awesome_rounded,
-              size: 15,
-              color: ProductColors.forest,
-            ),
-            const SizedBox(width: 6),
-            Expanded(
-              child: Text(
-                l10n.aiOverview,
-                style: TextStyle(fontSize: 13, fontWeight: FontWeight.w800),
+        if (summaries.isNotEmpty) ...[
+          Row(
+            children: [
+              Icon(
+                Icons.auto_awesome_outlined,
+                size: 15,
+                color: context.productColors.primary,
               ),
-            ),
-            Flexible(
-              flex: 2,
-              child: TextButton.icon(
-                key: const Key('ai-summary-model-picker'),
-                onPressed: _engine.busy ? null : _showSummarySource,
-                iconAlignment: IconAlignment.end,
-                icon: const Icon(Icons.chevron_right_rounded, size: 15),
-                label: Text(
-                  l10n.basedOn(
-                    (localizedTextLayer(_source?.textLayer) ??
-                            l10n.recordingText)
-                        .toString(),
-                  ),
-                  style: const TextStyle(
-                    color: ProductColors.mutedInk,
-                    fontSize: 10,
-                    fontWeight: FontWeight.w500,
-                  ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  l10n.aiSummary,
+                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
                 ),
               ),
-            ),
-            if (summaries.isNotEmpty)
               PopupMenuButton<String>(
                 tooltip: l10n.summaryActions,
                 icon: const Icon(Icons.more_horiz_rounded, size: 20),
+                enabled: !blocked,
                 onSelected: (value) => value == 'regenerate'
-                    ? unawaited(_generate())
+                    ? setState(() => _reviewingAgain = true)
                     : unawaited(_clear()),
                 itemBuilder: (_) => [
                   PopupMenuItem(
@@ -350,32 +393,30 @@ class _SessionAiSummaryPaneState extends State<SessionAiSummaryPane> {
                   ),
                 ],
               ),
-          ],
-        ),
-        if (_source?.hasGaps == true)
-          Padding(
-            padding: EdgeInsets.only(top: 10),
-            child: Text(
-              l10n.theRecordingHasConfirmedGapsAiCannot,
-              key: Key('ai-gap-warning'),
-              style: TextStyle(color: ProductColors.vermilion),
-            ),
+            ],
           ),
-        const SizedBox(height: 12),
+          const SizedBox(height: 12),
+        ],
         if (_engine.loadError != null || _error != null)
           Padding(
             padding: const EdgeInsets.only(top: 12),
             child: Text(
               _error ?? _engine.loadError!,
               key: const Key('ai-error'),
-              style: const TextStyle(color: ProductColors.vermilion),
+              style: TextStyle(color: context.productColors.error),
             ),
+          ),
+        if (!_engine.busy &&
+            (_source == null && _error != null || _engine.loadError != null))
+          Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: TextButton(onPressed: _load, child: Text(l10n.retry)),
           ),
         if (_engine.saveError != null) ...[
           const SizedBox(height: 8),
           Text(
             _engine.saveError!,
-            style: const TextStyle(color: ProductColors.vermilion),
+            style: TextStyle(color: context.productColors.error),
           ),
           if (_engine.dirty)
             Align(
@@ -388,32 +429,118 @@ class _SessionAiSummaryPaneState extends State<SessionAiSummaryPane> {
             ),
         ],
         const SizedBox(height: 4),
-        if (latest == null && !_engine.busy)
-          Container(
-            padding: const EdgeInsets.all(22),
-            decoration: BoxDecoration(
-              color: ProductColors.surface,
-              borderRadius: BorderRadius.circular(20),
-              border: Border.all(color: ProductColors.line),
-            ),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Icon(Icons.notes_rounded, color: ProductColors.mutedInk),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Text(
-                    _engine.catalog.isEmpty
-                        ? l10n.noModelIsAvailableAddAService
-                        : l10n.noAiSummaryYetGeneratedSummariesAre,
-                    style: const TextStyle(height: 1.5),
+        if (showReview && !_engine.busy && !_engine.dirty && source != null)
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    l10n.summarySendTo,
+                    style: Theme.of(context).textTheme.labelMedium,
                   ),
-                ),
-              ],
+                  ListTile(
+                    key: const Key('ai-summary-model-picker'),
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(
+                      model == null
+                          ? l10n.summaryModelMissing
+                          : '${model.serviceName} · ${model.model.name}',
+                    ),
+                    subtitle:
+                        model != null && model.model.name != model.model.modelId
+                        ? Text(
+                            model.model.modelId,
+                            style: Theme.of(context).textTheme.bodyMedium,
+                          )
+                        : null,
+                    horizontalTitleGap: 4,
+                    minVerticalPadding: 4,
+                    titleTextStyle: Theme.of(context).textTheme.titleSmall,
+                    trailing: const Icon(Icons.expand_more_rounded, size: 20),
+                    onTap: blocked ? null : _showSummarySource,
+                  ),
+                  if (model != null)
+                    Text(
+                      model.credentials.service.endpoint.toString(),
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  const Divider(height: 20),
+                  const SizedBox(height: 2),
+                  Text(
+                    l10n.summarySendContent,
+                    style: Theme.of(context).textTheme.labelMedium,
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    l10n.summaryScope(
+                      source.title,
+                      localizedTextLayer(source.textLayer) ?? source.textLayer,
+                    ),
+                  ),
+                  if (source.speakerText != null)
+                    Text(l10n.aiHubSpeakerPayload),
+                  if (source.hasGaps)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 4),
+                      child: Text(
+                        l10n.theRecordingHasConfirmedGapsAiCannot,
+                        key: const Key('ai-gap-warning'),
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                    ),
+                  const SizedBox(height: 4),
+                  Text(
+                    l10n.summaryLocalMedia,
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+                  const SizedBox(height: 14),
+                  if (source.text.trim().isEmpty)
+                    Text(l10n.thisRecordingHasNoUsableTextFor)
+                  else if (model != null)
+                    FilledButton.icon(
+                      key: const Key('ai-generate'),
+                      onPressed: blocked
+                          ? null
+                          : () => _generate(source, model),
+                      icon: const Icon(Icons.auto_awesome_outlined, size: 18),
+                      label: Text(
+                        _reviewingAgain ? l10n.regenerate : l10n.aiSummary,
+                      ),
+                    ),
+                  if (_reviewingAgain && saved != null)
+                    TextButton(
+                      onPressed: blocked
+                          ? null
+                          : () => setState(() => _reviewingAgain = false),
+                      child: Text(l10n.cancel),
+                    ),
+                ],
+              ),
             ),
-          )
-        else if (latest != null)
-          _SummaryRunView(run: latest, sourceFingerprint: _source?.fingerprint),
+          ),
+        if (!showReview && saved.hasGaps)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Text(
+              l10n.theRecordingHasConfirmedGapsAiCannot,
+              key: const Key('ai-gap-warning'),
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+          ),
+        if (latest != null && latest != saved)
+          _SummaryRunView(run: latest, sourceChanged: false),
+        if (saved != null && saved != latest)
+          const SizedBox(height: ProductMetrics.itemGap),
+        if (saved != null)
+          _SummaryRunView(
+            run: saved,
+            sourceChanged:
+                _displayVersions.isNotEmpty &&
+                !_displayVersions.contains(saved.sourceFingerprint) &&
+                !_matchesGeneratedTitle(saved),
+          ),
         if (_preparing || _engine.busy)
           const Padding(
             padding: EdgeInsets.only(top: 12),
@@ -427,21 +554,6 @@ class _SessionAiSummaryPaneState extends State<SessionAiSummaryPane> {
               key: const Key('ai-stop'),
               onPressed: _engine.cancel,
               child: Text(l10n.stopGenerating),
-            ),
-          ),
-        ] else if (summaries.isEmpty ||
-            latest?.status == AiRunStatus.failed ||
-            latest?.status == AiRunStatus.interrupted) ...[
-          const SizedBox(height: 12),
-          Align(
-            alignment: Alignment.centerRight,
-            child: FilledButton.icon(
-              key: const Key('ai-generate'),
-              onPressed: blocked ? null : _generate,
-              icon: const Icon(Icons.auto_awesome_rounded),
-              label: Text(
-                summaries.isEmpty ? l10n.generateSummary : l10n.retry,
-              ),
             ),
           ),
         ],
@@ -460,6 +572,7 @@ class SessionAiPage extends StatefulWidget {
     required this.store,
     this.engine,
     required this.loadSource,
+    this.onOpenCitation,
     String? recordTitle,
   }) : _recordTitle = recordTitle;
   final String sessionId;
@@ -469,6 +582,7 @@ class SessionAiPage extends StatefulWidget {
   /// Owned by the record page when summary and chat share a workspace.
   final AiSessionEngine? engine;
   final Future<AiSourceSnapshot> Function() loadSource;
+  final Future<void> Function(AiCitation)? onOpenCitation;
   final String? _recordTitle;
   String get recordTitle => _recordTitle ?? l10n.currentRecording;
   @override
@@ -482,7 +596,8 @@ class _SessionAiPageState extends State<SessionAiPage>
   final _question = TextEditingController();
   final _scroll = ScrollController();
   AiSourceSnapshot? _source;
-  _AiModelOption? _selectedModel;
+  AiChatModelOption? _selectedModel;
+  bool _explicitModel = false;
   String? _conversationId;
   var _preparing = false;
   var _allowExit = false;
@@ -529,7 +644,7 @@ class _SessionAiPageState extends State<SessionAiPage>
         _selectedModel = _defaultModel(
           _engine.catalog,
           AiRunKind.chat,
-          current: _selectedModel,
+          current: _explicitModel ? _selectedModel : null,
         );
         _error = null;
       });
@@ -587,8 +702,14 @@ class _SessionAiPageState extends State<SessionAiPage>
         _preparing = false;
         _follow = true;
       });
-      if (retryQuestion == null) _question.clear();
+      final previousCount = _engine.document.runs.length;
       await _engine.run(request, consent: true);
+      if (mounted &&
+          retryQuestion == null &&
+          _engine.document.runs.length > previousCount &&
+          _question.text.trim() == request.question) {
+        _question.clear();
+      }
     } catch (error) {
       if (mounted) {
         setState(
@@ -669,7 +790,7 @@ class _SessionAiPageState extends State<SessionAiPage>
         () => _selectedModel = _defaultModel(
           _engine.catalog,
           AiRunKind.chat,
-          current: _selectedModel,
+          current: _explicitModel ? _selectedModel : null,
         ),
       );
     } catch (_) {
@@ -683,6 +804,7 @@ class _SessionAiPageState extends State<SessionAiPage>
     final approved = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
+        scrollable: true,
         title: Text(l10n.leaveAiChat),
         content: Text(
           _engine.dirty
@@ -767,7 +889,10 @@ class _SessionAiPageState extends State<SessionAiPage>
             catalog: _engine.catalog,
             selected: _selectedModel,
             enabled: !blocked,
-            onChanged: (value) => setState(() => _selectedModel = value),
+            onChanged: (value) => setState(() {
+              _explicitModel = true;
+              _selectedModel = value;
+            }),
             onNewChat: _newConversation,
             onOpenSettings: _openSettings,
           ),
@@ -791,15 +916,15 @@ class _SessionAiPageState extends State<SessionAiPage>
                   horizontal: 18,
                   vertical: 8,
                 ),
-                color: ProductColors.forestSoft,
+                color: context.productColors.primaryContainer,
                 child: Row(
                   mainAxisAlignment: MainAxisAlignment.center,
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    const Icon(
-                      Icons.auto_awesome_rounded,
+                    Icon(
+                      Icons.auto_awesome_outlined,
                       size: 17,
-                      color: ProductColors.forest,
+                      color: context.productColors.primary,
                     ),
                     const SizedBox(width: 8),
                     Expanded(
@@ -812,9 +937,9 @@ class _SessionAiPageState extends State<SessionAiPage>
                         ),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          color: ProductColors.forest,
-                          fontSize: 11,
+                        style: TextStyle(
+                          color: context.productColors.onPrimaryContainer,
+                          fontSize: 12,
                           fontWeight: FontWeight.w700,
                         ),
                       ),
@@ -827,112 +952,133 @@ class _SessionAiPageState extends State<SessionAiPage>
                   padding: EdgeInsets.fromLTRB(18, 2, 18, 4),
                   child: Align(
                     alignment: Alignment.centerLeft,
-                    child: Text(
+                    child: RecordGapNotice(
                       l10n.thisRecordingHasGapsAnswersCannotCover,
                       key: Key('ai-gap-warning'),
-                      style: TextStyle(color: ProductColors.vermilion),
                     ),
                   ),
                 ),
               Expanded(
-                child: NotificationListener<UserScrollNotification>(
-                  onNotification: (notification) {
-                    if (notification.direction != ScrollDirection.idle) {
-                      final follow = notification.metrics.extentAfter < 60;
-                      if (_follow != follow) setState(() => _follow = follow);
-                    }
-                    return false;
-                  },
-                  child: ListView(
-                    controller: _scroll,
-                    key: const Key('ai-content-scroll'),
-                    keyboardDismissBehavior:
-                        ScrollViewKeyboardDismissBehavior.onDrag,
-                    padding: const EdgeInsets.fromLTRB(18, 18, 18, 26),
-                    children: [
-                      if (runs.isEmpty)
-                        Padding(
-                          padding: const EdgeInsets.symmetric(vertical: 42),
-                          child: Column(
-                            children: [
-                              Container(
-                                width: 46,
-                                height: 46,
-                                decoration: const BoxDecoration(
-                                  color: ProductColors.forestSoft,
-                                  shape: BoxShape.circle,
+                child: GestureDetector(
+                  excludeFromSemantics: true,
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () => FocusManager.instance.primaryFocus?.unfocus(),
+                  child: NotificationListener<UserScrollNotification>(
+                    onNotification: (notification) {
+                      if (notification.direction != ScrollDirection.idle) {
+                        final follow = notification.metrics.extentAfter < 60;
+                        if (_follow != follow) setState(() => _follow = follow);
+                      }
+                      return false;
+                    },
+                    child: ListView(
+                      controller: _scroll,
+                      key: const Key('ai-content-scroll'),
+                      keyboardDismissBehavior:
+                          ScrollViewKeyboardDismissBehavior.onDrag,
+                      padding: const EdgeInsets.fromLTRB(18, 18, 18, 26),
+                      children: [
+                        if (runs.isEmpty)
+                          Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 42),
+                            child: Column(
+                              children: [
+                                Container(
+                                  width: 46,
+                                  height: 46,
+                                  decoration: BoxDecoration(
+                                    color:
+                                        context.productColors.primaryContainer,
+                                    shape: BoxShape.circle,
+                                  ),
+                                  child: Icon(
+                                    Icons.auto_awesome_outlined,
+                                    color: context.productColors.primary,
+                                  ),
                                 ),
-                                child: const Icon(
-                                  Icons.auto_awesome_rounded,
-                                  color: ProductColors.forest,
+                                const SizedBox(height: 14),
+                                Text(
+                                  l10n.askAboutThisRecording,
+                                  style: TextStyle(
+                                    fontSize: 18,
+                                    fontWeight: FontWeight.w600,
+                                  ),
                                 ),
-                              ),
-                              const SizedBox(height: 14),
-                              Text(
-                                l10n.askAboutThisRecording,
-                                style: TextStyle(
-                                  fontSize: 18,
-                                  fontWeight: FontWeight.w800,
+                                const SizedBox(height: 7),
+                                Text(
+                                  l10n.forExampleWhatWereTheMainPoints,
+                                  textAlign: TextAlign.center,
+                                  style: TextStyle(
+                                    color:
+                                        context.productColors.onSurfaceVariant,
+                                    height: 1.5,
+                                  ),
                                 ),
-                              ),
-                              const SizedBox(height: 7),
-                              Text(
-                                l10n.forExampleWhatWereTheMainPoints,
-                                textAlign: TextAlign.center,
-                                style: TextStyle(
-                                  color: ProductColors.mutedInk,
-                                  height: 1.5,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      if (runs.isNotEmpty)
-                        Padding(
-                          padding: const EdgeInsets.only(bottom: 16),
-                          child: Text(
-                            _formatChatDate(runs.first.createdAt),
-                            textAlign: TextAlign.center,
-                            style: const TextStyle(
-                              color: ProductColors.mutedInk,
-                              fontSize: 10,
+                              ],
                             ),
                           ),
-                        ),
-                      for (final run in runs)
-                        _ChatTurn(
-                          run: run,
-                          onRetry: _send,
-                          sourceFingerprint: _source?.fingerprint,
-                        ),
-                      if (_preparing || _engine.busy)
-                        const LinearProgressIndicator(),
-                      if (_error != null)
-                        Padding(
-                          padding: const EdgeInsets.only(top: 12),
-                          child: Text(
-                            _error!,
-                            key: const Key('ai-error'),
-                            style: const TextStyle(
-                              color: ProductColors.vermilion,
+                        if (runs.isNotEmpty)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 16),
+                            child: Text(
+                              _formatChatDate(runs.first.createdAt),
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                color: context.productColors.onSurfaceVariant,
+                                fontSize: 12,
+                              ),
                             ),
                           ),
-                        ),
-                      if (_engine.saveError != null) ...[
-                        Text(
-                          _engine.saveError!,
-                          style: const TextStyle(
-                            color: ProductColors.vermilion,
+                        for (final run in runs)
+                          AiChatTurn(
+                            run: run,
+                            onRetry: _send,
+                            sourceChanged:
+                                _source != null &&
+                                _source!.fingerprint != run.sourceFingerprint,
+                            sources: widget.onOpenCitation == null
+                                ? null
+                                : AiAnswerSources(
+                                    run: run,
+                                    currentTitle: (id) => id == widget.sessionId
+                                        ? widget.recordTitle
+                                        : null,
+                                    onOpen: (_, citation) async {
+                                      if (citation == null) return;
+                                      _follow = false;
+                                      await widget.onOpenCitation!(citation);
+                                    },
+                                  ),
                           ),
-                        ),
-                        if (_engine.dirty)
-                          TextButton(
-                            key: const Key('ai-retry-save'),
-                            onPressed: _engine.retrySave,
-                            child: Text(l10n.retrySavingNoModelCall),
+                        if (_preparing || _engine.busy)
+                          const LinearProgressIndicator(),
+                        if (_error != null)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 12),
+                            child: Text(
+                              _error!,
+                              key: const Key('ai-error'),
+                              style: TextStyle(
+                                color: context.productColors.error,
+                              ),
+                            ),
                           ),
+                        if (_engine.saveError != null) ...[
+                          Text(
+                            _engine.saveError!,
+                            style: TextStyle(
+                              color: context.productColors.error,
+                            ),
+                          ),
+                          if (_engine.dirty)
+                            TextButton(
+                              key: const Key('ai-retry-save'),
+                              onPressed: _engine.retrySave,
+                              child: Text(l10n.retrySavingNoModelCall),
+                            ),
+                        ],
                       ],
-                    ],
+                    ),
                   ),
                 ),
               ),
@@ -948,7 +1094,9 @@ class _SessionAiPageState extends State<SessionAiPage>
           ),
         ),
         bottomNavigationBar: AnimatedPadding(
-          duration: const Duration(milliseconds: 180),
+          duration: MediaQuery.disableAnimationsOf(context)
+              ? Duration.zero
+              : const Duration(milliseconds: 180),
           curve: Curves.easeOutCubic,
           padding: EdgeInsets.only(bottom: keyboard),
           child: SafeArea(
@@ -957,19 +1105,12 @@ class _SessionAiPageState extends State<SessionAiPage>
               padding: const EdgeInsets.fromLTRB(12, 6, 12, 10),
               child: Container(
                 key: const Key('ai-chat-composer'),
-                constraints: const BoxConstraints(minHeight: 90),
-                padding: const EdgeInsets.fromLTRB(14, 8, 7, 6),
+                padding: const EdgeInsets.fromLTRB(12, 4, 4, 8),
                 decoration: BoxDecoration(
-                  color: ProductColors.surface,
-                  borderRadius: BorderRadius.circular(22),
-                  border: Border.all(color: ProductColors.line),
-                  boxShadow: const [
-                    BoxShadow(
-                      color: Color(0x160D241B),
-                      blurRadius: 24,
-                      offset: Offset(0, 8),
-                    ),
-                  ],
+                  color: context.productColors.surfaceContainerLow,
+                  borderRadius: BorderRadius.circular(
+                    ProductMetrics.controlRadius,
+                  ),
                 ),
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
@@ -981,6 +1122,8 @@ class _SessionAiPageState extends State<SessionAiPage>
                           child: TextField(
                             key: const Key('ai-question'),
                             controller: _question,
+                            onTapOutside: (_) =>
+                                FocusManager.instance.primaryFocus?.unfocus(),
                             enabled: !blocked,
                             minLines: 1,
                             maxLines: 5,
@@ -1004,7 +1147,6 @@ class _SessionAiPageState extends State<SessionAiPage>
                           IconButton(
                             key: const Key('ai-dismiss-keyboard'),
                             tooltip: l10n.hideKeyboard,
-                            visualDensity: VisualDensity.compact,
                             onPressed: () =>
                                 FocusManager.instance.primaryFocus?.unfocus(),
                             icon: const Icon(Icons.keyboard_arrow_down_rounded),
@@ -1023,7 +1165,10 @@ class _SessionAiPageState extends State<SessionAiPage>
                             key: const Key('ai-generate'),
                             tooltip: l10n.sendQuestion,
                             onPressed: blocked ? null : _send,
-                            icon: const Icon(Icons.send_rounded, size: 19),
+                            icon: const Icon(
+                              Icons.arrow_upward_rounded,
+                              size: 20,
+                            ),
                           ),
                       ],
                     ),
@@ -1032,8 +1177,8 @@ class _SessionAiPageState extends State<SessionAiPage>
                       child: Text(
                         l10n.contentWillBeSentToYourSelected,
                         style: TextStyle(
-                          fontSize: 11,
-                          color: ProductColors.mutedInk,
+                          fontSize: 12,
+                          color: context.productColors.onSurfaceVariant,
                         ),
                       ),
                     ),
@@ -1091,29 +1236,10 @@ class _AiConversationHistoryPageState extends State<AiConversationHistoryPage> {
   }
 
   Future<void> _rename(AiConversation conversation) async {
-    final controller = TextEditingController(text: conversation.title);
     final title = await showDialog<String>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: Text(l10n.renameConversation),
-        content: TextField(
-          controller: controller,
-          maxLength: 80,
-          autofocus: true,
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: Text(l10n.cancel),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, controller.text),
-            child: Text(l10n.save),
-          ),
-        ],
-      ),
+      builder: (_) => RenameConversationDialog(initial: conversation.title),
     );
-    controller.dispose();
     if (title == null || !mounted) return;
     try {
       await widget.engine.renameConversation(conversation.id, title);
@@ -1132,6 +1258,7 @@ class _AiConversationHistoryPageState extends State<AiConversationHistoryPage> {
     final approved = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
+        scrollable: true,
         title: Text(l10n.delete((conversation.title).toString())),
         content: Text(l10n.thisDeletesQuestionsAndAnswersInThis),
         actions: [
@@ -1139,7 +1266,7 @@ class _AiConversationHistoryPageState extends State<AiConversationHistoryPage> {
             onPressed: () => Navigator.pop(context, false),
             child: Text(l10n.cancel),
           ),
-          TextButton(
+          DialogDestructiveAction(
             onPressed: () => Navigator.pop(context, true),
             child: Text(l10n.delete353),
           ),
@@ -1169,13 +1296,13 @@ class _AiConversationHistoryPageState extends State<AiConversationHistoryPage> {
                 onTap: () => Navigator.pop(context, 'rename'),
               ),
               ListTile(
-                leading: const Icon(
+                leading: Icon(
                   Icons.delete_outline_rounded,
-                  color: ProductColors.vermilion,
+                  color: context.productColors.error,
                 ),
                 title: Text(
                   l10n.deleteConversation,
-                  style: TextStyle(color: ProductColors.vermilion),
+                  style: TextStyle(color: context.productColors.error),
                 ),
                 onTap: () => Navigator.pop(context, 'delete'),
               ),
@@ -1237,7 +1364,7 @@ class _AiConversationHistoryPageState extends State<AiConversationHistoryPage> {
                 prefixIcon: Icon(Icons.search_rounded, size: 20),
                 isDense: true,
                 filled: true,
-                fillColor: Color(0xFFEFF0EC),
+                fillColor: context.productColors.surfaceContainerLow,
                 border: OutlineInputBorder(
                   borderRadius: BorderRadius.all(Radius.circular(13)),
                   borderSide: BorderSide.none,
@@ -1252,7 +1379,7 @@ class _AiConversationHistoryPageState extends State<AiConversationHistoryPage> {
             if (_error != null)
               Text(
                 _error!,
-                style: const TextStyle(color: ProductColors.vermilion),
+                style: TextStyle(color: context.productColors.error),
               ),
             if (filtered.isNotEmpty) ...[
               Row(
@@ -1262,16 +1389,16 @@ class _AiConversationHistoryPageState extends State<AiConversationHistoryPage> {
                       l10n.recent,
                       style: TextStyle(
                         fontSize: 13,
-                        color: ProductColors.mutedInk,
+                        color: context.productColors.onSurfaceVariant,
                         fontWeight: FontWeight.w700,
                       ),
                     ),
                   ),
                   Text(
                     l10n.conversations((filtered.length).toString()),
-                    style: const TextStyle(
+                    style: TextStyle(
                       fontSize: 12,
-                      color: ProductColors.mutedInk,
+                      color: context.productColors.onSurfaceVariant,
                     ),
                   ),
                 ],
@@ -1290,13 +1417,13 @@ class _AiConversationHistoryPageState extends State<AiConversationHistoryPage> {
                         width: 38,
                         height: 38,
                         decoration: BoxDecoration(
-                          color: ProductColors.forestSoft,
+                          color: context.productColors.primaryContainer,
                           borderRadius: BorderRadius.circular(12),
                         ),
-                        child: const Icon(
+                        child: Icon(
                           Icons.chat_bubble_outline_rounded,
                           size: 19,
-                          color: ProductColors.forest,
+                          color: context.productColors.primary,
                         ),
                       ),
                       title: Text(
@@ -1350,14 +1477,17 @@ class _ConversationMeta extends StatelessWidget {
       children: [
         Text(
           time,
-          style: const TextStyle(color: ProductColors.mutedInk, fontSize: 10),
+          style: TextStyle(
+            color: context.productColors.onSurfaceVariant,
+            fontSize: 12,
+          ),
         ),
         if (selected)
           Container(
             width: 6,
             height: 6,
-            decoration: const BoxDecoration(
-              color: Color(0xFF3F9A68),
+            decoration: BoxDecoration(
+              color: context.productColors.primary,
               shape: BoxShape.circle,
             ),
           ),
@@ -1381,15 +1511,8 @@ class AiConsentSheet extends StatelessWidget {
         padding: const EdgeInsets.fromLTRB(20, 22, 20, 14),
         height: MediaQuery.sizeOf(context).height * 0.68,
         decoration: BoxDecoration(
-          color: ProductColors.surface,
-          borderRadius: BorderRadius.circular(26),
-          boxShadow: const [
-            BoxShadow(
-              color: Color(0x320D1D15),
-              blurRadius: 44,
-              offset: Offset(0, 18),
-            ),
-          ],
+          color: context.productColors.surface,
+          borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
         ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1405,12 +1528,12 @@ class AiConsentSheet extends StatelessWidget {
                         width: 44,
                         height: 44,
                         decoration: BoxDecoration(
-                          color: ProductColors.forestSoft,
+                          color: context.productColors.primaryContainer,
                           borderRadius: BorderRadius.circular(15),
                         ),
-                        child: const Icon(
+                        child: Icon(
                           Icons.verified_user_outlined,
-                          color: ProductColors.forest,
+                          color: context.productColors.primary,
                         ),
                       ),
                     ),
@@ -1419,14 +1542,14 @@ class AiConsentSheet extends StatelessWidget {
                       l10n.useYourModelService,
                       style: TextStyle(
                         fontSize: 19,
-                        fontWeight: FontWeight.w800,
+                        fontWeight: FontWeight.w600,
                       ),
                     ),
                     const SizedBox(height: 7),
                     Text(
                       l10n.aiFeaturesSendTheCurrentRecordingS,
-                      style: const TextStyle(
-                        color: ProductColors.mutedInk,
+                      style: TextStyle(
+                        color: context.productColors.onSurfaceVariant,
                         height: 1.6,
                       ),
                     ),
@@ -1434,7 +1557,7 @@ class AiConsentSheet extends StatelessWidget {
                     Container(
                       padding: const EdgeInsets.all(13),
                       decoration: BoxDecoration(
-                        color: ProductColors.paper,
+                        color: context.productColors.surfaceContainerLow,
                         borderRadius: BorderRadius.circular(14),
                       ),
                       child: Column(
@@ -1454,9 +1577,9 @@ class AiConsentSheet extends StatelessWidget {
                       '${config.modelName}  ·  ${config.endpoint}',
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        color: ProductColors.mutedInk,
-                        fontSize: 11,
+                      style: TextStyle(
+                        color: context.productColors.onSurfaceVariant,
+                        fontSize: 12,
                         height: 1.4,
                       ),
                     ),
@@ -1492,13 +1615,13 @@ class _ConsentFact extends StatelessWidget {
   Widget build(BuildContext context) => Row(
     crossAxisAlignment: CrossAxisAlignment.start,
     children: [
-      const Icon(Icons.check_rounded, size: 16, color: ProductColors.forest),
+      Icon(Icons.check_rounded, size: 16, color: context.productColors.primary),
       const SizedBox(width: 8),
       Expanded(
         child: Text(
           label,
-          style: const TextStyle(
-            color: ProductColors.mutedInk,
+          style: TextStyle(
+            color: context.productColors.onSurfaceVariant,
             fontSize: 12,
             height: 1.45,
           ),
@@ -1519,29 +1642,26 @@ class _AiModelMenu extends StatelessWidget {
   });
 
   final AiCredentialCatalog catalog;
-  final _AiModelOption? selected;
+  final AiChatModelOption? selected;
   final bool enabled;
-  final ValueChanged<_AiModelOption> onChanged;
+  final ValueChanged<AiChatModelOption> onChanged;
   final VoidCallback onNewChat;
   final VoidCallback onOpenSettings;
 
   @override
   Widget build(BuildContext context) {
     context.strings; // Rebuild when the application language changes.
-    final options = _modelOptions(catalog);
+    final options = aiChatModelOptions(catalog);
     if (options.isEmpty) {
       return Text(l10n.aiChat);
     }
-    final value = options.firstWhere(
-      (item) => item == selected,
-      orElse: () => options.first,
-    );
+    final value = options.where((item) => item == selected).firstOrNull;
     return PopupMenuButton<Object>(
       key: const Key('ai-chat-model-menu'),
       enabled: enabled,
       tooltip: l10n.switchModel,
       onSelected: (selection) {
-        if (selection is _AiModelOption) {
+        if (selection is AiChatModelOption) {
           onChanged(selection);
         } else if (selection == 'new') {
           onNewChat();
@@ -1556,10 +1676,10 @@ class _AiModelMenu extends StatelessWidget {
             child: Row(
               children: [
                 if (option == value) ...[
-                  const Icon(
+                  Icon(
                     Icons.check_rounded,
                     size: 18,
-                    color: ProductColors.forest,
+                    color: context.productColors.primary,
                   ),
                   const SizedBox(width: 8),
                 ],
@@ -1598,21 +1718,21 @@ class _AiModelMenu extends StatelessWidget {
         constraints: const BoxConstraints(maxWidth: 184),
         padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 9),
         decoration: BoxDecoration(
-          color: ProductColors.surface,
+          color: context.productColors.surface,
           borderRadius: BorderRadius.circular(999),
-          border: Border.all(color: ProductColors.line),
+          border: Border.all(color: context.productColors.outlineVariant),
         ),
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
             Flexible(
               child: Text(
-                value.model.name,
+                value?.model.name ?? l10n.aiHubPickModel,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: const TextStyle(
                   fontSize: 14,
-                  fontWeight: FontWeight.w800,
+                  fontWeight: FontWeight.w600,
                 ),
               ),
             ),
@@ -1625,180 +1745,58 @@ class _AiModelMenu extends StatelessWidget {
   }
 }
 
-Future<void> _showDestinationDetails(
-  BuildContext context,
-  _AiModelOption model,
-) async {
-  final service = model.credentials.service;
-  await showDialog<void>(
-    context: context,
-    builder: (dialogContext) => AlertDialog(
-      title: Text(l10n.whatWillBeSent),
-      content: Text(
-        l10n.serviceModelAddressOnlyRecordingTextSpeaker(
-          (service.name).toString(),
-          (model.model.name).toString(),
-          (service.endpoint).toString(),
-        ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(dialogContext),
-          child: Text(l10n.close),
-        ),
-      ],
-    ),
-  );
-}
-
-class _AiModelPicker extends StatelessWidget {
-  const _AiModelPicker({
-    required this.catalog,
-    required this.selected,
-    required this.onChanged,
-  });
-  final AiCredentialCatalog catalog;
-  final _AiModelOption? selected;
-  final ValueChanged<_AiModelOption>? onChanged;
-
-  @override
-  Widget build(BuildContext context) {
-    context.strings; // Rebuild when the application language changes.
-    final options = _modelOptions(catalog);
-    if (options.isEmpty) {
-      return Align(
-        alignment: Alignment.centerLeft,
-        child: Text(l10n.noModelServiceIsConfigured),
-      );
-    }
-    final value = options.firstWhere(
-      (item) => item == selected,
-      orElse: () => options.first,
-    );
-    return DropdownButtonFormField<_AiModelOption>(
-      key: ValueKey('ai-model-picker-${value.serviceId}-${value.model.id}'),
-      initialValue: value,
-      isExpanded: true,
-      decoration: InputDecoration(
-        labelText: l10n.model,
-        border: OutlineInputBorder(),
-        isDense: true,
-      ),
-      items: options
-          .map(
-            (item) => DropdownMenuItem(
-              value: item,
-              child: Text(
-                '${item.serviceName} · ${item.model.name}',
-                overflow: TextOverflow.ellipsis,
-              ),
-            ),
-          )
-          .toList(),
-      onChanged: onChanged == null ? null : (value) => onChanged!(value!),
-    );
-  }
-}
-
-class _DestinationNotice extends StatelessWidget {
-  const _DestinationNotice({required this.engine, required this.model});
-  final AiSessionEngine engine;
-  final _AiModelOption model;
-
-  @override
-  Widget build(BuildContext context) {
-    context.strings; // Rebuild when the application language changes.
-    final service = model.credentials.service;
-    final authorized = engine.catalog.hasRemoteProcessingConsent;
-    return Align(
-      alignment: Alignment.centerLeft,
-      child: TextButton.icon(
-        key: const Key('ai-destination-notice'),
-        onPressed: () => _showDestinationDetails(context, model),
-        icon: Icon(
-          authorized
-              ? Icons.verified_user_outlined
-              : Icons.info_outline_rounded,
-          size: 17,
-        ),
-        label: Text(
-          l10n.sendingTo(
-            (service.name).toString(),
-            (model.model.name).toString(),
-            (authorized
-                    ? l10n.dataSharingNoticeConfirmed
-                    : l10n.confirmationRequiredBeforeFirstUse)
-                .toString(),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
 class _SummaryRunView extends StatelessWidget {
-  const _SummaryRunView({required this.run, required this.sourceFingerprint});
+  const _SummaryRunView({required this.run, required this.sourceChanged});
 
   final AiRun run;
-  final String? sourceFingerprint;
+  final bool sourceChanged;
 
   @override
   Widget build(BuildContext context) {
     context.strings; // Rebuild when the application language changes.
-    final document = _StructuredSummary.tryParse(run.text);
+    final document = RecordingSummaryText.tryParse(run.text);
     if (document == null || run.status != AiRunStatus.complete) {
-      return _AiRunCard(run: run, sourceFingerprint: sourceFingerprint);
+      return _AiRunCard(run: run, sourceChanged: sourceChanged);
     }
-    final stale =
-        sourceFingerprint != null && sourceFingerprint != run.sourceFingerprint;
     return Column(
       key: const Key('ai-summary-structured'),
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        if (stale)
+        if (sourceChanged)
           Padding(
             padding: EdgeInsets.only(bottom: 12),
             child: Text(
               l10n.theRecordingTextOrSpeakersHaveChanged,
-              style: TextStyle(color: ProductColors.amber),
+              style: TextStyle(color: context.productColors.tertiary),
             ),
           ),
         Container(
-          padding: const EdgeInsets.fromLTRB(20, 18, 20, 20),
+          padding: const EdgeInsets.all(ProductMetrics.gutter),
           decoration: BoxDecoration(
-            color: ProductColors.surface,
-            borderRadius: BorderRadius.circular(20),
-            border: Border.all(color: ProductColors.line),
-            boxShadow: const [
-              BoxShadow(
-                color: Color(0x0C233027),
-                blurRadius: 24,
-                offset: Offset(0, 8),
-              ),
-            ],
+            color: context.productColors.surfaceContainerLow,
+            borderRadius: BorderRadius.circular(ProductMetrics.groupRadius),
           ),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
-                l10n.keyTakeaway,
+                document.suggestedTitle.isEmpty
+                    ? l10n.keyTakeaway
+                    : l10n.aiSuggestedRecordingTitle,
                 style: TextStyle(
-                  color: ProductColors.mutedInk,
-                  fontSize: 11,
+                  color: context.productColors.onSurfaceVariant,
+                  fontSize: 12,
                   fontWeight: FontWeight.w700,
                 ),
               ),
               const SizedBox(height: 9),
               SelectableText(
-                document.headline,
-                style: const TextStyle(
-                  color: ProductColors.ink,
-                  fontSize: 20,
-                  height: 1.35,
-                  fontWeight: FontWeight.w800,
-                  letterSpacing: -0.5,
-                ),
+                document.suggestedTitle.isEmpty
+                    ? document.headline
+                    : document.suggestedTitle,
+                style: Theme.of(context).textTheme.titleLarge,
               ),
+              if (document.suggestedTitle.isNotEmpty) Text(document.headline),
               if (document.overview.isNotEmpty) ...[
                 const SizedBox(height: 9),
                 AiMarkdownView(data: document.overview, compact: true),
@@ -1832,18 +1830,18 @@ class _SummaryRunView extends StatelessWidget {
         const SizedBox(height: 12),
         Row(
           children: [
-            const Icon(
+            Icon(
               Icons.smart_toy_outlined,
               size: 14,
-              color: ProductColors.mutedInk,
+              color: context.productColors.onSurfaceVariant,
             ),
             const SizedBox(width: 6),
             Expanded(
               child: Text(
                 run.model,
-                style: const TextStyle(
-                  color: ProductColors.mutedInk,
-                  fontSize: 11,
+                style: TextStyle(
+                  color: context.productColors.onSurfaceVariant,
+                  fontSize: 12,
                 ),
               ),
             ),
@@ -1853,9 +1851,9 @@ class _SummaryRunView extends StatelessWidget {
                   (_formatConversationTime(run.createdAt)).toString(),
                 ),
                 textAlign: TextAlign.end,
-                style: const TextStyle(
-                  color: ProductColors.mutedInk,
-                  fontSize: 10,
+                style: TextStyle(
+                  color: context.productColors.onSurfaceVariant,
+                  fontSize: 12,
                 ),
               ),
             ),
@@ -1873,14 +1871,17 @@ class _SummaryTag extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Container(
-    padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
+    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
     decoration: BoxDecoration(
-      color: const Color(0xFFF0F3EF),
-      borderRadius: BorderRadius.circular(999),
+      color: context.productColors.surface,
+      borderRadius: BorderRadius.circular(ProductMetrics.badgeRadius),
     ),
     child: Text(
       label,
-      style: const TextStyle(color: ProductColors.mutedInk, fontSize: 10),
+      style: TextStyle(
+        color: context.productColors.onSurfaceVariant,
+        fontSize: 12,
+      ),
     ),
   );
 }
@@ -1897,10 +1898,7 @@ class _SummarySection extends StatelessWidget {
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(
-          title,
-          style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800),
-        ),
+        Text(title, style: context.productSectionTitle),
         const SizedBox(height: 10),
         AiMarkdownView(data: markdown, compact: true),
       ],
@@ -1908,105 +1906,31 @@ class _SummarySection extends StatelessWidget {
   );
 }
 
-class _StructuredSummary {
-  const _StructuredSummary({
-    required this.headline,
-    required this.overview,
-    required this.keyPoints,
-    required this.conclusions,
-  });
-
-  final String headline;
-  final String overview;
-  final String keyPoints;
-  final String conclusions;
-
-  int get keyPointCount => _itemCount(keyPoints);
-  int get conclusionCount => _itemCount(conclusions);
-
-  static _StructuredSummary? tryParse(String markdown) {
-    final sections = <String, List<String>>{};
-    String? current;
-    final heading = RegExp(r'^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$');
-    for (final line in markdown.split('\n')) {
-      final match = heading.firstMatch(line);
-      if (match != null) {
-        current = match.group(1)!.trim();
-        sections.putIfAbsent(current, () => <String>[]);
-      } else if (current != null) {
-        sections[current]!.add(line);
-      }
-    }
-    String read(String Function(AppLocalizations) title) {
-      for (final locale in AppLocalizations.supportedLocales) {
-        final text = sections[title(lookupAppLocalizations(locale))]
-            ?.join('\n')
-            .trim();
-        if (text != null && text.isNotEmpty) return text;
-      }
-      return '';
-    }
-
-    final headline = _plainSummaryText(read((strings) => strings.keyTakeaway));
-    final overview = read((strings) => strings.overview);
-    final keyPoints = read((strings) => strings.keyPoints419);
-    final conclusions = read((strings) => strings.conclusions420);
-    if (headline.isEmpty ||
-        overview.isEmpty ||
-        keyPoints.isEmpty ||
-        conclusions.isEmpty) {
-      return null;
-    }
-    return _StructuredSummary(
-      headline: headline,
-      overview: overview,
-      keyPoints: keyPoints,
-      conclusions: conclusions,
-    );
-  }
-
-  static int _itemCount(String value) {
-    final count = value
-        .split('\n')
-        .where((line) => RegExp(r'^\s*[-*+]\s+').hasMatch(line))
-        .length;
-    return count == 0 && value.trim().isNotEmpty ? 1 : count;
-  }
-}
-
-String _plainSummaryText(String value) => value
-    .replaceAll(RegExp(r'[*_`]+'), '')
-    .replaceAll(RegExp(r'^\s*[-*+]\s+', multiLine: true), '')
-    .replaceAll(RegExp(r'\s+'), ' ')
-    .trim();
-
 class _AiRunCard extends StatelessWidget {
-  const _AiRunCard({required this.run, required this.sourceFingerprint});
+  const _AiRunCard({required this.run, required this.sourceChanged});
   final AiRun run;
-  final String? sourceFingerprint;
+  final bool sourceChanged;
 
   @override
   Widget build(BuildContext context) {
     context.strings; // Rebuild when the application language changes.
-    final stale =
-        sourceFingerprint != null && sourceFingerprint != run.sourceFingerprint;
     return Container(
       key: Key('ai-run-${run.id}'),
       padding: const EdgeInsets.fromLTRB(20, 18, 20, 22),
       decoration: BoxDecoration(
-        color: ProductColors.surface,
+        color: context.productColors.surface,
         borderRadius: BorderRadius.circular(22),
-        border: Border.all(color: ProductColors.line),
+        border: Border.all(color: context.productColors.outlineVariant),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          if (stale)
+          if (sourceChanged)
             Padding(
               padding: EdgeInsets.only(bottom: 12),
               child: Text(
                 l10n.theRecordingTextOrSpeakersHaveChanged,
-                style: TextStyle(color: ProductColors.amber),
+                style: TextStyle(color: context.productColors.tertiary),
               ),
             ),
           if (run.text.isNotEmpty) ...[AiMarkdownView(data: run.text)],
@@ -2015,7 +1939,7 @@ class _AiRunCard extends StatelessWidget {
               padding: const EdgeInsets.only(top: 12),
               child: Text(
                 run.error!,
-                style: const TextStyle(color: ProductColors.vermilion),
+                style: TextStyle(color: context.productColors.error),
               ),
             ),
           const SizedBox(height: 18),
@@ -2023,27 +1947,27 @@ class _AiRunCard extends StatelessWidget {
           const SizedBox(height: 12),
           Row(
             children: [
-              const Icon(
+              Icon(
                 Icons.smart_toy_outlined,
                 size: 14,
-                color: ProductColors.mutedInk,
+                color: context.productColors.onSurfaceVariant,
               ),
               const SizedBox(width: 6),
               Expanded(
                 child: Text(
                   '${run.model} · ${_runStatus(run.status)}',
-                  style: const TextStyle(
-                    color: ProductColors.mutedInk,
-                    fontSize: 11,
+                  style: TextStyle(
+                    color: context.productColors.onSurfaceVariant,
+                    fontSize: 12,
                   ),
                 ),
               ),
               if (run.totalTokens != null)
                 Text(
                   '${run.totalTokens} tokens',
-                  style: const TextStyle(
-                    color: ProductColors.mutedInk,
-                    fontSize: 10,
+                  style: TextStyle(
+                    color: context.productColors.onSurfaceVariant,
+                    fontSize: 12,
                   ),
                 ),
             ],
@@ -2054,13 +1978,16 @@ class _AiRunCard extends StatelessWidget {
   }
 }
 
-class _ChatTurn extends StatelessWidget {
-  const _ChatTurn({
+class AiChatTurn extends StatelessWidget {
+  const AiChatTurn({
+    super.key,
     required this.run,
     required this.onRetry,
-    this.sourceFingerprint,
+    this.sourceChanged = false,
+    this.sources,
   });
-  final String? sourceFingerprint;
+  final Widget? sources;
+  final bool sourceChanged;
   final AiRun run;
   final Future<void> Function({String? retryQuestion}) onRetry;
 
@@ -2068,7 +1995,7 @@ class _ChatTurn extends StatelessWidget {
   Widget build(BuildContext context) {
     context.strings; // Rebuild when the application language changes.
     return Padding(
-      padding: const EdgeInsets.only(bottom: 22),
+      padding: const EdgeInsets.only(bottom: ProductMetrics.groupGap),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -2076,78 +2003,58 @@ class _ChatTurn extends StatelessWidget {
             alignment: Alignment.centerRight,
             child: Container(
               constraints: const BoxConstraints(maxWidth: 310),
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
               decoration: BoxDecoration(
-                color: ProductColors.forestSoft,
-                borderRadius: const BorderRadius.only(
-                  topLeft: Radius.circular(18),
-                  topRight: Radius.circular(18),
-                  bottomLeft: Radius.circular(18),
-                  bottomRight: Radius.circular(5),
-                ),
+                color: context.productColors.surfaceContainerLow,
+                borderRadius: BorderRadius.circular(ProductMetrics.groupRadius),
               ),
               child: SelectableText(
                 run.question,
-                style: const TextStyle(color: Color(0xFF284336), height: 1.55),
+                style: Theme.of(context).textTheme.bodyLarge,
               ),
             ),
           ),
-          const SizedBox(height: 10),
-          if (sourceFingerprint != null &&
-              sourceFingerprint != run.sourceFingerprint)
-            Text(
-              l10n.theRecordingTextOrSpeakersHaveChanged423,
-              style: TextStyle(color: ProductColors.amber),
-            ),
-          Row(
+          const SizedBox(height: ProductMetrics.gutter),
+          Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Container(
-                width: 30,
-                height: 30,
-                decoration: BoxDecoration(
-                  color: ProductColors.forest,
-                  borderRadius: BorderRadius.circular(9),
+              if (sourceChanged) ...[
+                Text(
+                  l10n.theRecordingTextOrSpeakersHaveChanged423,
+                  style: TextStyle(
+                    color: context.productColors.tertiary,
+                    fontSize: 12,
+                    height: 1.4,
+                  ),
                 ),
-                child: const Icon(
-                  Icons.auto_awesome_rounded,
-                  size: 16,
-                  color: Colors.white,
+                const SizedBox(height: 4),
+              ],
+              if (run.status != AiRunStatus.complete)
+                Text(
+                  '${run.model} · ${_runStatus(run.status)}',
+                  style: TextStyle(
+                    color: context.productColors.onSurfaceVariant,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                  ),
                 ),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    if (run.status != AiRunStatus.complete)
-                      Text(
-                        '${run.model} · ${_runStatus(run.status)}',
-                        style: const TextStyle(
-                          color: ProductColors.mutedInk,
-                          fontSize: 11,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                    if (run.text.isNotEmpty) ...[
-                      if (run.status != AiRunStatus.complete)
-                        const SizedBox(height: 8),
-                      AiMarkdownView(data: run.text),
-                    ],
-                    if (run.error != null) ...[
-                      const SizedBox(height: 8),
-                      Text(
-                        run.error!,
-                        style: const TextStyle(color: ProductColors.vermilion),
-                      ),
-                      TextButton(
-                        onPressed: () => onRetry(retryQuestion: run.question),
-                        child: Text(l10n.sendAgain),
-                      ),
-                    ],
-                  ],
+              if (run.text.isNotEmpty) ...[
+                if (run.status != AiRunStatus.complete)
+                  const SizedBox(height: 8),
+                AiMarkdownView(data: run.text),
+                ?sources,
+              ],
+              if (run.error != null) ...[
+                const SizedBox(height: 8),
+                Text(
+                  run.error!,
+                  style: TextStyle(color: context.productColors.error),
                 ),
-              ),
+                TextButton(
+                  onPressed: () => onRetry(retryQuestion: run.question),
+                  child: Text(l10n.sendAgain),
+                ),
+              ],
             ],
           ),
         ],
@@ -2156,8 +2063,8 @@ class _ChatTurn extends StatelessWidget {
   }
 }
 
-class _AiModelOption {
-  const _AiModelOption(this.credentials, this.model);
+class AiChatModelOption {
+  const AiChatModelOption(this.credentials, this.model);
   final AiServiceCredentials credentials;
   final AiModelProfile model;
   String get serviceId => credentials.service.id;
@@ -2165,7 +2072,7 @@ class _AiModelOption {
 
   @override
   bool operator ==(Object other) =>
-      other is _AiModelOption &&
+      other is AiChatModelOption &&
       other.serviceId == serviceId &&
       other.model.id == model.id;
 
@@ -2173,18 +2080,18 @@ class _AiModelOption {
   int get hashCode => Object.hash(serviceId, model.id);
 }
 
-List<_AiModelOption> _modelOptions(AiCredentialCatalog catalog) => [
+List<AiChatModelOption> aiChatModelOptions(AiCredentialCatalog catalog) => [
   for (final credentials in catalog.services)
-    for (final model in credentials.service.models)
-      _AiModelOption(credentials, model),
+    for (final model in credentials.service.textModels)
+      AiChatModelOption(credentials, model),
 ];
 
-_AiModelOption? _defaultModel(
+AiChatModelOption? _defaultModel(
   AiCredentialCatalog catalog,
   AiRunKind kind, {
-  _AiModelOption? current,
+  AiChatModelOption? current,
 }) {
-  final options = _modelOptions(catalog);
+  final options = aiChatModelOptions(catalog);
   if (options.isEmpty) return null;
   if (current != null && options.contains(current)) {
     return options.firstWhere((value) => value == current);
@@ -2195,10 +2102,11 @@ _AiModelOption? _defaultModel(
   final modelId = kind == AiRunKind.summary
       ? catalog.defaultSummaryModelId
       : catalog.defaultChatModelId;
-  return options.firstWhere(
-    (value) => value.serviceId == serviceId && value.model.id == modelId,
-    orElse: () => options.first,
-  );
+  return options
+      .where(
+        (value) => value.serviceId == serviceId && value.model.id == modelId,
+      )
+      .firstOrNull;
 }
 
 String _runStatus(AiRunStatus status) => switch (status) {

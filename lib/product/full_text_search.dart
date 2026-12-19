@@ -2,31 +2,14 @@ import 'package:momentai/l10n/app_localization.dart';
 
 import '../domain/speaker/speaker_diarization.dart';
 import '../domain/timeline/timeline_item.dart';
+import '../domain/timeline/transcription_gap.dart';
 import '../domain/transcript/refined_full_text.dart';
 import 'local_search.dart';
 import 'reading_text.dart';
 import 'speaker_localization.dart';
 import 'timeline_display_item.dart';
 
-class FullTextSearchHit extends RecordSearchHit {
-  const FullTextSearchHit({
-    required this.text,
-    required this.range,
-    required this.sourceLabel,
-    this.playbackItem,
-  });
-
-  @override
-  final String text;
-  @override
-  final SearchTextRange range;
-  @override
-  final TimelineItem? playbackItem;
-  @override
-  final String sourceLabel;
-  @override
-  String get identity => 'fullText:${range.start}';
-}
+export 'local_search.dart' show FullTextSearchHit;
 
 /// The exact read-only text shown by RefinedTranscriptFullText. Playback
 /// mappings are optional: matching text alone is not a trustworthy timestamp.
@@ -106,13 +89,15 @@ FullTextSearchDocument projectFullTextForSearch({
       speakers.sampleRate == 16000) {
     // Speaker attribution needs the verified segment times. A composed full
     // text can rewrite punctuation or combine turns; never guess its timing.
+    final document = refinement.document;
+    final matchingAudio =
+        document?.sessionId == sessionId &&
+        document?.sampleRate == speakers.sampleRate &&
+        document?.sourceAudioSamples == speakers.sourceAudioSamples;
     final projection = projectTimelineForDisplay(
       timeline: timeline,
-      refinement:
-          refinement.document?.sessionId == sessionId &&
-              refinement.document?.sampleRate == 16000 &&
-              refinement.document?.sourceAudioSamples ==
-                  speakers.sourceAudioSamples
+      includePostSegments: true,
+      refinement: matchingAudio
           ? refinement
           : const FullTextRefinementSnapshot.unavailable(),
       preference: TimelineTextPreference.refined,
@@ -151,9 +136,24 @@ FullTextSearchDocument projectFullTextForSearch({
         ),
       );
     }
+    // Older portable archives can carry a composed transcript without any
+    // word timing. Speaker intervals alone cannot locate its text in the audio.
+    if (document != null &&
+        document.sessionId == sessionId &&
+        document.fullText.trim().isNotEmpty &&
+        paragraphs.every((p) => p.item.type == gapTranscriptType)) {
+      return _readingDocument(
+        text: matchingAudio
+            ? continuousTextWithGapFills(document.fullText, projection.items)
+            : document.fullText,
+        sourceLabel: l10n.refinedTranscript,
+        anchors: const [],
+      );
+    }
     return FullTextSearchDocument(
       text: buffer.toString(),
-      sourceLabel: projection.canSelectRefined
+      sourceLabel:
+          paragraphs.any((p) => p.textLayer == TimelineTextLayer.refined)
           ? l10n.refinedTranscriptSegments
           : l10n.liveTranscriptSegments,
       anchors: anchors,
@@ -161,12 +161,16 @@ FullTextSearchDocument projectFullTextForSearch({
     );
   }
   final document = refinement.document;
-  if (refinement.status != FullTextRefinementStatus.ready ||
-      document == null ||
-      document.fullText.trim().isEmpty) {
+  if (document == null || document.fullText.trim().isEmpty) {
     final buffer = StringBuffer();
     final anchors = <FullTextAnchor>[];
-    for (final item in timeline) {
+    final projection = projectTimelineForDisplay(
+      timeline: timeline,
+      refinement: refinement,
+      preference: TimelineTextPreference.live,
+    );
+    for (final row in projection.items) {
+      final item = row.source;
       if (!item.isTranscript || item.text.trim().isEmpty) continue;
       if (buffer.isNotEmpty) buffer.write('\n\n');
       final start = buffer.length;
@@ -183,6 +187,7 @@ FullTextSearchDocument projectFullTextForSearch({
   }
 
   final projection = projectTimelineForDisplay(
+    includePostSegments: true,
     timeline: timeline,
     refinement: refinement,
     preference: TimelineTextPreference.refined,
@@ -192,11 +197,14 @@ FullTextSearchDocument projectFullTextForSearch({
       document.sampleRate == 16000 &&
       (projection.availability == TimelineDisplayAvailability.ready ||
           projection.availability == TimelineDisplayAvailability.partial);
+  final text = verified
+      ? continuousTextWithGapFills(document.fullText, projection.items)
+      : document.fullText;
   return _readingDocument(
-    text: document.fullText,
+    text: text,
     sourceLabel: l10n.refinedTranscript,
     anchors: verified
-        ? _exactProjectionAnchors(document, projection)
+        ? _exactProjectionAnchors(document, projection, text)
         : const [],
   );
 }
@@ -232,6 +240,7 @@ FullTextSearchDocument _readingDocument({
 List<FullTextAnchor> _exactProjectionAnchors(
   RefinedFullTextDocument document,
   TimelineDisplayProjection projection,
+  String fullText,
 ) {
   final sources =
       projection.items.where((item) => item.source.isTranscript).toList()
@@ -254,16 +263,15 @@ List<FullTextAnchor> _exactProjectionAnchors(
         source.endSample > document.sourceAudioSamples) {
       return const [];
     }
-    final start = document.fullText.indexOf(text, cursor);
+    final start = fullText.indexOf(text, cursor);
     // Require a complete ordered alignment, allowing only formatting whitespace
     // between source segments. Ambiguity/rewrites disable playback, not search.
-    if (start < 0 ||
-        document.fullText.substring(cursor, start).trim().isNotEmpty) {
+    if (start < 0 || fullText.substring(cursor, start).trim().isNotEmpty) {
       return const [];
     }
     cursor = start + text.length;
     anchors.add(FullTextAnchor(start, cursor, source));
   }
-  if (document.fullText.substring(cursor).trim().isNotEmpty) return const [];
+  if (fullText.substring(cursor).trim().isNotEmpty) return const [];
   return anchors;
 }

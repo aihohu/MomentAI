@@ -85,6 +85,83 @@ void main() {
     },
   );
 
+  test('untimed archive text is counted once alongside timed notes', () async {
+    final gateway = _Gateway()
+      ..items = [_timeline()[2]]
+      ..refinement = FullTextRefinementSnapshot(
+        status: FullTextRefinementStatus.ready,
+        document: RefinedFullTextDocument.fromMap({
+          'sessionId': 'a',
+          'fullText': '关键词、关键词、关键词、关键词。',
+        }),
+      );
+    final controller = RecordsSearchController(gateway);
+    addTearDown(controller.dispose);
+    await controller.search('关键词', [_session('a')]);
+    final result = controller.results.single;
+    expect(result.contentMatchCount, 5);
+    expect(result.previewHits.map((hit) => hit.range.start), [0, 4, 8]);
+    expect(result.previewHits.every((hit) => hit.playbackItem == null), isTrue);
+    await controller.search('随想', [_session('a')]);
+    expect(
+      controller.results.single.previewHits.single.playbackItem!.playbackId,
+      'thought',
+    );
+    await controller.search('关键词', [_session('different')]);
+    expect(controller.results.single.contentMatchCount, 1);
+
+    gateway.items = _timeline();
+    await controller.search('关键词', [_session('a')]);
+    expect(controller.results.single.contentMatchCount, 2);
+    expect(
+      controller.results.single.previewHits.every(
+        (hit) => hit is TimelineSearchHit,
+      ),
+      isTrue,
+    );
+  });
+
+  test(
+    'incremental refresh reuses hits and misses but invalidates changed sources',
+    () async {
+      final reads = <String>[];
+      final gateway = _Gateway()
+        ..readTimeline = (directory) async {
+          reads.add(directory);
+          return const [];
+        };
+      final controller = RecordsSearchController(gateway);
+      addTearDown(controller.dispose);
+      await controller.search('访谈', [
+        _session('a', title: '访谈一'),
+        _session('b'),
+      ]);
+      expect(reads, ['/tmp/a', '/tmp/b']);
+      reads.clear();
+      final reordered = [_session('b', title: '访谈二'), _session('a')];
+      await controller.search('访谈', reordered, refresh: true);
+      expect(controller.results.single.session.sessionId, 'b');
+      expect(reads, isEmpty);
+      gateway.revisions['b'] = 1;
+      await controller.search('访谈', reordered, refresh: true);
+      expect(reads, ['/tmp/b']);
+      reads.clear();
+      await controller.search('访谈', [
+        _session('a'),
+        _session('c'),
+      ], refresh: true);
+      expect(reads, ['/tmp/c']);
+      expect(controller.results, isEmpty);
+      await controller.search(
+        '访谈',
+        [_session('a')],
+        refresh: true,
+        forceRead: true,
+      );
+      expect(reads, ['/tmp/c', '/tmp/a']);
+    },
+  );
+
   test('obsolete async searches cannot replace the latest query', () async {
     final oldRead = Completer<List<TimelineItem>>();
     var reads = 0;
@@ -236,9 +313,15 @@ SessionSummary _session(String id, {String title = '记录'}) =>
       'startedAtWall': '2026-08-30T14:00:00Z',
     });
 
-class _Gateway implements SessionExperienceGateway {
+class _Gateway implements SessionExperienceGateway, SessionTextRevisions {
+  final revisions = <String, int>{};
+  @override
+  int textRevision(String sessionId) => revisions[sessionId] ?? 0;
+
   List<TimelineItem> items = _timeline();
   Future<List<TimelineItem>> Function(String)? readTimeline;
+  FullTextRefinementSnapshot refinement =
+      const FullTextRefinementSnapshot.unavailable();
   bool failRefinement = false;
 
   @override
@@ -250,7 +333,7 @@ class _Gateway implements SessionExperienceGateway {
     String directory,
   ) async {
     if (failRefinement) throw StateError('refinement read');
-    return const FullTextRefinementSnapshot.unavailable();
+    return refinement;
   }
 
   @override

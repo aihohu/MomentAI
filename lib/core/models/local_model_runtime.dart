@@ -38,5 +38,6 @@ abstract interface class LocalModelRuntimeResolver {
 }
 
 abstract interface class RealtimeModelRuntimeSwitcher {
+  Future<void> resetRealtimeModel();
   Future<void> switchToRealtimeModel(RealtimeModelFiles candidate);
 }

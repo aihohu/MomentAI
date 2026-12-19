@@ -24,6 +24,7 @@ internal class SessionArchive(
     }
     private val root = root.canonicalFile
     private val exportRoot = exportRoot.canonicalFile
+    private val cache = SessionExportCache(this.exportRoot)
     private data class Pending(
         val token: String,
         val job: File,
@@ -51,13 +52,56 @@ internal class SessionArchive(
         }
         return id
     }
+
+    // Android share receivers can still open a URI after the chooser closes.
+    private fun purgeExpiredOriginalShares() {
+        val cutoff = System.currentTimeMillis() - 24L * 60 * 60 * 1000
+        for (job in exportRoot.listFiles().orEmpty()) {
+            if (job.lastModified() < cutoff && cache.originalOwner(job) != null) {
+                job.listFiles()?.forEach { it.delete() }
+                job.delete()
+            }
+        }
+    }
+
+    fun discardFailedOriginalShare(file: File) {
+        val job = file.parentFile ?: return
+        if (cache.originalOwner(job) != null) {
+            file.delete()
+            job.delete()
+        }
+    }
+
     fun share(id: String, format: String, readingText: String? = null): File {
-        require(format in setOf("text", "markdown", "audio")) {
+        require(format in setOf("text", "markdown", "audio", "original")) {
             NativeStrings.text(R.string.native_unsupported_sharing_format_67)
         }
+        purgeExpiredOriginalShares()
         return store(id).use { store ->
             require(store.status() in setOf("completed", "completed_with_gaps")) {
                 NativeStrings.text(R.string.native_finish_recording_first_68)
+            }
+            if (format == "original") {
+                val source = requireNotNull(ImportedAudioOriginal.read(store.directory)) {
+                    NativeStrings.text(R.string.share_original_unavailable)
+                }
+                val expected = source.file.length()
+                require(expected > 0) { NativeStrings.text(R.string.share_original_unavailable) }
+                space(expected)
+                exportRoot.mkdirs()
+                val job = File(exportRoot, "${id}_original_${UUID.randomUUID()}")
+                check(job.mkdir())
+                try {
+                    val output = File(job, source.name)
+                    val size = source.file.inputStream().use { copy(it, output, expected) }
+                    check(size == expected && StoredSessionZip.sha(output) == source.hash) {
+                        NativeStrings.text(R.string.share_original_unavailable)
+                    }
+                    return@use output
+                } catch (failure: Exception) {
+                    job.deleteRecursively()
+                    throw failure
+                }
             }
             space(if (format == "audio") store.highWater() * 2 + 44 else 16 * 1024 * 1024)
             exportRoot.mkdirs()
@@ -89,7 +133,7 @@ internal class SessionArchive(
                             canonical,
                             speakers,
                             format == "markdown",
-                            if (format == "text") readingText else null
+                            readingText
                         )
                     )
                 }
@@ -113,9 +157,10 @@ internal class SessionArchive(
             NativeStrings.text(R.string.native_finish_recording_first_68)
         }
         val samples = store.highWater()
+        require(samples > 0) { "No verified audio to export." }
         val imageRows = store.captureEvents().filter {
             it["type"] == "image" &&
-                it["captureState"] == "committed"
+                it["captureState"] == "committed" && it.num("sampleOffset") <= samples
         }
         val imageBytes = imageRows.sumOf { it.obj("payload").num("byteCount") }
         space((samples * 2 + imageBytes + 32 * 1024 * 1024) * 2)
@@ -435,11 +480,12 @@ internal class SessionArchive(
         val images = doc.rows("images")
         require(timeline.size <= 100000)
         val id = validId(session.str("sessionId"))
+        require(!session.containsKey("isAudioImport") || session["isAudioImport"] is Boolean)
         val samples = session.num("lastCommittedSample")
         require(
             id == manifest["sessionId"] &&
                 session["state"] in setOf("completed", "completed_with_gaps") &&
-                session.str("title").codePointCount(0, session.str("title").length) <= 120 &&
+                RecordingTitle.valid(session.str("title")) &&
                 date(session.str("stoppedAtWall")) >= date(session.str("startedAtWall")) &&
                 session.num(
                     "sampleRate"
@@ -666,9 +712,7 @@ internal class SessionArchive(
                     "UPDATE session SET title=?,status=?,started_at_wall=?,stopped_at_wall=?,recovery_count=?",
                     arrayOf(
                         if (asCopy) {
-                            title.take(
-                                110
-                            ) + NativeStrings.text(R.string.export_copy)
+                            RecordingTitle.prefix(title, 110) + NativeStrings.text(R.string.export_copy)
                         } else {
                             title
                         },
@@ -763,7 +807,11 @@ internal class SessionArchive(
                         "sampleRate" to 16000, "createdAt" to (canonical["createdAt"] ?: ""),
                         "composerVersion" to 4,
                         "sourceTimelineFingerprint" to canonical["sourceTimelineFingerprint"],
-                        "segments" to emptyList<Any>(),
+                        "segments" to if (canonical.containsKey("postTranscriptionSegments")) {
+                            PortableText.postWindows(canonical, "postTranscriptionSegments", source.num("lastCommittedSample"))
+                        } else {
+                            emptyList<JsonMap>()
+                        },
                         "canonicalTokens" to emptyList<Any>(), "imported" to true,
                         "timelineProjection" to timeline.filter { it["kind"] == "transcript" }.map {
                             mapOf(
@@ -775,6 +823,12 @@ internal class SessionArchive(
                             )
                         }
                     )
+                )
+            }
+            if (source["isAudioImport"] == true) {
+                writeJson(
+                    File(staged, "audio_import.json"),
+                    mapOf("type" to "audio-import", "restoredFrom" to "portable-export-v1")
                 )
             }
             writeJson(
@@ -843,7 +897,11 @@ internal class SessionArchive(
         }
         lines.add("")
         lines.add(
-            readingText ?: speaker?.let(PortableText::rendered) ?: canonical["fullText"].toString()
+            if (markdown && readingText != null && speaker != null) {
+                PortableText.rendered(speaker + ("fullText" to readingText))
+            } else {
+                readingText ?: speaker?.let(PortableText::rendered) ?: canonical["fullText"].toString()
+            }
         )
         val thoughts = timeline.filter {
             it["type"] == "thought" &&

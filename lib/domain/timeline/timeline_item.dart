@@ -15,6 +15,7 @@ class TimelineItem {
     required this.assetPath,
     required this.monotonicElapsedNs,
     this.wallTime = '',
+    this.isBailianFinal = false,
   });
 
   factory TimelineItem.fromMap(Map<Object?, Object?> map) {
@@ -22,6 +23,10 @@ class TimelineItem {
     final sampleOffset = _number(map['sampleOffset']);
     return TimelineItem(
       kind: kind,
+      isBailianFinal:
+          kind == 'transcript' &&
+          map['source'] == 'bailian' &&
+          map['isFinal'] == true,
       sampleOffset: sampleOffset,
       endSample: _number(map['endSample'], fallback: sampleOffset),
       atMs: _number(
@@ -43,6 +48,7 @@ class TimelineItem {
   }
 
   final String kind;
+  final bool isBailianFinal;
   final int sampleOffset;
   final int endSample;
   final int atMs;
@@ -64,6 +70,17 @@ class TimelineItem {
   bool get isBookmark => isCaptureEvent && type == 'bookmark';
   bool get isThought => isCaptureEvent && type == 'thought';
   bool get isCommitted => captureState == 'committed';
+  bool get isRoutineDeviceEvent =>
+      kind == 'event' &&
+      const {
+        'audio_route_changed',
+        'stage1_s1_5_application_background',
+        'stage1_s1_5_application_foreground',
+        'stage1_s1_5_protected_data_unavailable',
+        'stage1_s1_5_protected_data_available',
+        'stage0_asr_probe_stop_snapshot',
+        'asr_probe_final',
+      }.contains(type);
   String get playbackId =>
       eventId.isNotEmpty ? eventId : '$kind:$type:$sampleOffset:$sequence';
 }

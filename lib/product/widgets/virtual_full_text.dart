@@ -20,6 +20,7 @@ class VirtualFullText extends StatefulWidget {
     this.activeRange,
     this.storageKey,
     this.attachments = const [],
+    this.speakerLabels = const {},
     this.onPlay,
     this.onOpenImage,
     this.onTimeline,
@@ -32,6 +33,7 @@ class VirtualFullText extends StatefulWidget {
   final SearchTextRange? activeRange;
   final Key? storageKey;
   final List<FullTextAttachment> attachments;
+  final Map<int, String?> speakerLabels;
   final ValueChanged<TimelineItem>? onPlay;
   final ValueChanged<TimelineItem>? onOpenImage;
   final ValueChanged<TimelineItem>? onTimeline;
@@ -56,7 +58,8 @@ class VirtualFullTextState extends State<VirtualFullText> {
   void didUpdateWidget(VirtualFullText oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.text != widget.text ||
-        !identical(oldWidget.attachments, widget.attachments)) {
+        !identical(oldWidget.attachments, widget.attachments) ||
+        !identical(oldWidget.speakerLabels, widget.speakerLabels)) {
       _updateText();
     }
     if (oldWidget.query != widget.query) {
@@ -65,7 +68,11 @@ class VirtualFullTextState extends State<VirtualFullText> {
   }
 
   void _updateText() {
-    _blocks = _mixedBlocks(widget.text, widget.attachments);
+    _blocks = _mixedBlocks(
+      widget.text,
+      widget.attachments,
+      widget.speakerLabels,
+    );
     _matches = searchTextRanges(widget.text, widget.query);
     _keys.clear();
     _rowKeys.clear();
@@ -188,10 +195,10 @@ class VirtualFullTextState extends State<VirtualFullText> {
           final text = widget.text
               .substring(block.start, block.end)
               .replaceFirst(RegExp(r'\r?\n$'), '');
-          const style = TextStyle(
+          final style = TextStyle(
             height: 1.75,
             fontSize: 16,
-            color: ProductColors.ink,
+            color: context.productColors.onSurface,
           );
           final key = _keys.putIfAbsent(blockIndex, GlobalKey.new);
           final attachment = block.attachment;
@@ -214,6 +221,19 @@ class VirtualFullTextState extends State<VirtualFullText> {
               ),
             );
           }
+          final label = widget.speakerLabels[block.start];
+          final body = matches.isEmpty
+              ? Text(text, key: key, style: style)
+              : Text.rich(
+                  searchHighlightedSpan(
+                    context,
+                    text,
+                    matches,
+                    activeRange: local(widget.activeRange),
+                  ),
+                  key: key,
+                  style: style,
+                );
           return KeyedSubtree(
             key: _rowKeys.putIfAbsent(blockIndex, GlobalKey.new),
             child: ColoredBox(
@@ -228,16 +248,29 @@ class VirtualFullTextState extends State<VirtualFullText> {
                   18,
                   blockIndex == _blocks.length - 1 ? 18 : 0,
                 ),
-                child: matches.isEmpty
-                    ? Text(text, key: key, style: style)
-                    : Text.rich(
-                        searchHighlightedSpan(
-                          text,
-                          matches,
-                          activeRange: local(widget.activeRange),
-                        ),
-                        key: key,
-                        style: style,
+                child: label == null
+                    ? body
+                    : Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Padding(
+                            padding: const EdgeInsets.only(top: 8, bottom: 3),
+                            child: SelectionContainer.disabled(
+                              child: Text(
+                                label,
+                                key: ValueKey('reading-speaker-${block.start}'),
+                                style: Theme.of(context).textTheme.labelMedium
+                                    ?.copyWith(
+                                      color: context
+                                          .productColors
+                                          .onSurfaceVariant,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                              ),
+                            ),
+                          ),
+                          body,
+                        ],
                       ),
               ),
             ),
@@ -258,9 +291,10 @@ class _ReadingBlock {
 List<_ReadingBlock> _mixedBlocks(
   String text,
   List<FullTextAttachment> attachments,
+  Map<int, String?> speakerLabels,
 ) {
   final result = <_ReadingBlock>[];
-  void appendText(int start, int end) {
+  void appendRange(int start, int end) {
     for (final block in readingBlocks(text.substring(start, end))) {
       // Attachment padding supplies spacing for inserted blank-only blocks.
       if (attachments.isNotEmpty &&
@@ -272,6 +306,18 @@ List<_ReadingBlock> _mixedBlocks(
       }
       result.add(_ReadingBlock(start + block.start, start + block.end));
     }
+  }
+
+  final boundaries = speakerLabels.keys.toList()..sort();
+  var next = 0;
+  void appendText(int start, int end) {
+    while (next < boundaries.length && boundaries[next] < end) {
+      final boundary = boundaries[next++];
+      if (boundary <= start) continue;
+      appendRange(start, boundary);
+      start = boundary;
+    }
+    if (end > start) appendRange(start, end);
   }
 
   var cursor = 0;

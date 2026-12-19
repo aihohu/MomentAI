@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:momentai/l10n/app_localization.dart';
 
@@ -8,7 +9,7 @@ import 'ai_models.dart';
 import 'ai_ports.dart';
 
 /// Credentials stay in OS secure storage, never in Session data or exports.
-class SecureAiCredentialStore implements AiCredentialStore {
+class SecureAiCredentialStore implements MigratedAiCredentialStore {
   SecureAiCredentialStore({FlutterSecureStorage? storage})
     : _storage =
           storage ??
@@ -130,6 +131,64 @@ class SecureAiCredentialStore implements AiCredentialStore {
   }
 
   @override
+  Future<void> saveAfterRemoval(
+    AiCredentialCatalog before,
+    AiCredentialCatalog after,
+    String removedId,
+  ) async {
+    final removed = before.services
+        .where((s) => s.service.id == removedId)
+        .firstOrNull;
+    if (removedId != 'migrated-service-v1' ||
+        removed == null ||
+        after.services.any((s) => s.service.id == removedId)) {
+      return save(after);
+    }
+    final String? raw;
+    try {
+      raw = await _storage.read(key: legacyStorageKey);
+    } catch (_) {
+      throw AiFailure(l10n.couldNotReadSecureStorageUnlockYour);
+    }
+    if (raw == null || !_matchesMigration(removed, raw)) return save(after);
+
+    // Never delete the fallback until the replacement catalog is durable.
+    // Keep the migrated entry available to retry a failed explicit deletion.
+    try {
+      await save(after);
+      if (await _storage.read(key: legacyStorageKey) != raw) {
+        throw AiFailure(l10n.aiConnectionChanged);
+      }
+      await _storage.delete(key: legacyStorageKey);
+      if (await _storage.containsKey(key: legacyStorageKey)) {
+        throw StateError('delete');
+      }
+    } catch (error) {
+      await save(before);
+      if (error is AiFailure) rethrow;
+      throw AiFailure(l10n.couldNotDeleteCredentialsFromSecureStorage);
+    }
+  }
+
+  bool _matchesMigration(AiServiceCredentials removed, String raw) {
+    try {
+      final legacy = _decodeLegacy(raw).services.single;
+      final current = removed.service, original = legacy.service;
+      final model = original.models.single;
+      return removed.apiKey == legacy.apiKey &&
+          current.id == original.id &&
+          current.apiKind == original.apiKind &&
+          current.baseUrl == original.baseUrl &&
+          current.models.any(
+            (m) => m.id == model.id && m.modelId == model.modelId,
+          );
+    } catch (_) {
+      // Unknown or unrelated old data must survive.
+      return false;
+    }
+  }
+
+  @override
   Future<void> delete() async {
     try {
       await _storage.delete(key: storageKey);
@@ -146,7 +205,7 @@ class SecureAiCredentialStore implements AiCredentialStore {
 
 /// Additive derived data in an existing Session. Never creates a Session directory.
 /// The v1 file remains untouched; successful writes use a separate v2 file.
-class FileAiDocumentStore implements AiDocumentStore {
+class FileAiDocumentStore implements VersionedAiDocumentStore {
   FileAiDocumentStore(this.directory);
   final String directory;
   static const fileName = 'ai_workspace_v2.json';
@@ -191,8 +250,31 @@ class FileAiDocumentStore implements AiDocumentStore {
     }
   }
 
+  // Serialize the check and rename across independent windows in this isolate.
+  static Future<void> _pendingWrite = Future.value();
+
   @override
-  Future<void> save(AiDocument document) async {
+  Future<void> saveIfUnchanged(AiDocument expected, AiDocument next) =>
+      _enqueueWrite(next, expected);
+
+  @override
+  Future<void> save(AiDocument document) => _enqueueWrite(document, null);
+
+  Future<void> _enqueueWrite(AiDocument document, AiDocument? expected) {
+    final operation = _pendingWrite.then((_) async {
+      if (expected != null) {
+        final current = await read(document.sessionId);
+        if (jsonEncode(current.toMap()) != jsonEncode(expected.toMap())) {
+          throw AiDocumentChanged(current, l10n.chatHistoryChanged);
+        }
+      }
+      await _write(document);
+    });
+    _pendingWrite = operation.catchError((Object _) {});
+    return operation;
+  }
+
+  Future<void> _write(AiDocument document) async {
     final partial = File('$directory/.$fileName.${newAiId()}.part');
     try {
       await _checkDirectory();
@@ -215,4 +297,56 @@ class FileAiDocumentStore implements AiDocumentStore {
       }
     }
   }
+}
+
+/// Account-independent chat history, outside every recording and its archive.
+/// App windows in this isolate serialize compare-and-save to protect newer edits.
+class AppChatDocumentStore implements AiDocumentStore {
+  AppChatDocumentStore(this.supportDirectory, {this.prepareDirectory});
+  final Future<Directory> Function() supportDirectory;
+  final Future<void> Function(String path)? prepareDirectory;
+  static Future<void> _pending = Future.value();
+  Digest? _revision;
+
+  Future<T> _serialized<T>(Future<T> Function() body) {
+    final operation = _pending.then((_) => body());
+    _pending = operation.then<void>(
+      (_) {},
+      onError: (Object _, StackTrace _) {},
+    );
+    return operation;
+  }
+
+  Future<FileAiDocumentStore> _open() async {
+    final root = await supportDirectory();
+    final directory = Directory('${root.path}/momentai_chat');
+    await directory.create(recursive: true);
+    if (await FileSystemEntity.type(directory.path, followLinks: false) !=
+        FileSystemEntityType.directory) {
+      throw AiFailure(l10n.invalidAiDataPathWritingStopped);
+    }
+    // On iOS set the platform backup exclusion before writing any chat bytes.
+    await prepareDirectory?.call(directory.path);
+    return FileAiDocumentStore(directory.path);
+  }
+
+  Digest _digest(AiDocument document) =>
+      sha256.convert(utf8.encode(jsonEncode(document.toMap())));
+
+  @override
+  Future<AiDocument> read(String sessionId) => _serialized(() async {
+    final store = await _open();
+    final document = await store.read(sessionId);
+    _revision = _digest(document);
+    return document;
+  });
+
+  @override
+  Future<void> save(AiDocument document) => _serialized(() async {
+    final store = await _open();
+    final current = await store.read(document.sessionId);
+    if (_digest(current) != _revision) throw AiFailure(l10n.chatHistoryChanged);
+    await store.save(document);
+    _revision = _digest(document);
+  });
 }

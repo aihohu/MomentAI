@@ -8,6 +8,7 @@ import '../full_text_reading_document.dart';
 import '../local_search.dart';
 import '../product_formatters.dart';
 import '../product_theme.dart';
+import 'missing_original_photo.dart';
 import 'search_highlighted_text.dart';
 
 class FullTextAttachmentCard extends StatelessWidget {
@@ -43,7 +44,9 @@ class FullTextAttachmentCard extends StatelessWidget {
         : item.isThought
         ? strings.textNote
         : strings.highlight;
-    final color = item.isBookmark ? ProductColors.amber : ProductColors.forest;
+    final color = item.isBookmark
+        ? context.productColors.tertiary
+        : context.productColors.primary;
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 10),
       child: Column(
@@ -54,8 +57,8 @@ class FullTextAttachmentCard extends StatelessWidget {
               padding: const EdgeInsets.only(bottom: 12),
               child: Text(
                 strings.fullTextUnplacedAttachments,
-                style: const TextStyle(
-                  color: ProductColors.mutedInk,
+                style: TextStyle(
+                  color: context.productColors.onSurfaceVariant,
                   height: 1.5,
                 ),
               ),
@@ -65,8 +68,8 @@ class FullTextAttachmentCard extends StatelessWidget {
             padding: const EdgeInsets.all(14),
             decoration: BoxDecoration(
               color: item.isBookmark
-                  ? ProductColors.amberSoft
-                  : ProductColors.forestSoft,
+                  ? context.productColors.tertiaryContainer
+                  : context.productColors.primaryContainer,
               borderRadius: BorderRadius.circular(12),
             ),
             child: Column(
@@ -79,7 +82,7 @@ class FullTextAttachmentCard extends StatelessWidget {
                           ? Icons.photo_outlined
                           : item.isThought
                           ? Icons.edit_note_rounded
-                          : Icons.bookmark_outline_rounded,
+                          : Icons.outlined_flag_rounded,
                       size: 18,
                       color: color,
                     ),
@@ -96,8 +99,8 @@ class FullTextAttachmentCard extends StatelessWidget {
                     if (item.sampleOffset >= 0)
                       Text(
                         formatDuration(item.atMs),
-                        style: const TextStyle(
-                          color: ProductColors.mutedInk,
+                        style: TextStyle(
+                          color: context.productColors.onSurfaceVariant,
                           fontSize: 12,
                         ),
                       ),
@@ -129,31 +132,31 @@ class FullTextAttachmentCard extends StatelessWidget {
                             children: [
                               Expanded(
                                 child: Semantics(
-                                  label: strings.openOriginalPhoto,
-                                  button: true,
+                                  button:
+                                      photo.assetPath.isNotEmpty &&
+                                      onOpenImage != null,
                                   child: InkWell(
                                     key: ValueKey(
                                       'fulltext-photo-${photo.playbackId}',
                                     ),
-                                    onTap: photo.assetPath.isEmpty
+                                    onTap:
+                                        photo.assetPath.isEmpty ||
+                                            onOpenImage == null
                                         ? null
-                                        : () => onOpenImage?.call(photo),
+                                        : () => onOpenImage!(photo),
                                     child: ClipRRect(
                                       borderRadius: BorderRadius.circular(8),
                                       child: SizedBox.expand(
                                         child: photo.assetPath.isEmpty
-                                            ? const Icon(
-                                                Icons.broken_image_outlined,
-                                              )
+                                            ? const MissingOriginalPhoto()
                                             : Image.file(
                                                 File(photo.assetPath),
                                                 fit: BoxFit.cover,
                                                 cacheWidth: 540,
+                                                semanticLabel:
+                                                    strings.openOriginalPhoto,
                                                 errorBuilder: (_, _, _) =>
-                                                    const Icon(
-                                                      Icons
-                                                          .broken_image_outlined,
-                                                    ),
+                                                    const MissingOriginalPhoto(),
                                               ),
                                       ),
                                     ),
@@ -163,8 +166,9 @@ class FullTextAttachmentCard extends StatelessWidget {
                               if (attachment.items.length > 1)
                                 Text(
                                   formatDuration(photo.atMs),
-                                  style: const TextStyle(
-                                    color: ProductColors.mutedInk,
+                                  style: TextStyle(
+                                    color:
+                                        context.productColors.onSurfaceVariant,
                                     fontSize: 12,
                                   ),
                                 ),

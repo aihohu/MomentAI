@@ -125,7 +125,7 @@ struct CommittedAudioManifest {
   let durationSamples: Int64
   let chunks: [PlaybackChunkDescriptor]
 
-  init(store: SessionStore) throws {
+  init(store: SessionStore, endSample: Int64? = nil) throws {
     let snapshot = try store.snapshot()
     let status = snapshot["state"] as? String ?? ""
     guard ["completed", "completed_with_gaps"].contains(status) else {
@@ -139,9 +139,13 @@ struct CommittedAudioManifest {
       throw CommittedAudioPlayerError.invalidSession("Session has no committed audio.")
     }
 
-    let ordered = try store.chunks().values.sorted { $0.index < $1.index }
+    let ordered = try store.readableChunks()
     guard !ordered.isEmpty else {
       throw CommittedAudioPlayerError.invalidSession("Session has no committed Chunk.")
+    }
+    let playbackEnd = endSample ?? highWater
+    guard playbackEnd > 0, playbackEnd <= highWater else {
+      throw CommittedAudioPlayerError.invalidAudio("Invalid playback end sample.")
     }
     var startSample: Int64 = 0
     var descriptors: [PlaybackChunkDescriptor] = []
@@ -161,15 +165,18 @@ struct CommittedAudioManifest {
         )
       }
       let endSample = startSample + chunk.sampleCount
-      descriptors.append(
-        PlaybackChunkDescriptor(
-          index: chunk.index,
-          url: url,
-          startSample: startSample,
-          endSample: endSample,
-          byteCount: chunk.byteCount
+      if startSample < playbackEnd {
+        let rangeEnd = min(endSample, playbackEnd)
+        descriptors.append(
+          PlaybackChunkDescriptor(
+            index: chunk.index,
+            url: url,
+            startSample: startSample,
+            endSample: rangeEnd,
+            byteCount: (rangeEnd - startSample) * 2
+          )
         )
-      )
+      }
       startSample = endSample
     }
     guard startSample == highWater else {
@@ -181,7 +188,7 @@ struct CommittedAudioManifest {
     sessionID = store.sessionID
     directoryURL = store.directoryURL
     self.sampleRate = sampleRate
-    durationSamples = highWater
+    durationSamples = playbackEnd
     chunks = descriptors
   }
 
@@ -221,6 +228,8 @@ final class CommittedAudioPlayer {
   private var manifest: CommittedAudioManifest?
   private var engine: AVAudioEngine?
   private var playerNode: AVAudioPlayerNode?
+  private weak var timePitch: AVAudioUnitTimePitch?
+  private var playbackSpeed: Float = 1
   private var state = "idle"
   private var baseSample: Int64 = 0
   private var pausedSample: Int64 = 0
@@ -313,8 +322,25 @@ final class CommittedAudioPlayer {
     emitLocked()
   }
 
+  var isPlaying: Bool { queue.sync { state == "playing" } }
+
   func soundSettings(completion: @escaping Completion) {
     queue.async { self.completeLocked(completion, result: .success(self.soundSettingsLocked())) }
+  }
+
+  func setSpeed(_ speed: Float, completion: @escaping Completion) {
+    queue.async {
+      guard (0.75...2).contains(speed) else {
+        self.completeLocked(
+          completion,
+          result: .failure(
+            CommittedAudioPlayerError.invalidState("Invalid playback speed.")))
+        return
+      }
+      self.playbackSpeed = speed
+      self.timePitch?.rate = speed
+      self.completeLocked(completion, result: .success([:]))
+    }
   }
 
   func setSound(volume: Float, enhanced: Bool, completion: @escaping Completion) {
@@ -351,16 +377,25 @@ final class CommittedAudioPlayer {
     sampleOffset: Int64,
     anchorID: String,
     anchorType: String,
+    speed: Float = 1,
+    endSample: Int64? = nil,
+    playImmediately: Bool = true,
     completion: @escaping Completion
   ) {
     queue.async {
       do {
+        guard (0.75...2).contains(speed) else {
+          throw CommittedAudioPlayerError.invalidState("Invalid playback speed.")
+        }
         try self.stopLocked(emit: false, deactivateSession: false)
         let store = try SessionStore(
           directoryURL: URL(fileURLWithPath: directoryPath),
           create: false
         )
-        let manifest = try CommittedAudioManifest(store: store)
+        if let endSample, sampleOffset < 0 || sampleOffset >= endSample {
+          throw CommittedAudioPlayerError.invalidAudio("Invalid playback range.")
+        }
+        let manifest = try CommittedAudioManifest(store: store, endSample: endSample)
         self.manifest = manifest
         self.signalProcessor.compensationGain = try self.analyzeLoudness(manifest)
         self.lastAnchorID = anchorID
@@ -370,14 +405,19 @@ final class CommittedAudioPlayer {
           self.probeCommands = []
           self.peakBufferedBytes = 0
         }
-        try self.prepareEngineLocked(sampleRate: manifest.sampleRate)
+        self.playbackSpeed = speed
         let target = manifest.clampedSample(sampleOffset)
-        if target == manifest.durationSamples {
+        if !playImmediately || target == manifest.durationSamples {
           self.baseSample = target
           self.pausedSample = target
           self.reportedSampleFloor = target
-          self.state = "completed"
+          self.state = target == manifest.durationSamples ? "completed" : "paused"
+          if !playImmediately {
+            try? AVAudioSession.sharedInstance().setActive(
+              false, options: .notifyOthersOnDeactivation)
+          }
         } else {
+          try self.prepareEngineLocked(sampleRate: manifest.sampleRate)
           try self.scheduleLocked(from: target)
           self.playerNode?.play()
           self.state = "playing"
@@ -562,8 +602,12 @@ final class CommittedAudioPlayer {
 
     let engine = AVAudioEngine()
     let node = AVAudioPlayerNode()
+    let timePitch = AVAudioUnitTimePitch()
+    timePitch.rate = playbackSpeed
     engine.attach(node)
-    engine.connect(node, to: engine.mainMixerNode, format: format)
+    engine.attach(timePitch)
+    engine.connect(node, to: timePitch, format: format)
+    engine.connect(timePitch, to: engine.mainMixerNode, format: format)
     engine.prepare()
     do {
       try engine.start()
@@ -575,6 +619,7 @@ final class CommittedAudioPlayer {
     refreshOutputRouteLocked(audioSession)
     self.engine = engine
     playerNode = node
+    self.timePitch = timePitch
   }
 
   private func playbackSetupError(step: String, error: Error) -> Error {

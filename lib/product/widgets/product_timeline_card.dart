@@ -8,6 +8,7 @@ import '../../domain/timeline/timeline_item.dart';
 import '../local_search.dart';
 import '../product_formatters.dart';
 import '../product_theme.dart';
+import 'missing_original_photo.dart';
 import 'search_highlighted_text.dart';
 
 class ProductTimelineRow extends StatelessWidget {
@@ -17,14 +18,17 @@ class ProductTimelineRow extends StatelessWidget {
     required this.isFirst,
     required this.isLast,
     this.selected = false,
+    this.playing = false,
     this.canPlay = false,
     this.onPlay,
     this.onOpenImage,
+    this.gapControls,
     String? inactivePlaybackLabel = '',
     this.showImagePlaybackAction = true,
     this.displayText,
     this.searchQuery = '',
     this.activeSearchRange,
+    this.citationRange,
     this.speakerLabel,
     this.transcriptTextKey,
   }) : _inactivePlaybackLabel = inactivePlaybackLabel;
@@ -33,9 +37,11 @@ class ProductTimelineRow extends StatelessWidget {
   final bool isFirst;
   final bool isLast;
   final bool selected;
+  final bool playing;
   final bool canPlay;
   final VoidCallback? onPlay;
   final VoidCallback? onOpenImage;
+  final Widget? gapControls;
   final String? _inactivePlaybackLabel;
   String? get inactivePlaybackLabel => _inactivePlaybackLabel == ''
       ? l10n.playbackUnavailable
@@ -44,6 +50,7 @@ class ProductTimelineRow extends StatelessWidget {
   final String? displayText;
   final String searchQuery;
   final SearchTextRange? activeSearchRange;
+  final SearchTextRange? citationRange;
   final String? speakerLabel;
   final Key? transcriptTextKey;
 
@@ -54,7 +61,7 @@ class ProductTimelineRow extends StatelessWidget {
     final playable =
         committedAnchor &&
         (item.isTranscript || item.isThought || item.isBookmark);
-    final (icon, label, color) = _visuals(item);
+    final (icon, label, color) = _visuals(context, item);
     final time = formatDuration(item.atMs);
     return IntrinsicHeight(
       child: Row(
@@ -72,8 +79,8 @@ class ProductTimelineRow extends StatelessWidget {
                       isFirst: isFirst,
                       isLast: isLast,
                       color: selected
-                          ? ProductColors.forest
-                          : ProductColors.line,
+                          ? context.productColors.primary
+                          : context.productColors.outlineVariant,
                     ),
                   ),
                 ),
@@ -84,18 +91,18 @@ class ProductTimelineRow extends StatelessWidget {
                     height: 24,
                     decoration: BoxDecoration(
                       color: selected
-                          ? ProductColors.forest
-                          : ProductColors.surface,
+                          ? context.productColors.primary
+                          : context.productColors.surface,
                       shape: BoxShape.circle,
                       border: Border.all(
-                        color: selected ? ProductColors.forest : color,
+                        color: selected ? context.productColors.primary : color,
                         width: selected ? 2 : 1.5,
                       ),
                     ),
                     child: Icon(
-                      selected ? Icons.graphic_eq_rounded : icon,
+                      selected && playing ? Icons.graphic_eq_rounded : icon,
                       size: 13,
-                      color: selected ? ProductColors.surface : color,
+                      color: selected ? context.productColors.onPrimary : color,
                     ),
                   ),
                 ),
@@ -108,17 +115,23 @@ class ProductTimelineRow extends StatelessWidget {
               padding: const EdgeInsets.only(bottom: 12),
               child: Material(
                 key: ValueKey('product-timeline-${item.playbackId}'),
-                color: selected
-                    ? ProductColors.forestSoft
-                    : ProductColors.surface,
+                color: item.isBookmark
+                    ? context.productColors.tertiaryContainer
+                    : selected
+                    ? context.productColors.primaryContainer
+                    : item.isThought
+                    ? context.productColors.surfaceContainerLow
+                    : context.productColors.surface,
                 shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(16),
+                  borderRadius: BorderRadius.circular(
+                    ProductMetrics.controlRadius,
+                  ),
                   side: BorderSide(
-                    color: selected
-                        ? ProductColors.forest
+                    color: selected || citationRange != null
+                        ? context.productColors.primary
                         : activeSearchRange != null
-                        ? ProductColors.amber
-                        : ProductColors.line,
+                        ? context.productColors.tertiary
+                        : Colors.transparent,
                     width: selected || activeSearchRange != null ? 1.5 : 1,
                   ),
                 ),
@@ -128,7 +141,10 @@ class ProductTimelineRow extends StatelessWidget {
                   child: ConstrainedBox(
                     constraints: const BoxConstraints(minHeight: 56),
                     child: Padding(
-                      padding: const EdgeInsets.all(14),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 8,
+                      ),
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
@@ -144,10 +160,12 @@ class ProductTimelineRow extends StatelessWidget {
                                       'timeline-time-${item.playbackId}',
                                     ),
                                     maxLines: 1,
-                                    style: const TextStyle(
-                                      color: ProductColors.mutedInk,
+                                    style: TextStyle(
+                                      color: context
+                                          .productColors
+                                          .onSurfaceVariant,
                                       fontSize: 12,
-                                      fontWeight: FontWeight.w700,
+                                      fontWeight: FontWeight.w400,
                                       fontFeatures: [
                                         FontFeature.tabularFigures(),
                                       ],
@@ -158,17 +176,34 @@ class ProductTimelineRow extends StatelessWidget {
                               const SizedBox(width: 8),
                               Expanded(
                                 child: Text(
-                                  label,
+                                  citationRange == null
+                                      ? label
+                                      : l10n.citedPassage,
                                   maxLines: 1,
                                   textAlign: TextAlign.right,
                                   overflow: TextOverflow.ellipsis,
                                   style: TextStyle(
                                     color: color,
                                     fontSize: 13,
-                                    fontWeight: FontWeight.w800,
+                                    fontWeight: FontWeight.w500,
                                   ),
                                 ),
                               ),
+                              if (playable && canPlay) ...[
+                                const SizedBox(width: 4),
+                                Icon(
+                                  selected && playing
+                                      ? Icons.graphic_eq_rounded
+                                      : Icons.play_arrow_rounded,
+                                  color: selected
+                                      ? context.productColors.secondary
+                                      : context.productColors.onSurfaceVariant,
+                                  size: 16,
+                                  semanticLabel: selected && playing
+                                      ? l10n.playing867
+                                      : l10n.tapToListen,
+                                ),
+                              ],
                             ],
                           ),
                           if (item.isTranscript) ...[
@@ -185,7 +220,8 @@ class ProductTimelineRow extends StatelessWidget {
                                     : displayText ?? item.text,
                                 query: searchQuery,
                                 activeRange: activeSearchRange,
-                                style: const TextStyle(height: 1.5),
+                                citationRange: citationRange,
+                                style: context.productReadingBody,
                               ),
                             ),
                           ] else if (item.isThought) ...[
@@ -194,7 +230,7 @@ class ProductTimelineRow extends StatelessWidget {
                               _thoughtText(item),
                               query: searchQuery,
                               activeRange: activeSearchRange,
-                              style: const TextStyle(height: 1.5),
+                              style: context.productReadingBody,
                             ),
                           ] else if (item.isImage) ...[
                             const SizedBox(height: 10),
@@ -211,8 +247,10 @@ class ProductTimelineRow extends StatelessWidget {
                                   if (item.wallTime.isNotEmpty)
                                     Text(
                                       _wallTimeLabel(item.wallTime),
-                                      style: const TextStyle(
-                                        color: ProductColors.mutedInk,
+                                      style: TextStyle(
+                                        color: context
+                                            .productColors
+                                            .onSurfaceVariant,
                                         fontSize: 12,
                                       ),
                                     ),
@@ -246,56 +284,33 @@ class ProductTimelineRow extends StatelessWidget {
                             const SizedBox(height: 6),
                             Text(
                               _systemEventLabel(item),
-                              style: const TextStyle(
-                                color: ProductColors.mutedInk,
+                              style: TextStyle(
+                                color: context.productColors.onSurfaceVariant,
                               ),
                             ),
                           ],
+                          ?gapControls,
                           if (item.isCaptureEvent && !item.isCommitted) ...[
                             const SizedBox(height: 10),
                             Text(
                               l10n.thisEventWasNotSavedSuccessfullyAnd,
                               style: TextStyle(
-                                color: ProductColors.vermilion,
+                                color: context.productColors.error,
                                 fontWeight: FontWeight.w700,
                               ),
                             ),
                           ],
                           if (playable &&
-                              (canPlay || inactivePlaybackLabel != null)) ...[
-                            const SizedBox(height: 8),
-                            Row(
-                              mainAxisAlignment: MainAxisAlignment.end,
-                              children: [
-                                Icon(
-                                  selected && canPlay
-                                      ? Icons.graphic_eq_rounded
-                                      : canPlay
-                                      ? Icons.play_arrow_rounded
-                                      : Icons.schedule_rounded,
-                                  size: 17,
-                                  color: canPlay
-                                      ? ProductColors.forest
-                                      : ProductColors.mutedInk,
-                                ),
-                                const SizedBox(width: 4),
-                                Flexible(
-                                  child: Text(
-                                    selected && canPlay
-                                        ? l10n.playing867
-                                        : canPlay
-                                        ? l10n.tapToListen
-                                        : inactivePlaybackLabel!,
-                                    textAlign: TextAlign.right,
-                                    style: TextStyle(
-                                      color: canPlay
-                                          ? ProductColors.forest
-                                          : ProductColors.mutedInk,
-                                      fontWeight: FontWeight.w700,
-                                    ),
+                              !canPlay &&
+                              inactivePlaybackLabel != null) ...[
+                            const SizedBox(height: 4),
+                            Text(
+                              inactivePlaybackLabel!,
+                              style: Theme.of(context).textTheme.labelSmall
+                                  ?.copyWith(
+                                    color:
+                                        context.productColors.onSurfaceVariant,
                                   ),
-                                ),
-                              ],
                             ),
                           ],
                         ],
@@ -311,33 +326,70 @@ class ProductTimelineRow extends StatelessWidget {
     );
   }
 
-  static (IconData, String, Color) _visuals(TimelineItem item) {
+  static (IconData, String, Color) _visuals(
+    BuildContext context,
+    TimelineItem item,
+  ) {
+    if (item.type == 'gapTranscript') {
+      return (
+        Icons.notes_rounded,
+        l10n.gapTranscriptSource,
+        context.productColors.onSurfaceVariant,
+      );
+    }
+    if (item.type == 'bailian_transcription_gap') {
+      return (
+        Icons.subtitles_off_outlined,
+        l10n.homeRealtimeTextGap,
+        context.productColors.tertiary,
+      );
+    }
     if (item.isTranscript) {
-      return (Icons.notes_rounded, l10n.transcript, ProductColors.forest);
+      return (
+        Icons.notes_rounded,
+        item.type == 'liveDraft' ? l10n.captureLiveDraft : l10n.transcript,
+        context.productColors.onSurfaceVariant,
+      );
     }
     if (item.isImage) {
-      return (Icons.photo_outlined, l10n.photos869, ProductColors.forest);
+      return (
+        Icons.photo_outlined,
+        l10n.photos869,
+        context.productColors.onSurfaceVariant,
+      );
     }
     if (item.isThought) {
-      return (Icons.edit_note_rounded, l10n.textNote, ProductColors.forest);
+      return (
+        Icons.edit_note_rounded,
+        l10n.textNote,
+        context.productColors.onSurfaceVariant,
+      );
     }
     if (item.isBookmark) {
       return (
-        Icons.bookmark_outline_rounded,
+        Icons.outlined_flag_rounded,
         l10n.highlight,
-        ProductColors.vermilion,
+        context.productColors.tertiary,
       );
     }
     if (item.type == 'user_pause_began') {
-      return (Icons.pause_rounded, l10n.pauseRecording, ProductColors.forest);
+      return (
+        Icons.pause_rounded,
+        l10n.pauseRecording,
+        context.productColors.onSurfaceVariant,
+      );
     }
     if (item.type == 'user_pause_ended') {
-      return (Icons.mic_rounded, l10n.resumeRecording, ProductColors.forest);
+      return (
+        Icons.mic_rounded,
+        l10n.resumeRecording,
+        context.productColors.onSurfaceVariant,
+      );
     }
     return (
       Icons.info_outline_rounded,
       l10n.recordingEvent,
-      ProductColors.mutedInk,
+      context.productColors.onSurfaceVariant,
     );
   }
 
@@ -357,6 +409,10 @@ class ProductTimelineRow extends StatelessWidget {
   }
 
   static String _systemEventLabel(TimelineItem item) => switch (item.type) {
+    'bailian_transcription_gap' => transcriptionGapLabel(
+      item.sampleOffset,
+      _number(item.payload['toSample']),
+    ),
     'session_started' => l10n.recordingStarted,
     'session_stopped' => l10n.recordingSafelyFinished,
     'session_recovered' => l10n.unfinishedRecordingSafelyRecovered,
@@ -400,17 +456,15 @@ class _SpeakerBadge extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Container(
-    padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
     decoration: BoxDecoration(
-      color: ProductColors.forestSoft,
-      borderRadius: BorderRadius.circular(999),
+      color: context.productColors.surfaceContainerLow,
+      borderRadius: BorderRadius.circular(6),
     ),
     child: Text(
       label,
-      style: const TextStyle(
-        color: ProductColors.forest,
-        fontSize: 11,
-        fontWeight: FontWeight.w800,
+      style: Theme.of(context).textTheme.labelMedium?.copyWith(
+        color: context.productColors.onSurfaceVariant,
       ),
     ),
   );
@@ -461,46 +515,24 @@ class _ImagePreview extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     context.strings; // Rebuild when the application language changes.
-    return Semantics(
-      button: path.isNotEmpty && onTap != null,
-      enabled: path.isNotEmpty && onTap != null,
-      label: l10n.openOriginalPhoto,
+    return InkWell(
+      key: ValueKey('open-image-$path'),
       onTap: path.isEmpty ? null : onTap,
-      child: ExcludeSemantics(
-        child: InkWell(
-          key: ValueKey('open-image-$path'),
-          onTap: path.isEmpty ? null : onTap,
-          borderRadius: BorderRadius.circular(14),
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(14),
-            child: AspectRatio(
-              aspectRatio: 4 / 3,
-              child: path.isEmpty
-                  ? const _MissingImage()
-                  : Image.file(
-                      File(path),
-                      fit: BoxFit.cover,
-                      cacheWidth: 900,
-                      errorBuilder: (_, _, _) => const _MissingImage(),
-                    ),
-            ),
-          ),
+      borderRadius: BorderRadius.circular(14),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(14),
+        child: AspectRatio(
+          aspectRatio: 4 / 3,
+          child: path.isEmpty
+              ? const MissingOriginalPhoto()
+              : Image.file(
+                  File(path),
+                  fit: BoxFit.cover,
+                  cacheWidth: 900,
+                  semanticLabel: l10n.openOriginalPhoto,
+                  errorBuilder: (_, _, _) => const MissingOriginalPhoto(),
+                ),
         ),
-      ),
-    );
-  }
-}
-
-class _MissingImage extends StatelessWidget {
-  const _MissingImage();
-
-  @override
-  Widget build(BuildContext context) {
-    context.strings; // Rebuild when the application language changes.
-    return const ColoredBox(
-      color: ProductColors.forestSoft,
-      child: Center(
-        child: Icon(Icons.broken_image_outlined, color: ProductColors.mutedInk),
       ),
     );
   }

@@ -28,6 +28,19 @@ enum RecordingRuntimeError: LocalizedError {
   }
 }
 
+struct CaptureProgress {
+  private var lastSamples: Int64
+  private var secondsWithoutProgress = 0
+
+  init(samples: Int64) { lastSamples = samples }
+
+  mutating func stalled(samples: Int64) -> Bool {
+    secondsWithoutProgress = samples == lastSamples ? secondsWithoutProgress + 1 : 0
+    lastSamples = samples
+    return secondsWithoutProgress >= 3
+  }
+}
+
 private final class InterruptionStressRun {
   let runID = "interruptions_\(UUID().uuidString.lowercased())"
   let target: Int
@@ -79,6 +92,7 @@ final class RecordingRuntime {
 
   private var store: SessionStore?
   private var sessionDirectory: URL?
+  private var inputMonitor: DispatchSourceTimer?
   private var converter: AVAudioConverter?
   private var logicalFormat: AVAudioFormat?
   private var chunkBuffer = Data()
@@ -97,6 +111,17 @@ final class RecordingRuntime {
   private var acceptingAudio = false
   private var tapInstalled = false
   private var eventHandler: EventHandler?
+  private var recordingOnly = false
+  private var bailianRealtime = false
+  private var cloudStoppedAtSample: Int64?
+  private var localFromSample: Int64?
+  private var pcmSessionID: String?  // persistenceQueue only
+  private var pcmHandler: EventHandler?
+  private let pcmSlots = DispatchSemaphore(value: 12)
+
+  func setPCMHandler(_ handler: EventHandler?) {
+    persistenceQueue.async { self.pcmHandler = handler }
+  }
   private var clockEpochID = ""
   private var clockEpochStartedUptimeNs: UInt64 = 0
   private var interruptionStress: InterruptionStressRun?
@@ -106,6 +131,9 @@ final class RecordingRuntime {
   private var totalUserPausedMs: Int64 = 0
 
   private init() {
+    if let root = try? sessionRootURL() {
+      AudioFileImport.removeAbandonedWorkspace(root: root)
+    }
     NotificationCenter.default.addObserver(
       self,
       selector: #selector(handleInterruption(_:)),
@@ -148,7 +176,10 @@ final class RecordingRuntime {
     stateQueue.sync { eventHandler = handler }
   }
 
-  func start(title: String, completion: @escaping (Result<[String: Any], Error>) -> Void) {
+  func start(
+    title: String, bailian: Bool = false, recordingOnly: Bool = false,
+    completion: @escaping (Result<[String: Any], Error>) -> Void
+  ) {
     let initialApplicationState = Self.applicationStateName(UIApplication.shared.applicationState)
     let initialProtectedDataAvailable = UIApplication.shared.isProtectedDataAvailable
     stateQueue.async {
@@ -194,24 +225,31 @@ final class RecordingRuntime {
             self.clockEpochID = "clock_\(UUID().uuidString.lowercased())"
             self.clockEpochStartedUptimeNs = DispatchTime.now().uptimeNanoseconds
             self.asrProbe.reset()
+            if recordingOnly { self.asrProbe.setMode("disabled") }
             self.interruptionStress = nil
             self.userPauseID = nil
             self.userPauseStartedAt = nil
             self.userPauseCount = 0
             self.totalUserPausedMs = 0
+            self.recordingOnly = recordingOnly
+            self.bailianRealtime = bailian && !recordingOnly
+            self.cloudStoppedAtSample = nil
+            self.localFromSample = nil
             self.state = "preparing"
             let captureID = UUID()
             self.activeCaptureID = captureID
             self.persistenceQueue.sync {
+              self.pcmSessionID = self.bailianRealtime ? store.sessionID : nil
               self.persistenceCaptureID = captureID
               self.acceptingAudio = true
             }
 
             try self.configureAudioSession()
+            // Recovery must see the selected mode before any PCM can be committed.
+            try store.insertRecordingStart(recordingOnly: recordingOnly)
             try self.installTapAndStartEngine(captureID: captureID)
             self.state = "recording"
             try store.updateStatus("recording")
-            try store.insertEvent(type: "session_started", sampleOffset: 0)
             self.stage1S15Probe.start(
               directoryURL: directory,
               samples: 0,
@@ -317,6 +355,28 @@ final class RecordingRuntime {
           }
         }
       }
+    }
+  }
+
+  func stopCloudAudio(
+    sessionID: String?, useLocal: Bool,
+    completion: @escaping (Result<[String: Any], Error>) -> Void
+  ) {
+    stateQueue.async {
+      guard self.bailianRealtime, let store = self.store, store.sessionID == sessionID,
+        ["recording", "paused", "interrupted"].contains(self.state)
+      else {
+        DispatchQueue.main.async { completion(.failure(RecordingRuntimeError.noActiveSession)) }
+        return
+      }
+      let boundary = self.persistenceQueue.sync {
+        self.pcmSessionID = nil
+        return self.committedSamples + self.chunkSampleCount
+      }
+      if self.cloudStoppedAtSample == nil { self.cloudStoppedAtSample = boundary }
+      if useLocal && self.localFromSample == nil { self.localFromSample = boundary }
+      self.emitState(extra: ["event": "cloud_audio_stopped"])
+      DispatchQueue.main.async { completion(.success([:])) }
     }
   }
 
@@ -915,6 +975,10 @@ final class RecordingRuntime {
     return root
   }
 
+  var ownsCaptureSession: Bool {
+    stateQueue.sync { !["idle", "completed", "completed_with_gaps"].contains(state) }
+  }
+
   func activeDirectoryPath() -> String? {
     stateQueue.sync {
       guard
@@ -970,6 +1034,38 @@ final class RecordingRuntime {
     tapInstalled = true
     audioEngine.prepare()
     try audioEngine.start()
+    monitorInput(captureID: captureID, converter: converter)
+  }
+
+  // Audio taps may disappear after a route change. Silence still produces
+  // samples. Only a stopped sample clock counts as absent input.
+  private func monitorInput(captureID: UUID, converter: AVAudioConverter) {
+    var progress = CaptureProgress(samples: capturedSamples)
+    let timer = DispatchSource.makeTimerSource(queue: stateQueue)
+    timer.schedule(deadline: .now() + 1, repeating: 1)
+    timer.setEventHandler { [weak self, weak converter] in
+      guard let self, let converter, self.state == "recording",
+        self.activeCaptureID == captureID, self.converter === converter
+      else { return }
+      if progress.stalled(samples: self.capturedSamples) {
+        self.finalizeAfterCaptureFailure(
+          error: RecordingRuntimeError.invalidInputFormat,
+          eventType: "audio_input_stalled", payload: [:])
+      }
+    }
+    inputMonitor = timer
+    timer.resume()
+  }
+
+  private func conversionFailed(_ captureID: UUID, converter: AVAudioConverter) {
+    stateQueue.async { [weak self] in
+      guard let self, self.activeCaptureID == captureID, self.converter === converter,
+        self.state == "recording"
+      else { return }
+      self.finalizeAfterCaptureFailure(
+        error: RecordingRuntimeError.invalidInputFormat,
+        eventType: "audio_conversion_failed", payload: [:])
+    }
   }
 
   private func handleAudio(
@@ -981,6 +1077,7 @@ final class RecordingRuntime {
     let ratio = logicalFormat.sampleRate / buffer.format.sampleRate
     let capacity = AVAudioFrameCount(ceil(Double(buffer.frameLength) * ratio)) + 32
     guard let output = AVAudioPCMBuffer(pcmFormat: logicalFormat, frameCapacity: capacity) else {
+      conversionFailed(captureID, converter: converter)
       return
     }
 
@@ -995,10 +1092,17 @@ final class RecordingRuntime {
       inputStatus.pointee = .haveData
       return buffer
     }
-    guard conversionError == nil, status != .error, output.frameLength > 0 else { return }
+    guard conversionError == nil, status != .error else {
+      conversionFailed(captureID, converter: converter)
+      return
+    }
+    guard output.frameLength > 0 else { return }
 
     let audioBuffer = output.audioBufferList.pointee.mBuffers
-    guard let bytes = audioBuffer.mData else { return }
+    guard let bytes = audioBuffer.mData else {
+      conversionFailed(captureID, converter: converter)
+      return
+    }
     let data = Data(bytes: bytes, count: Int(audioBuffer.mDataByteSize))
     let samples = Int64(output.frameLength)
 
@@ -1008,6 +1112,15 @@ final class RecordingRuntime {
         self.acceptingAudio
       else { return }
       self.asrProbe.enqueue(output)
+      if let id = self.pcmSessionID, let handler = self.pcmHandler,
+        self.pcmSlots.wait(timeout: .now()) == .success
+      {
+        let start = self.committedSamples + self.chunkSampleCount
+        DispatchQueue.main.async {
+          defer { self.pcmSlots.signal() }
+          handler(["sessionId": id, "startSample": start, "pcm": data])
+        }
+      }
       self.chunkBuffer.append(data)
       self.chunkSampleCount += samples
       let observedSamples = self.committedSamples + self.chunkSampleCount
@@ -1214,6 +1327,8 @@ final class RecordingRuntime {
   private func snapshotLocked() throws -> [String: Any] {
     var snapshot: [String: Any] = [
       "state": state,
+      "bailianRealtime": bailianRealtime,
+      "recordingOnly": recordingOnly,
       "sampleRate": Int(logicalSampleRate),
       "capturedSamples": capturedSamples,
       "lastCommittedSample": committedSamples,
@@ -1229,6 +1344,8 @@ final class RecordingRuntime {
       "asr": asrProbe.snapshot(),
       "s15": stage1S15Probe.snapshot(),
     ]
+    snapshot["cloudStoppedAtSample"] = cloudStoppedAtSample
+    snapshot["localFromSample"] = localFromSample
     if let interruptionStress {
       snapshot["interruptionStress"] = interruptionStressPayload(
         run: interruptionStress,
@@ -1315,6 +1432,8 @@ final class RecordingRuntime {
   }
 
   private func cleanupEngine(invalidateCapture: Bool = true) {
+    inputMonitor?.cancel()
+    inputMonitor = nil
     if tapInstalled {
       audioEngine.inputNode.removeTap(onBus: 0)
       tapInstalled = false

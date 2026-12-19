@@ -21,7 +21,7 @@ enum ProductPermissionStatus {
         _ => unknown,
       };
 
-  bool get requiresSettings => this == denied || this == restricted;
+  bool get requiresSettings => this == denied;
 
   bool get canRequest => this == notGranted || this == notDetermined;
 }
@@ -40,6 +40,9 @@ class ProductPermissionException implements Exception {
         : l10n.camera;
     if (status.requiresSettings) {
       return l10n.accessIsNotAllowedEnableItIn((name).toString());
+    }
+    if (status == ProductPermissionStatus.restricted) {
+      return '$name · ${l10n.restrictedByDevice}';
     }
     if (status == ProductPermissionStatus.unavailable) {
       return l10n.isNotAvailableOnThisDevice((name).toString());

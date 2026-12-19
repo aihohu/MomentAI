@@ -70,7 +70,8 @@ class NativeSessionRepository implements SessionRepository {
     await _channel.invokeMethod<Object?>('deleteSession', {
       'sessionId': sessionId,
     });
-    await listSessions();
+    // The coordinator refreshes and publishes the list after the confirmed
+    // batch. A failed refresh must not be reported as a failed deletion.
   }
 
   @override

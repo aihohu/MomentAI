@@ -137,21 +137,40 @@ internal object PortableText {
             )
         }
         val full = if (isRefined) (payload["fullText"] as? String)?.trim().orEmpty() else ""
-        return enriched to
-            mapOf(
-                "schemaVersion" to 1, "format" to "org.hohu.momentai.canonical-text",
-                "status" to status, "defaultTextLayer" to if (isRefined) "refined" else "live",
-                "modelId" to if (isRefined) payload["modelId"] ?: "" else "",
-                "composerVersion" to if (isRefined) 4 else 0,
-                "sourceTimelineFingerprint" to fp, "sourceAudioSamples" to samples,
-                "sampleRate" to 16000,
-                "createdAt" to if (isRefined) payload["createdAt"] ?: "" else "",
-                "fullText" to
-                    full.ifEmpty { segments.joinToString("\n\n") { it["text"].toString() } },
-                "segmentCount" to segments.size, "refinedSegmentCount" to refined.size,
-                "fallbackSegmentCount" to if (isRefined) sources.size - refined.size else 0,
-                "segments" to segments
-            )
+        val canonical = mutableMapOf<String, Any?>(
+            "schemaVersion" to 1, "format" to "org.hohu.momentai.canonical-text",
+            "status" to status, "defaultTextLayer" to if (isRefined) "refined" else "live",
+            "modelId" to if (isRefined) payload["modelId"] ?: "" else "",
+            "composerVersion" to if (isRefined) 4 else 0,
+            "sourceTimelineFingerprint" to fp, "sourceAudioSamples" to samples,
+            "sampleRate" to 16000,
+            "createdAt" to if (isRefined) payload["createdAt"] ?: "" else "",
+            "fullText" to
+                full.ifEmpty { segments.joinToString("\n\n") { it["text"].toString() } },
+            "segmentCount" to segments.size, "refinedSegmentCount" to refined.size,
+            "fallbackSegmentCount" to if (isRefined) sources.size - refined.size else 0,
+            "segments" to segments
+        )
+        if (isRefined && sources.isEmpty() && payload.containsKey("segments")) {
+            val windows = postWindows(payload, "segments", samples)
+            if (windows.isNotEmpty()) canonical["postTranscriptionSegments"] = windows
+        }
+        return enriched to canonical
+    }
+
+    // Canonical v1 segments belong to live transcripts. Files without live text
+    // use these independent, sample-anchored transcription windows.
+    fun postWindows(owner: JsonMap, key: String, samples: Long): List<JsonMap> {
+        val rows = owner.rows(key)
+        require(rows.size <= 100000)
+        var previousEnd = 0L
+        return rows.map { row ->
+            val start = row.num("startSample")
+            val end = row.num("endSample")
+            require(start >= previousEnd && end > start && end <= samples)
+            previousEnd = end
+            mapOf("startSample" to start, "endSample" to end, "text" to row.str("text"))
+        }
     }
 
     fun validateCanonical(doc: JsonMap, timeline: List<JsonMap>, samples: Long) {
@@ -161,6 +180,10 @@ internal object PortableText {
             return
         }
         val transcripts = timeline.filter { it["kind"] == "transcript" }
+        if (canonical.containsKey("postTranscriptionSegments")) {
+            require(canonical["status"] in setOf("ready", "partial") && transcripts.isEmpty())
+            postWindows(canonical, "postTranscriptionSegments", samples)
+        }
         val segments = canonical.rows("segments")
         require(
             canonical.num("schemaVersion") == 1L &&

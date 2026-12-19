@@ -3,6 +3,8 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:momentai/l10n/app_localization.dart';
 
+import '../../core/asr/post_transcription.dart';
+import '../../core/models/local_model_manager.dart';
 import '../../core/session/session_experience_gateway.dart';
 import '../../domain/session/session_summary.dart';
 import '../../poc/poc_bridge.dart';
@@ -19,12 +21,20 @@ class ProductRecoveryPage extends StatefulWidget {
     required this.coordinator,
     required this.gateway,
     this.aiServices,
+    this.postPreference,
+    this.modelManager,
+    this.onOpenModels,
+    this.onAskAi,
   });
 
+  final Future<void> Function(SessionSummary)? onAskAi;
   final RecoveryCandidate candidate;
   final AppCoordinator coordinator;
   final SessionExperienceGateway gateway;
   final AiServices? aiServices;
+  final PostLanguagePreference? postPreference;
+  final LocalModelManager? modelManager;
+  final Future<void> Function()? onOpenModels;
 
   @override
   State<ProductRecoveryPage> createState() => _ProductRecoveryPageState();
@@ -44,6 +54,51 @@ class _ProductRecoveryPageState extends State<ProductRecoveryPage> {
       canPop: !_busy,
       child: Scaffold(
         appBar: AppBar(title: Text(l10n.recoverRecording)),
+        bottomNavigationBar: SafeArea(
+          top: false,
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 8, 20, 12),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (_transcriptionFailed) ...[
+                  FilledButton.icon(
+                    key: const Key('retry-product-recovery-transcription'),
+                    onPressed: _busy ? null : _retryTranscription,
+                    icon: const Icon(Icons.refresh_rounded),
+                    label: Text(l10n.retryLocalTranscription),
+                  ),
+                  const SizedBox(height: 8),
+                  TextButton(
+                    key: const Key('view-product-recovery-without-transcript'),
+                    onPressed: _busy ? null : () => _openRecovered(true),
+                    child: Text(l10n.viewOriginalsFirst),
+                  ),
+                ] else
+                  FilledButton.icon(
+                    key: const Key('recover-product-session'),
+                    onPressed: _busy ? null : _recover,
+                    icon: const Icon(Icons.verified_user_outlined),
+                    label: Text(
+                      _error == null
+                          ? l10n.recoverAndView
+                          : l10n.verifyAndRecoverAgain,
+                    ),
+                  ),
+                const SizedBox(height: 10),
+                Text(
+                  l10n.recoveryWillDetermineWhetherTheRecordingIs,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    color: context.productColors.onSurfaceVariant,
+                    fontSize: 12,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
         body: SafeArea(
           top: false,
           child: ListView(
@@ -54,10 +109,10 @@ class _ProductRecoveryPageState extends State<ProductRecoveryPage> {
                 _outcome?.hasConfirmedGaps == true
                     ? Icons.warning_amber_rounded
                     : Icons.restore_rounded,
-                size: 58,
+                size: 32,
                 color: _outcome?.hasConfirmedGaps == true
-                    ? ProductColors.amber
-                    : ProductColors.forest,
+                    ? context.productColors.tertiary
+                    : context.productColors.onSurfaceVariant,
               ),
               const SizedBox(height: 16),
               Text(
@@ -65,21 +120,23 @@ class _ProductRecoveryPageState extends State<ProductRecoveryPage> {
                     ? l10n.unfinishedRecordingFound
                     : candidate.title,
                 textAlign: TextAlign.center,
-                style: Theme.of(context).textTheme.headlineSmall?.copyWith(
-                  fontWeight: FontWeight.w800,
-                ),
+                style: Theme.of(context).textTheme.titleLarge,
               ),
               const SizedBox(height: 8),
               Text(
                 l10n.momentaiWillVerifyTheDatabaseContinuousAudio,
                 textAlign: TextAlign.center,
-                style: TextStyle(color: ProductColors.mutedInk, height: 1.5),
+                style: TextStyle(
+                  color: context.productColors.onSurfaceVariant,
+                  height: 1.5,
+                ),
               ),
               const SizedBox(height: 22),
               Card(
                 child: Padding(
                   padding: const EdgeInsets.all(18),
                   child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
                       _RecoveryFact(
                         label: l10n.savedAudio,
@@ -92,7 +149,13 @@ class _ProductRecoveryPageState extends State<ProductRecoveryPage> {
                             ? l10n.unknownCheckAfterRecovery
                             : candidate.rpoMs <= 0
                             ? l10n.noneFoundYet
-                            : l10n.aboutMs((candidate.rpoMs).toString()),
+                            : candidate.rpoMs < 1000
+                            ? l10n.aboutMs(candidate.rpoMs.toString())
+                            : l10n.aboutSec(
+                                (candidate.rpoMs / 1000)
+                                    .toStringAsFixed(3)
+                                    .replaceFirst(RegExp(r'\.?0+$'), ''),
+                              ),
                       ),
                       const Divider(height: 24),
                       _RecoveryFact(
@@ -117,7 +180,7 @@ class _ProductRecoveryPageState extends State<ProductRecoveryPage> {
               if (_busy) ...[
                 const SizedBox(height: 20),
                 Card(
-                  color: ProductColors.forestSoft,
+                  color: context.productColors.primaryContainer,
                   child: Padding(
                     padding: EdgeInsets.all(18),
                     child: Row(
@@ -140,7 +203,7 @@ class _ProductRecoveryPageState extends State<ProductRecoveryPage> {
               if (_error != null) ...[
                 const SizedBox(height: 20),
                 Card(
-                  color: ProductColors.amberSoft,
+                  color: context.productColors.tertiaryContainer,
                   child: Padding(
                     padding: const EdgeInsets.all(16),
                     child: Column(
@@ -150,7 +213,7 @@ class _ProductRecoveryPageState extends State<ProductRecoveryPage> {
                           _transcriptionFailed
                               ? l10n.audioRecoveredTranscriptionIsIncomplete
                               : l10n.automaticRecoveryIsNotComplete,
-                          style: const TextStyle(fontWeight: FontWeight.w800),
+                          style: context.productSectionTitle,
                         ),
                         const SizedBox(height: 6),
                         Text(
@@ -164,37 +227,6 @@ class _ProductRecoveryPageState extends State<ProductRecoveryPage> {
                   ),
                 ),
               ],
-              const SizedBox(height: 24),
-              if (_transcriptionFailed) ...[
-                FilledButton.icon(
-                  key: const Key('retry-product-recovery-transcription'),
-                  onPressed: _busy ? null : _retryTranscription,
-                  icon: const Icon(Icons.refresh_rounded),
-                  label: Text(l10n.retryLocalTranscription),
-                ),
-                const SizedBox(height: 8),
-                TextButton(
-                  key: const Key('view-product-recovery-without-transcript'),
-                  onPressed: _busy ? null : () => _openRecovered(true),
-                  child: Text(l10n.viewOriginalsFirst),
-                ),
-              ] else
-                FilledButton.icon(
-                  key: const Key('recover-product-session'),
-                  onPressed: _busy ? null : _recover,
-                  icon: const Icon(Icons.verified_user_outlined),
-                  label: Text(
-                    _error == null
-                        ? l10n.recoverAndView
-                        : l10n.verifyAndRecoverAgain,
-                  ),
-                ),
-              const SizedBox(height: 10),
-              Text(
-                l10n.recoveryWillDetermineWhetherTheRecordingIs,
-                textAlign: TextAlign.center,
-                style: TextStyle(color: ProductColors.mutedInk, fontSize: 12),
-              ),
             ],
           ),
         ),
@@ -211,6 +243,11 @@ class _ProductRecoveryPageState extends State<ProductRecoveryPage> {
     });
     try {
       _outcome = await widget.coordinator.recoverSession(widget.candidate);
+      if (_outcome!.committedMs == 0 && _outcome!.corruptChunks > 0) {
+        await widget.coordinator.refreshSessions();
+        if (mounted) await _openRecovered(false);
+        return;
+      }
       await widget.gateway.recoverTranscription(
         sessionId: widget.candidate.sessionId,
         directory: widget.candidate.directory,
@@ -277,8 +314,12 @@ class _ProductRecoveryPageState extends State<ProductRecoveryPage> {
           gateway: widget.gateway,
           coordinator: widget.coordinator,
           recoveryOutcome: _outcome,
+          onAskAi: widget.onAskAi,
           recoveryTranscriptionFailed: transcriptionFailed,
           aiServices: widget.aiServices,
+          postPreference: widget.postPreference,
+          modelManager: widget.modelManager,
+          onOpenModels: widget.onOpenModels,
         ),
       ),
     );
@@ -294,10 +335,18 @@ class _RecoveryFact extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     context.strings; // Rebuild when the application language changes.
-    return Row(
+    return Wrap(
+      alignment: WrapAlignment.spaceBetween,
+      spacing: ProductMetrics.itemGap,
+      runSpacing: ProductMetrics.compactGap,
       children: [
-        Expanded(child: Text(label)),
-        Text(value, style: const TextStyle(fontWeight: FontWeight.w800)),
+        Text(
+          label,
+          style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+            color: context.productColors.onSurfaceVariant,
+          ),
+        ),
+        Text(value, style: Theme.of(context).textTheme.titleMedium),
       ],
     );
   }

@@ -109,4 +109,5 @@
     <string name="camera_saving_before_return">照片保存中，随后返回录音</string>
     <string name="camera_saved_count">已保存 %1$s 张</string>
     <string name="camera_preview_focus">相机取景，点按对焦</string>
+    <string name="share_original_unavailable">导入的原音频已丢失或发生变化。</string>
 </resources>

@@ -139,6 +139,8 @@ class LocalModelManifest {
 
 const lightweightRealtimeModelId =
     'sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23';
+const bilingualRealtimeModelId =
+    'sherpa-onnx-streaming-zipformer-small-bilingual-zh-en-2023-02-16';
 const balancedRealtimeModelId =
     'sherpa-onnx-streaming-zipformer-zh-int8-2025-06-30';
 const senseVoiceRefinementModelId =
@@ -205,6 +207,7 @@ final class OfficialLocalModelCatalog {
         ),
       ],
     ),
+    _bilingualRealtimeModel(),
     LocalModelManifest(
       id: senseVoiceRefinementModelId,
       version: '2024-07-17',
@@ -345,7 +348,89 @@ final class OfficialLocalModelCatalog {
   ];
 }
 
+LocalModelManifest _bilingualRealtimeModel() {
+  const revision = 'e2382758de9a0219b4efe682b95af30b399db3b8';
+  const source =
+      'csukuangfj/k2fsa-zipformer-bilingual-zh-en-t/resolve/$revision';
+  const files = [
+    LocalModelFileManifest(
+      logicalName: 'encoder',
+      artifactId: 'encoder',
+      archivePath: 'encoder-epoch-99-avg-1.int8.onnx',
+      byteCount: 42980793,
+      sha256:
+          'db6f51551762e40e549166fe041ea3e45464370b595e9ad23f06478ec3794fbb',
+    ),
+    LocalModelFileManifest(
+      logicalName: 'decoder',
+      artifactId: 'decoder',
+      archivePath: 'decoder-epoch-99-avg-1.onnx',
+      byteCount: 13877276,
+      sha256:
+          '89be509a83175261695bdef5fd1c7b9ab1129a663d1284e7ba9f8507b21e0906',
+    ),
+    LocalModelFileManifest(
+      logicalName: 'joiner',
+      artifactId: 'joiner',
+      archivePath: 'joiner-epoch-99-avg-1.int8.onnx',
+      byteCount: 3228485,
+      sha256:
+          'bdda356d6f9b8c2d7cee9ee0e26075fa537490f7fd06520be408d287073667b9',
+    ),
+    LocalModelFileManifest(
+      logicalName: 'tokens',
+      artifactId: 'tokens',
+      archivePath: 'tokens.txt',
+      byteCount: 56317,
+      sha256:
+          'a8e0e4ec53810e433789b54a5c0134a7eaa2ffca595a6334d54c00da858841d3',
+    ),
+  ];
+
+  LocalModelDownloadArtifact artifact(LocalModelFileManifest file) {
+    final folder = file.logicalName == 'tokens'
+        ? 'data/lang_char_bpe'
+        : 'exp/32';
+    final path = '/$source/$folder/${file.archivePath}';
+    return LocalModelDownloadArtifact(
+      id: file.artifactId,
+      fileName: file.archivePath,
+      byteCount: file.byteCount,
+      sha256: file.sha256,
+      format: LocalModelArtifactFormat.directFile,
+      installPath: file.archivePath,
+      downloadSources: [
+        LocalModelDownloadSource(
+          name: 'Hugging Face 中国镜像',
+          uri: Uri.https('hf-mirror.com', path),
+        ),
+        LocalModelDownloadSource(
+          name: 'Hugging Face',
+          uri: Uri.https('huggingface.co', path),
+        ),
+      ],
+    );
+  }
+
+  return LocalModelManifest(
+    id: bilingualRealtimeModelId,
+    version: '2023-02-16',
+    name: '普通话与英语 · 实时',
+    description: '在本机实时转写普通话和英语。',
+    kind: LocalModelKind.realtime,
+    languages: const ['普通话', '英语'],
+    qualityLabel: '轻量',
+    installedByteCount: files.fold(0, (sum, file) => sum + file.byteCount),
+    minimumMemoryBytes: 2147483648,
+    license: 'Apache-2.0',
+    files: files,
+    downloadArtifacts: files.map(artifact).toList(growable: false),
+  );
+}
+
 String localizedModelText(String value) => switch (value) {
+  '普通话与英语 · 实时' => l10n.localBilingualRealtime,
+  '在本机实时转写普通话和英语。' => l10n.localBilingualDescription,
   '普通话 · 轻量' => l10n.mandarinLightweight,
   '速度优先，体积更小；没有网络也能立即开始记录。' => l10n.lightweightDescription,
   '普通话' => l10n.mandarin,

@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:momentai/core/asr/full_text_refinement_service.dart';
+import 'package:momentai/core/asr/post_transcription.dart';
 import 'package:momentai/core/models/local_model_runtime.dart';
 import 'package:momentai/domain/audio/committed_audio_chunk.dart';
 import 'package:momentai/domain/timeline/timeline_item.dart';
@@ -59,6 +60,24 @@ void main() {
         ),
       );
       expect(cached.fullText, 'Previous usable text.');
+      final cancelled = PostTranscriptionRun(PostLanguage.en)..cancel();
+      await expectLater(
+        service.refine(
+          FullTextRefinementRequest(
+            sessionId: 'saved',
+            directory: directory.path,
+            chunks: chunks,
+            timeline: [],
+            run: cancelled,
+          ),
+        ),
+        throwsA(isA<PostTranscriptionCancelled>()),
+      );
+      expect(
+        (await service.snapshot(directory.path)).status,
+        FullTextRefinementStatus.ready,
+      );
+      expect(await file.readAsBytes(), bytes);
       expect(resolver.calls, 0);
       await expectLater(
         service.refine(

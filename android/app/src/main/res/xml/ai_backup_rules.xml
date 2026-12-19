@@ -4,4 +4,5 @@
     <exclude domain="sharedpref" path="FlutterSecureKeyStorage:momentai_ai.xml" />
     <exclude domain="sharedpref" path="FlutterSecureStorageConfiguration:momentai_ai.xml" />
     <exclude domain="file" path="MomentAI/Models" />
+    <exclude domain="file" path="momentai_chat" />
 </full-backup-content>

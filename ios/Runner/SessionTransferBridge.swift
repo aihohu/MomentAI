@@ -7,6 +7,8 @@ final class SessionTransferBridge: NSObject, UIDocumentPickerDelegate {
   private let runtime: RecordingRuntime
   private let queue = DispatchQueue(
     label: "org.hohu.momentai.product.transfer", qos: .userInitiated)
+  private var audio: AudioFileImport?
+  private var audioPicker = false
   private var importer: SessionImporter?
   private var pickerResult: FlutterResult?
   private var busy = false
@@ -20,6 +22,15 @@ final class SessionTransferBridge: NSObject, UIDocumentPickerDelegate {
   }
 
   private func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    if call.method == "audioProgress" {
+      result(audio?.progress ?? 0)
+      return
+    }
+    if call.method == "interruptAudioImport" {
+      audio?.requestCancel()
+      result(nil)
+      return
+    }
     guard !busy else {
       result(
         error(
@@ -46,7 +57,17 @@ final class SessionTransferBridge: NSObject, UIDocumentPickerDelegate {
               "native_finish_the_current_recording_safely_before_sharing_or_importing_51"))))
       return
     }
-    if call.method == "pickImport" {
+    if call.method == "pickImport" || call.method == "pickAudioImport" {
+      audioPicker = call.method == "pickAudioImport"
+      if audioPicker {
+        do {
+          if audio == nil { audio = AudioFileImport(root: try runtime.sessionRootURL()) }
+          audio?.begin()
+        } catch {
+          result(self.error(error))
+          return
+        }
+      }
       guard let presenter = topPresenter() else {
         result(
           error(SessionImportError(NativeStrings.text("native_could_not_open_the_file_picker_191")))
@@ -58,10 +79,11 @@ final class SessionTransferBridge: NSObject, UIDocumentPickerDelegate {
       let picker: UIDocumentPickerViewController
       if #available(iOS 14.0, *) {
         picker = UIDocumentPickerViewController(
-          forOpeningContentTypes: [UTType("org.hohu.momentai.archive") ?? .data], asCopy: false)
+          forOpeningContentTypes: audioPicker
+            ? [.audio] : [UTType("org.hohu.momentai.archive") ?? .data], asCopy: false)
       } else {
         picker = UIDocumentPickerViewController(
-          documentTypes: ["org.hohu.momentai.archive"], in: .open)
+          documentTypes: audioPicker ? ["public.audio"] : ["org.hohu.momentai.archive"], in: .open)
       }
       picker.allowsMultipleSelection = false
       picker.delegate = self
@@ -69,6 +91,58 @@ final class SessionTransferBridge: NSObject, UIDocumentPickerDelegate {
       return
     }
     let args = call.arguments as? [String: Any] ?? [:]
+    if ["discardAudioImport", "commitAudioImport", "audioAudition", "audioPreviewState"].contains(
+      call.method)
+    {
+      guard let audio else {
+        result(error(AudioFileImport.Failure.audioExpired))
+        return
+      }
+      if call.method == "commitAudioImport" { audio.begin() }
+      busy = true
+      queue.async {
+        let outcome = Result { () throws -> Any? in
+          switch call.method {
+          case "discardAudioImport":
+            audio.discard()
+            return nil
+          case "audioPreviewState": return audio.previewState()
+          case "audioAudition":
+            return try audio.audition(
+              token: args["token"] as? String ?? "",
+              playing: args["playing"] as? Bool ?? false, positionMs: args["positionMs"] as? Int)
+          default:
+            return try audio.commit(
+              token: args["token"] as? String ?? "", title: args["title"] as? String ?? "")
+          }
+        }
+        DispatchQueue.main.async {
+          self.busy = false
+          switch outcome {
+          case .success(let value): result(value)
+          case .failure(let failure): result(self.error(failure))
+          }
+        }
+      }
+      return
+    }
+    if call.method == "sharePlainText", let text = args["text"] as? String, !text.isEmpty {
+      busy = true
+      queue.async {
+        let file = FileManager.default.temporaryDirectory
+          .appendingPathComponent("MomentAI-\(UUID().uuidString).txt")
+        do {
+          try text.write(to: file, atomically: true, encoding: .utf8)
+          DispatchQueue.main.async { self.presentShare(file, format: "text", result: result) }
+        } catch {
+          DispatchQueue.main.async {
+            self.busy = false
+            result(self.error(error))
+          }
+        }
+      }
+      return
+    }
     guard ["commitImport", "shareSession", "readSessionText"].contains(call.method) else {
       result(FlutterMethodNotImplemented)
       return
@@ -150,7 +224,10 @@ final class SessionTransferBridge: NSObject, UIDocumentPickerDelegate {
         NSFileCoordinator().coordinate(
           readingItemAt: url, options: .withoutChanges, error: &coordinationError
         ) { readable in
-          outcome = Result { try self.importer!.prepare(archive: readable) }
+          outcome = Result {
+            if self.audioPicker, let audio = self.audio { return try audio.prepare(readable) }
+            return try self.importer!.prepare(archive: readable)
+          }
         }
         if let coordinationError { throw coordinationError }
         guard let outcome else {
@@ -172,9 +249,10 @@ final class SessionTransferBridge: NSObject, UIDocumentPickerDelegate {
   }
 
   private func presentShare(_ url: URL, format: String, result: @escaping FlutterResult) {
+    let temporary = format == "original" ? url.deletingLastPathComponent() : url
     guard let presenter = topPresenter() else {
       busy = false
-      try? FileManager.default.removeItem(at: url)
+      try? FileManager.default.removeItem(at: temporary)
       result(
         error(SessionImportError(NativeStrings.text("native_could_not_open_system_sharing_195"))))
       return
@@ -190,7 +268,7 @@ final class SessionTransferBridge: NSObject, UIDocumentPickerDelegate {
     }
     // Keep the generated file alive until the receiving activity finishes.
     share.completionWithItemsHandler = { _, _, _, error in
-      try? FileManager.default.removeItem(at: url)
+      try? FileManager.default.removeItem(at: temporary)
       self.busy = false
       if let error { result(self.error(error)) } else { result(nil) }
     }
@@ -204,7 +282,9 @@ final class SessionTransferBridge: NSObject, UIDocumentPickerDelegate {
     return controller
   }
   private func error(_ error: Error) -> FlutterError {
-    FlutterError(code: "SessionTransferError", message: error.localizedDescription, details: nil)
+    FlutterError(
+      code: (error as? AudioFileImport.Failure)?.rawValue ?? "SessionTransferError",
+      message: error.localizedDescription, details: nil)
   }
 }
 

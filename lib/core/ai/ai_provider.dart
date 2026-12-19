@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:momentai/l10n/app_localization.dart';
 
 import 'ai_models.dart';
+import 'ai_presets.dart';
 import 'ai_request.dart';
 
 class AiCancellation {
@@ -81,6 +82,41 @@ class RoutingAiProvider implements AiProvider {
   };
 }
 
+/// Re-checks the same policy for existing connections and draft connection tests.
+class PolicyCheckedAiProvider implements AiProvider {
+  PolicyCheckedAiProvider(this.delegate, this.policy);
+  final AiProvider delegate;
+  final AiRegionPolicy policy;
+  void check(AiConfiguration config) =>
+      policy.check(config.presetId, config.baseUrl);
+  @override
+  Stream<AiStreamEvent> generate(
+    AiCredentials credentials,
+    List<AiMessage> messages,
+    AiCancellation cancellation,
+  ) {
+    try {
+      cancellation.check();
+      check(credentials.configuration);
+      return delegate.generate(credentials, messages, cancellation);
+    } catch (error, stack) {
+      return Stream.error(error, stack);
+    }
+  }
+}
+
+Map<String, String> aiAuthHeaders(String presetId, AiApiKind kind, String key) {
+  if (kind == AiApiKind.anthropic) {
+    return {
+      'anthropic-version': '2023-06-01',
+      if (key.isNotEmpty) 'x-api-key': key,
+    };
+  }
+  if (key.isEmpty) return {};
+  if (presetId == 'mimo') return {'api-key': key};
+  return {HttpHeaders.authorizationHeader: 'Bearer $key'};
+}
+
 class AiHttpResponse {
   const AiHttpResponse(this.status, this.contentType, this.body);
   final int status;
@@ -107,6 +143,7 @@ class IoAiHttpTransport implements AiHttpTransport {
     Map<String, String> headers,
     String body,
   ) async {
+    if (uri.scheme == 'http') _client.findProxy = (_) => 'DIRECT';
     final request = await _client.postUrl(uri);
     // Never forward user credentials through a redirect, including same-host redirects.
     request.followRedirects = false;
@@ -122,6 +159,59 @@ class IoAiHttpTransport implements AiHttpTransport {
 
   @override
   void close() => _client.close(force: true);
+}
+
+/// Interpret only an explicit service response. Never surface the raw error body.
+Future<AiFailure> aiHttpFailure(
+  int status,
+  Stream<List<int>> body, {
+  String? fallback,
+}) async {
+  if (status == 400 || status == 403 || status == 451) {
+    try {
+      final bytes = <int>[];
+      await for (final chunk in body.timeout(const Duration(seconds: 2))) {
+        if (bytes.length + chunk.length > 8192) break;
+        bytes.addAll(chunk);
+      }
+      final json = jsonDecode(utf8.decode(bytes));
+      final error = json is Map ? json['error'] : null;
+      if (error is Map && _explicitRegionDenial(error)) {
+        return AiFailure(l10n.serviceReportedRegionUnavailable);
+      }
+    } on Exception {
+      // An empty, incomplete or non-JSON error still has a usable HTTP status.
+    }
+  }
+  final message = switch (status) {
+    401 => l10n.theApiKeyIsInvalidOrExpired,
+    403 => l10n.accessWasDeniedCheckAccountPermissionsAnd,
+    404 => fallback ?? l10n.theEndpointOrModelWasNotFound,
+    429 => l10n.rateLimitOrQuotaReachedTryAgain,
+    >= 300 && < 400 => l10n.theEndpointRequestedARedirectTheApi,
+    _ =>
+      fallback ??
+          l10n.modelRequestFailedHttpCheckTheEndpoint(status.toString()),
+  };
+  return AiFailure(message);
+}
+
+bool _explicitRegionDenial(Map<dynamic, dynamic> error) {
+  const codes = {
+    'unsupported_country_region_territory',
+    'country_not_supported',
+    'location_not_supported',
+    'region_not_supported',
+  };
+  bool known(Object? code) =>
+      code is String && codes.contains(code.toLowerCase());
+  if (known(error['code']) || known(error['type'])) return true;
+  final details = error['details'];
+  if (details is List &&
+      details.whereType<Map>().any((d) => known(d['reason']))) {
+    return true;
+  }
+  return error['message'] == 'User location is not supported for the API use.';
 }
 
 class ChatCompletionsAiProvider implements AiProvider {
@@ -154,7 +244,11 @@ class ChatCompletionsAiProvider implements AiProvider {
           .post(
             config.endpoint,
             {
-              HttpHeaders.authorizationHeader: 'Bearer ${credentials.apiKey}',
+              ...aiAuthHeaders(
+                config.presetId,
+                config.apiKind,
+                credentials.apiKey,
+              ),
               HttpHeaders.contentTypeHeader: 'application/json; charset=utf-8',
               HttpHeaders.acceptHeader: 'text/event-stream',
             },
@@ -171,7 +265,7 @@ class ChatCompletionsAiProvider implements AiProvider {
           .timeout(idleTimeout);
       cancellation.check();
       if (response.status != 200) {
-        throw AiFailure(_statusMessage(response.status));
+        throw await aiHttpFailure(response.status, response.body);
       }
       if (response.contentType != 'text/event-stream') {
         throw AiFailure(l10n.theServiceDidNotReturnSseCheck);
@@ -304,15 +398,6 @@ class ChatCompletionsAiProvider implements AiProvider {
       transport.close();
     }
   }
-
-  String _statusMessage(int status) => switch (status) {
-    401 => l10n.theApiKeyIsInvalidOrExpired,
-    403 => l10n.accessWasDeniedCheckAccountPermissionsAnd,
-    404 => l10n.theEndpointOrModelWasNotFound,
-    429 => l10n.rateLimitOrQuotaReachedTryAgain,
-    >= 300 && < 400 => l10n.theEndpointRequestedARedirectTheApi,
-    _ => l10n.modelRequestFailedHttpCheckTheEndpoint((status).toString()),
-  };
 }
 
 class AnthropicMessagesAiProvider implements AiProvider {
@@ -350,8 +435,11 @@ class AnthropicMessagesAiProvider implements AiProvider {
           .post(
             config.endpoint,
             {
-              'x-api-key': credentials.apiKey,
-              'anthropic-version': '2023-06-01',
+              ...aiAuthHeaders(
+                config.presetId,
+                config.apiKind,
+                credentials.apiKey,
+              ),
               HttpHeaders.contentTypeHeader: 'application/json; charset=utf-8',
               HttpHeaders.acceptHeader: 'text/event-stream',
             },
@@ -369,7 +457,7 @@ class AnthropicMessagesAiProvider implements AiProvider {
           .timeout(idleTimeout);
       cancellation.check();
       if (response.status != 200) {
-        throw AiFailure(_statusMessage(response.status));
+        throw await aiHttpFailure(response.status, response.body);
       }
       if (response.contentType != 'text/event-stream') {
         throw AiFailure(l10n.theServiceDidNotReturnSseCheck176);
@@ -379,8 +467,16 @@ class AnthropicMessagesAiProvider implements AiProvider {
       var bytesReceived = 0;
       var lineLength = 0;
       var eventBytes = 0;
-      var inputTokens = 0;
-      var outputTokens = 0;
+      int? inputTokens;
+      int? outputTokens;
+      int? reportedTotal() {
+        final input = inputTokens, output = outputTokens;
+        if (input == null || output == null || input < 0 || output < 0) {
+          return null;
+        }
+        return input + output;
+      }
+
       var sawStop = false;
       String? stopReason;
       final dataLines = <String>[];
@@ -431,8 +527,18 @@ class AnthropicMessagesAiProvider implements AiProvider {
         if (type == 'message_start') {
           final message = map['message'];
           final usage = message is Map ? message['usage'] : null;
-          if (usage is Map && usage['input_tokens'] is int) {
-            inputTokens = usage['input_tokens'] as int;
+          if (usage is Map) {
+            final input = usage['input_tokens'];
+            final read = usage['cache_read_input_tokens'] ?? 0;
+            final created = usage['cache_creation_input_tokens'] ?? 0;
+            if (input is int &&
+                read is int &&
+                created is int &&
+                input >= 0 &&
+                read >= 0 &&
+                created >= 0) {
+              inputTokens = input + read + created;
+            }
           }
           continue;
         }
@@ -464,7 +570,7 @@ class AnthropicMessagesAiProvider implements AiProvider {
           final usage = map['usage'];
           if (usage is Map && usage['output_tokens'] is int) {
             outputTokens = usage['output_tokens'] as int;
-            yield AiStreamEvent(totalTokens: inputTokens + outputTokens);
+            yield AiStreamEvent(totalTokens: reportedTotal());
           }
           continue;
         }
@@ -484,10 +590,7 @@ class AnthropicMessagesAiProvider implements AiProvider {
           !['end_turn', 'stop_sequence'].contains(stopReason)) {
         throw AiFailure(l10n.theResponseWasEmptyOrEndedEarly);
       }
-      yield AiStreamEvent(
-        totalTokens: inputTokens + outputTokens,
-        finished: true,
-      );
+      yield AiStreamEvent(totalTokens: reportedTotal(), finished: true);
     } on AiFailure {
       rethrow;
     } catch (_) {
@@ -502,13 +605,4 @@ class AnthropicMessagesAiProvider implements AiProvider {
       transport.close();
     }
   }
-
-  String _statusMessage(int status) => switch (status) {
-    401 => l10n.theApiKeyIsInvalidOrExpired,
-    403 => l10n.accessWasDeniedCheckAccountPermissionsAnd,
-    404 => l10n.theEndpointOrModelWasNotFound,
-    429 => l10n.rateLimitOrQuotaReachedTryAgain,
-    >= 300 && < 400 => l10n.theEndpointRequestedARedirectTheApi,
-    _ => l10n.modelRequestFailedHttpCheckTheEndpoint((status).toString()),
-  };
 }

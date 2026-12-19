@@ -3,7 +3,7 @@ import 'package:momentai/l10n/app_localization.dart';
 
 import '../../domain/session/session_summary.dart';
 
-enum SessionShareFormat { text, markdown, audio }
+enum SessionShareFormat { text, markdown, audio, original }
 
 class SessionImportPreview {
   const SessionImportPreview({
@@ -46,6 +46,10 @@ class SessionImportPreview {
 }
 
 abstract interface class SessionTransferGateway {
+  Future<void> sharePlainText(
+    String text, {
+    List<String> sessionIds = const [],
+  });
   Future<void> shareSession(
     String sessionId,
     SessionShareFormat format, {
@@ -60,6 +64,15 @@ abstract interface class SessionTransferGateway {
 class NativeSessionTransferGateway implements SessionTransferGateway {
   const NativeSessionTransferGateway();
   static const _channel = MethodChannel('org.hohu.momentai.product/transfer');
+
+  @override
+  Future<void> sharePlainText(
+    String text, {
+    List<String> sessionIds = const [],
+  }) => _channel.invokeMethod<void>('sharePlainText', {
+    'text': text,
+    if (sessionIds.isNotEmpty) 'sessionIds': sessionIds,
+  });
 
   @override
   Future<void> shareSession(

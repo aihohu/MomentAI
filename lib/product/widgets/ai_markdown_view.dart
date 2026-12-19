@@ -23,33 +23,31 @@ class AiMarkdownView extends StatelessWidget {
       selectable: true,
       softLineBreak: true,
       styleSheet: MarkdownStyleSheet.fromTheme(theme).copyWith(
-        p: (compact ? theme.textTheme.bodyMedium : theme.textTheme.bodyLarge)
-            ?.copyWith(
-              height: compact ? 1.6 : 1.65,
-              color: compact ? ProductColors.mutedInk : ProductColors.ink,
-            ),
-        h1: theme.textTheme.headlineSmall?.copyWith(
-          fontWeight: FontWeight.w800,
+        p: compact
+            ? theme.textTheme.bodyMedium?.copyWith(height: 1.65)
+            : context.productReadingBody,
+        h1: theme.textTheme.titleLarge,
+        h2: context.productSectionTitle,
+        h3: theme.textTheme.titleMedium,
+        a: context.productReadingBody.copyWith(
+          color: context.productColors.secondary,
+          decoration: TextDecoration.underline,
         ),
-        h2: theme.textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w800),
-        h3: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w800),
-        listBullet: theme.textTheme.bodyMedium?.copyWith(
-          color: ProductColors.forest,
-        ),
+        listBullet: theme.textTheme.bodyMedium,
         listIndent: compact ? 20 : 24,
         listBulletPadding: const EdgeInsets.only(right: 7),
         code: theme.textTheme.bodyMedium?.copyWith(
           fontFamily: 'monospace',
-          color: ProductColors.ink,
+          color: context.productColors.onSurface,
         ),
         codeblockDecoration: BoxDecoration(
-          color: ProductColors.line.withValues(alpha: 0.35),
+          color: context.productColors.surfaceContainerLow,
           borderRadius: BorderRadius.circular(12),
         ),
         blockquoteDecoration: BoxDecoration(
-          color: ProductColors.forestSoft,
-          border: const Border(
-            left: BorderSide(color: ProductColors.forest, width: 3),
+          color: context.productColors.surfaceContainerLow,
+          border: Border(
+            left: BorderSide(color: context.productColors.outline, width: 2),
           ),
           borderRadius: BorderRadius.circular(6),
         ),
@@ -57,7 +55,7 @@ class AiMarkdownView extends StatelessWidget {
       imageBuilder: (_, _, alt) => Container(
         padding: const EdgeInsets.all(12),
         decoration: BoxDecoration(
-          color: ProductColors.line.withValues(alpha: 0.35),
+          color: context.productColors.surfaceContainerLow,
           borderRadius: BorderRadius.circular(10),
         ),
         child: Text(

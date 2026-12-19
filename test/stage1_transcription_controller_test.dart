@@ -2,9 +2,11 @@ import 'dart:async';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:momentai/core/asr/full_text_refinement_service.dart';
+import 'package:momentai/core/asr/post_transcription.dart';
 import 'package:momentai/core/asr/sherpa_onnx_transcription_provider.dart';
 import 'package:momentai/core/asr/stage1_transcription_controller.dart';
 import 'package:momentai/core/asr/transcription_provider.dart';
+import 'package:momentai/core/models/local_model_runtime.dart';
 import 'package:momentai/core/session/session_experience_gateway.dart';
 import 'package:momentai/domain/audio/committed_audio_chunk.dart';
 import 'package:momentai/domain/audio/playback_snapshot.dart';
@@ -14,6 +16,150 @@ import 'package:momentai/domain/transcript/transcript_segment.dart';
 import 'package:momentai/poc/poc_bridge.dart';
 
 void main() {
+  test(
+    'an unavailable model does not pin the failed provider initialization',
+    () async {
+      final files = _UnavailableRealtimeFiles();
+      final provider = SherpaOnnxTranscriptionProvider(modelResolver: files);
+      addTearDown(provider.dispose);
+      final first = provider.initialize();
+      expect(identical(first, provider.initialize()), isTrue);
+      await expectLater(first, throwsStateError);
+      await expectLater(provider.initialize(), throwsStateError);
+      expect(files.reads, 2);
+    },
+  );
+
+  test(
+    'one audio-only capture bypasses live, automatic post-processing and recovery catch-up',
+    () async {
+      final bridge = _ControllerBridge();
+      final provider = _ControllerProvider();
+      final refinement = _SlowRefinement();
+      final controller = Stage1TranscriptionController(
+        bridge: bridge,
+        provider: provider,
+        fullTextRefinementService: refinement,
+        shouldWarmUpRealtime: () async => false,
+      );
+      await controller.initialize();
+      for (final state in ['recording', 'paused', 'recording', 'completed']) {
+        bridge.emit(
+          _snapshot(state: state, recordingOnly: true, chunk: _chunk(0)),
+        );
+      }
+      await controller.drainRuntimeEvents();
+      expect(controller.activeSessionId, isNull);
+      expect(provider.initializeCount, 0);
+      expect(provider.startCount, 0);
+      expect(provider.endCount, 0);
+      expect(provider.liveStarts, isEmpty);
+      expect(controller.hasPendingRefinements, isFalse);
+      bridge.timelineItems.add(
+        TimelineItem.fromMap({
+          'kind': 'event',
+          'type': 'session_started',
+          'payload': {'recordingOnly': true},
+        }),
+      );
+      final outcome = await controller.recoverSessionTranscription(
+        sessionId: 'session_stage1',
+        directory: '/tmp/stage1',
+      );
+      expect(outcome.recordingOnly, isTrue);
+      expect(provider.catchUpChunks, isEmpty);
+      expect(provider.startCount, 0);
+      expect(controller.hasPendingRefinements, isFalse);
+      bridge.emit(_snapshot(state: 'recording', sessionId: 'next'));
+      await controller.drainRuntimeEvents();
+      expect(provider.startCount, 1);
+      controller.dispose();
+      await bridge.close();
+    },
+  );
+
+  test(
+    'saved Bailian final sentences bypass automatic local refinement',
+    () async {
+      final bridge = _ControllerBridge()
+        ..timelineItems.add(
+          TimelineItem.fromMap({
+            'kind': 'transcript',
+            'segmentId': 's1',
+            'source': 'bailian',
+            'isFinal': true,
+            'text': '终稿。',
+            'sampleOffset': 0,
+            'endSample': 15000,
+          }),
+        );
+      final refinement = _SlowRefinement();
+      final controller = Stage1TranscriptionController(
+        bridge: bridge,
+        provider: _ControllerProvider(),
+        fullTextRefinementService: refinement,
+      );
+      await controller.initialize();
+      bridge.emit(_snapshot(state: 'recording', cloud: true));
+      bridge.emit(_snapshot(state: 'completed', cloud: true));
+      await controller.drainRuntimeEvents();
+      expect(controller.timeline.single.text, '终稿。');
+      expect(controller.hasPendingRefinements, isFalse);
+      expect(refinement.requests, isEmpty);
+      expect(bridge.requestedAfterSamples, isEmpty);
+      controller.dispose();
+      await bridge.close();
+    },
+  );
+
+  test(
+    'switching cloud to local mid-chunk begins at the exact sample and survives pause',
+    () async {
+      final bridge = _ControllerBridge();
+      final provider = _ControllerProvider();
+      final controller = Stage1TranscriptionController(
+        bridge: bridge,
+        provider: provider,
+      );
+      await controller.initialize();
+      bridge.emit(_snapshot(state: 'recording', cloud: true));
+      bridge.emit(_snapshot(state: 'recording', cloud: true, chunk: _chunk(0)));
+      bridge.emit(
+        _snapshot(
+          state: 'recording',
+          cloud: true,
+          localFrom: 22000,
+          event: 'cloud_audio_stopped',
+        ),
+      );
+      bridge.emit(
+        _snapshot(
+          state: 'recording',
+          cloud: true,
+          localFrom: 22000,
+          chunk: _chunk(1),
+        ),
+      );
+      bridge.emit(_snapshot(state: 'paused', cloud: true, localFrom: 22000));
+      bridge.emit(
+        _snapshot(
+          state: 'recording',
+          cloud: true,
+          localFrom: 22000,
+          chunk: _chunk(2),
+        ),
+      );
+      bridge.emit(_snapshot(state: 'completed', cloud: true, localFrom: 22000));
+      await controller.drainRuntimeEvents();
+      expect(provider.liveStarts, [22000]);
+      expect(provider.catchUpChunks.first.startSample, 22000);
+      expect(provider.catchUpChunks.first.fileStartSample, 16000);
+      expect(controller.activeSessionId, isNull);
+      controller.dispose();
+      await bridge.close();
+    },
+  );
+
   test(
     'slow refinement cannot block the next recording and failures do not poison the queue',
     () async {
@@ -122,6 +268,77 @@ void main() {
       await bridge.close();
     },
   );
+
+  for (final fail in [false, true]) {
+    test('gap repair commits a whole event once; cancelled=$fail', () async {
+      final bridge = _ControllerBridge();
+      final service = _SlowRefinement();
+      final controller = Stage1TranscriptionController(
+        bridge: bridge,
+        provider: _ControllerProvider(),
+        fullTextRefinementService: service,
+      );
+      addTearDown(() async {
+        controller.dispose();
+        await bridge.close();
+      });
+      bridge.timelineItems.add(
+        TimelineItem.fromMap({
+          'kind': 'event',
+          'type': 'bailian_transcription_gap',
+          'sampleOffset': 16000,
+          'payload': {'fromSample': 16000, 'toSample': 32000},
+        }),
+      );
+      final run = PostTranscriptionRun.forGap(PostLanguage.en, 16000, 32000);
+      final job = controller.refineSavedSession(
+        sessionId: 'session_stage1',
+        directory: '/tmp/session_stage1',
+        run: run,
+      );
+      while (service.requests.isEmpty) {
+        await Future<void>.delayed(Duration.zero);
+      }
+      if (fail) run.cancel();
+      service.first.complete(
+        RefinedFullTextDocument.fromMap({
+          'sessionId': 'session_stage1',
+          'modelId': senseVoiceFullTextModelId,
+          'segments': [
+            {
+              'startSample': 16000,
+              'endSample': 32000,
+              'text': 'selected interval',
+            },
+          ],
+        }),
+      );
+      if (fail) {
+        await expectLater(job, throwsA(isA<PostTranscriptionCancelled>()));
+        expect(bridge.persistedEventTypes, isEmpty);
+        expect(controller.textRevision('session_stage1'), 0);
+      } else {
+        await job;
+        await controller.refineSavedSession(
+          sessionId: 'session_stage1',
+          directory: '/tmp/session_stage1',
+          run: PostTranscriptionRun.forGap(PostLanguage.en, 16000, 32000),
+        );
+        expect(bridge.persistedEventTypes, [
+          'bailian_transcription_gap_filled',
+        ]);
+        expect(controller.textRevision('session_stage1'), 1);
+        expect(service.requests, hasLength(1));
+        expect(bridge.timelineItems.last.payload['segments'], [
+          {
+            'startSample': 16000,
+            'endSample': 32000,
+            'text': 'selected interval',
+          },
+        ]);
+      }
+    });
+  }
 
   test(
     'manual refinement uses saved sources without live ASR and blocks duplicate requests',
@@ -292,6 +509,57 @@ void main() {
       await bridge.close();
     },
   );
+
+  for (final failedStart in [24000, 32000, 40000]) {
+    test(
+      'recovery resumes from first failed write at $failedStart on restart',
+      () async {
+        final bridge = _ControllerBridge()
+          ..failCommitOnceAt = failedStart
+          ..timelineItems.add(
+            TimelineItem.fromMap({
+              'kind': 'transcript',
+              'sampleOffset': 0,
+              'endSample': 24000,
+              'text': 'original',
+            }),
+          );
+        addTearDown(bridge.close);
+        Future<RecoveryTranscriptionResult> recover() async {
+          final controller = Stage1TranscriptionController(
+            bridge: bridge,
+            provider: _MultiSegmentRecovery(),
+          );
+          try {
+            return await controller.recoverSessionTranscription(
+              sessionId: 'session_stage1',
+              directory: '/tmp/session_stage1',
+            );
+          } finally {
+            controller.dispose();
+          }
+        }
+
+        await expectLater(recover(), throwsStateError);
+        expect(bridge.persistedEventTypes, ['asr_recovery_catchup_started']);
+        expect(
+          bridge.timelineItems.where((row) => row.isTranscript).last.endSample,
+          failedStart,
+        );
+        final second = await recover();
+        expect(second.fromSample, failedStart);
+        expect(second.toSample, 48000);
+        expect((await recover()).didCatchUp, isFalse);
+        expect(
+          bridge.timelineItems
+              .where((row) => row.isTranscript)
+              .map((row) => row.sampleOffset),
+          [0, 24000, 32000, 40000],
+        );
+        expect(bridge.requestedAfterSamples, [24000, failedStart, 48000]);
+      },
+    );
+  }
 
   test('recovered Session catch-up is exact and durably idempotent', () async {
     final bridge = _ControllerBridge()
@@ -604,7 +872,14 @@ PoCSnapshot _snapshot({
   String sessionId = 'session_stage1',
   String? event,
   CommittedAudioChunk? chunk,
+  bool cloud = false,
+  bool recordingOnly = false,
+  int? localFrom,
 }) => PoCSnapshot(
+  bailianRealtime: cloud,
+  recordingOnly: recordingOnly,
+  cloudStoppedAtSample: localFrom,
+  localFromSample: localFrom,
   state: state,
   capturedMs: chunk?.endSample == null ? 0 : chunk!.endSample ~/ 16,
   committedMs: chunk?.endSample == null ? 0 : chunk!.endSample ~/ 16,
@@ -631,7 +906,20 @@ CommittedAudioChunk _chunk(int index) => CommittedAudioChunk(
   sampleRate: 16000,
 );
 
+class _UnavailableRealtimeFiles extends Fake
+    implements LocalModelRuntimeResolver {
+  int reads = 0;
+  @override
+  Future<RealtimeModelFiles> activeRealtimeModelFiles() async {
+    reads++;
+    throw StateError('selected model not installed');
+  }
+}
+
 class _ControllerBridge implements PoCBridge {
+  @override
+  Future<void> setPlaybackSpeed(double speed) async {}
+
   @override
   Future<PlaybackSoundSettings> getPlaybackSound() async =>
       const PlaybackSoundSettings();
@@ -646,6 +934,7 @@ class _ControllerBridge implements PoCBridge {
   final persistedEventTypes = <String>[];
   final timelineItems = <TimelineItem>[];
   var timelineFailuresRemaining = 0;
+  int? failCommitOnceAt;
   var timelineCallCount = 0;
 
   void emit(PoCSnapshot snapshot) => _events.add(snapshot);
@@ -673,6 +962,11 @@ class _ControllerBridge implements PoCBridge {
 
   @override
   Future<void> commitTranscriptSegment(TranscriptSegment segment) async {
+    if (failCommitOnceAt == segment.startSample) {
+      failCommitOnceAt = null;
+      await Future<void>.delayed(Duration.zero);
+      throw StateError('Simulated write failure');
+    }
     timelineItems.add(
       TimelineItem.fromMap({
         'kind': 'transcript',
@@ -745,6 +1039,9 @@ class _ControllerBridge implements PoCBridge {
     required int sampleOffset,
     required String anchorId,
     required String anchorType,
+    double speed = 1,
+    int? endSample,
+    bool playImmediately = true,
   }) async => PlaybackSnapshot.idle();
 
   @override
@@ -791,8 +1088,11 @@ class _ControllerBridge implements PoCBridge {
   Future<PoCSnapshot> snapshot() async => PoCSnapshot.idle();
 
   @override
-  Future<PoCSnapshot> start({String title = 'Stage 1 Capture Alpha'}) async =>
-      PoCSnapshot.idle();
+  Future<PoCSnapshot> start({
+    String title = 'Stage 1 Capture Alpha',
+    bool bailianRealtime = false,
+    bool recordingOnly = false,
+  }) async => PoCSnapshot.idle();
 
   @override
   Future<PoCSnapshot> stop() async => PoCSnapshot.idle();
@@ -819,6 +1119,7 @@ class _ControllerProvider implements TranscriptionProvider {
   final _segments = StreamController<TranscriptSegment>.broadcast();
   final _states = StreamController<TranscriptionWorkerState>.broadcast();
   final liveChunkIndexes = <int>[];
+  final liveStarts = <int>[];
   final catchUpChunkIndexes = <int>[];
   final catchUpChunks = <CommittedAudioChunk>[];
   final _initializationGate = Completer<void>();
@@ -854,6 +1155,7 @@ class _ControllerProvider implements TranscriptionProvider {
   @override
   EnqueueResult tryEnqueue(CommittedAudioChunk chunk) {
     liveChunkIndexes.add(chunk.index);
+    liveStarts.add(chunk.startSample);
     return chunk.index == 1 ? EnqueueResult.queueFull : EnqueueResult.accepted;
   }
 
@@ -1023,4 +1325,34 @@ class _SlowRefinement implements FullTextRefinementService {
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+class _MultiSegmentRecovery extends _ControllerProvider {
+  @override
+  Future<void> transcribeCommittedChunks(
+    List<CommittedAudioChunk> chunks,
+  ) async {
+    final context = _context!;
+    for (
+      var start = chunks.first.startSample;
+      start < chunks.last.endSample;
+      start += 8000
+    ) {
+      _segments.add(
+        TranscriptSegment(
+          segmentId: 'recovery_$start',
+          sessionId: context.sessionId,
+          directory: context.directory,
+          startSample: start,
+          endSample: start + 8000,
+          text: 'segment $start',
+          rawText: 'segment $start',
+          language: 'en',
+          source: 'sherpa_onnx',
+          modelId: 'test-model',
+          isFinal: true,
+        ),
+      );
+    }
+  }
 }

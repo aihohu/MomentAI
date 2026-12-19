@@ -544,8 +544,13 @@ class PlatformLocalModelStorageProbe implements LocalModelStorageProbe {
   static const _channel = MethodChannel('momentai/model_center');
 
   @override
-  Future<void> prepareStorage(String path) =>
-      _channel.invokeMethod<void>('prepareModelStorage', {'path': path});
+  Future<void> prepareStorage(
+    String path, {
+    bool verifyBackupExclusion = false,
+  }) => _channel.invokeMethod<void>('prepareModelStorage', {
+    'path': path,
+    if (verifyBackupExclusion) 'verifyBackupExclusion': true,
+  });
 
   @override
   Future<int?> availableBytes(String path) async {
@@ -592,6 +597,8 @@ class LocalModelManager extends ChangeNotifier
   final Map<String, LocalModelInstallState> _states = {};
   final Map<String, LocalModelCancellation> _cancellations = {};
 
+  final _verifiedRealtimeFiles = <String, List<(DateTime, DateTime)>>{};
+  Future<LocalModelInstallState?>? _realtimePreflight;
   Future<void>? _initialization;
   Future<void>? _refinementSuggestionPersistence;
   Directory? _root;
@@ -616,7 +623,8 @@ class LocalModelManager extends ChangeNotifier
     globalMessage: _globalMessage,
   );
 
-  bool get hasOperation => _states.values.any((state) => state.busy);
+  bool get hasOperation =>
+      _realtimePreflight != null || _states.values.any((state) => state.busy);
 
   void attachRuntimeSwitcher(RealtimeModelRuntimeSwitcher switcher) {
     _runtimeSwitcher = switcher;
@@ -652,7 +660,20 @@ class LocalModelManager extends ChangeNotifier
     await _cleanStaging(root);
     for (final manifest in catalog) {
       if (manifest.bundled) {
-        await _ensureBundledModel(root, manifest);
+        try {
+          await _ensureBundledModel(root, manifest);
+          _states[manifest.id] = LocalModelInstallState(
+            manifest: manifest,
+            phase: LocalModelInstallPhase.bundled,
+            downloadedBytes: manifest.installedByteCount,
+          );
+        } catch (error) {
+          _states[manifest.id] = LocalModelInstallState(
+            manifest: manifest,
+            phase: LocalModelInstallPhase.failed,
+            message: _message(error),
+          );
+        }
       } else {
         final installed = await _hasValidInstallMarker(root, manifest);
         var partialBytes = await _downloadedBytes(root, manifest);
@@ -683,6 +704,10 @@ class LocalModelManager extends ChangeNotifier
         _manifest(lightweightRealtimeModelId),
       );
     }
+    final selected = _manifest(_activeRealtimeModelId);
+    if (_states[selected.id]?.installed == true) {
+      await _checkSelectedRealtimeModel(selected);
+    }
     _refreshActivePhases();
     _initialized = true;
     notifyListeners();
@@ -698,14 +723,10 @@ class LocalModelManager extends ChangeNotifier
 
   Future<void> _ensureBundledModel(
     Directory root,
-    LocalModelManifest manifest,
-  ) async {
-    if (await _hasValidInstallMarker(root, manifest)) {
-      _states[manifest.id] = LocalModelInstallState(
-        manifest: manifest,
-        phase: LocalModelInstallPhase.bundled,
-        downloadedBytes: manifest.installedByteCount,
-      );
+    LocalModelManifest manifest, {
+    bool force = false,
+  }) async {
+    if (!force && await _hasValidInstallMarker(root, manifest)) {
       return;
     }
     final staging = Directory(
@@ -728,11 +749,6 @@ class LocalModelManager extends ChangeNotifier
       await _verifyFilesInDirectory(staging, manifest, fullHash: true);
       await _writeInstallMarker(staging, manifest);
       await _commitInstallation(root, staging, manifest);
-      _states[manifest.id] = LocalModelInstallState(
-        manifest: manifest,
-        phase: LocalModelInstallPhase.bundled,
-        downloadedBytes: manifest.installedByteCount,
-      );
     } catch (_) {
       if (await staging.exists()) await staging.delete(recursive: true);
       rethrow;
@@ -751,17 +767,40 @@ class LocalModelManager extends ChangeNotifier
         l10n.anotherModelOperationIsInProgress,
       );
     }
-    if (await _hasValidInstallMarker(_root!, manifest)) {
+    final previous = _states[modelId]!;
+    // Reserve the install before filesystem checks so two repairs cannot share a temporary file.
+    _setState(modelId, LocalModelInstallPhase.verifying, clearMessage: true);
+    final int existing;
+    try {
+      if (previous.installed) {
+        try {
+          await _verifyInstalledFiles(
+            _root!,
+            manifest,
+            fullHash: true,
+            reuseRealtimeHash: true,
+          );
+          _setState(
+            modelId,
+            LocalModelInstallPhase.installed,
+            downloadedBytes: manifest.downloadByteCount,
+          );
+          return;
+        } on LocalModelOperationException {
+          // The old copy failed verification. Install a freshly checked replacement below.
+        }
+      }
+      existing = await _downloadedBytes(_root!, manifest);
+      await _ensureStorage(manifest, existing);
+      _ensureResourcesIdle();
+    } catch (error) {
       _setState(
         modelId,
-        LocalModelInstallPhase.installed,
-        downloadedBytes: manifest.downloadByteCount,
+        LocalModelInstallPhase.failed,
+        message: _message(error),
       );
-      return;
+      rethrow;
     }
-
-    final existing = await _downloadedBytes(_root!, manifest);
-    await _ensureStorage(manifest, existing);
     final cancellation = LocalModelCancellation();
     _cancellations[modelId] = cancellation;
     final transferClock = Stopwatch()..start();
@@ -1041,7 +1080,15 @@ class LocalModelManager extends ChangeNotifier
     if (manifest.kind != LocalModelKind.realtime) {
       throw LocalModelOperationException(l10n.aRefinementModelCannotBeUsedFor);
     }
-    if (modelId == _activeRealtimeModelId) return;
+    if (modelId == _activeRealtimeModelId) {
+      final missing = await missingSelectedRealtimeModel();
+      if (missing != null) {
+        throw LocalModelOperationException(
+          l10n.isNotFullyInstalled(manifest.name),
+        );
+      }
+      return;
+    }
     final switcher = _runtimeSwitcher;
     if (switcher == null) {
       throw LocalModelOperationException(
@@ -1057,9 +1104,20 @@ class LocalModelManager extends ChangeNotifier
     // on older phones, and concurrent taps must not race native model lifetimes.
     _setState(modelId, LocalModelInstallPhase.verifying, clearMessage: true);
     try {
-      final candidate = await _realtimeFiles(manifest, fullHash: true);
+      final candidate = await _realtimeFiles(manifest);
       candidateVerified = true;
-      previousFiles = await _realtimeFiles(_manifest(previous), fullHash: true);
+      try {
+        previousFiles = await _realtimeFiles(_manifest(previous));
+      } catch (error) {
+        final state = _states[previous]!;
+        if (state.installed) {
+          _setState(
+            previous,
+            LocalModelInstallPhase.failed,
+            message: _message(error),
+          );
+        }
+      }
       _ensureResourcesIdle();
       _setState(modelId, LocalModelInstallPhase.switching, clearMessage: true);
       await switcher.switchToRealtimeModel(candidate);
@@ -1076,16 +1134,22 @@ class LocalModelManager extends ChangeNotifier
       Object? rollbackError;
       if (runtimeSwitched) {
         try {
-          await switcher.switchToRealtimeModel(previousFiles!);
+          if (previousFiles == null) {
+            await switcher.resetRealtimeModel();
+          } else {
+            await switcher.switchToRealtimeModel(previousFiles);
+          }
         } catch (value) {
           rollbackError = value;
         }
       }
       _activeRealtimeModelId = previous;
       _refreshActivePhases();
-      _globalMessage = rollbackError == null
-          ? l10n.switchFailedStillUsing((_manifest(previous).name).toString())
-          : l10n.theSwitchCouldNotBeSavedAnd;
+      _globalMessage = rollbackError != null
+          ? l10n.theSwitchCouldNotBeSavedAnd
+          : previousFiles == null
+          ? _message(error)
+          : l10n.switchFailedStillUsing((_manifest(previous).name).toString());
       _setState(
         modelId,
         candidateVerified
@@ -1145,22 +1209,60 @@ class LocalModelManager extends ChangeNotifier
     }
   }
 
+  /// Keeps the user's selected model even if its on-disk copy was removed.
+  Future<LocalModelInstallState?> missingSelectedRealtimeModel() async {
+    await initialize();
+    final pending = _realtimePreflight;
+    if (pending != null) return pending;
+    if (hasOperation) {
+      throw LocalModelOperationException(
+        l10n.anotherModelOperationIsInProgress,
+      );
+    }
+    return _realtimePreflight ??= _checkSelectedRealtimeModel(
+      _manifest(_activeRealtimeModelId),
+    ).whenComplete(() => _realtimePreflight = null);
+  }
+
+  Future<LocalModelInstallState?> _checkSelectedRealtimeModel(
+    LocalModelManifest manifest,
+  ) async {
+    try {
+      await _realtimeFiles(manifest);
+    } catch (error) {
+      final state = _states[manifest.id]!;
+      if (state.installed || manifest.bundled) {
+        _setState(
+          manifest.id,
+          LocalModelInstallPhase.failed,
+          message: _message(error),
+        );
+      }
+      return _states[manifest.id];
+    }
+    final state = _states[manifest.id]!;
+    if (!state.installed && !state.busy) {
+      _setState(
+        manifest.id,
+        LocalModelInstallPhase.installed,
+        downloadedBytes: manifest.downloadable
+            ? manifest.downloadByteCount
+            : manifest.installedByteCount,
+        clearMessage: true,
+      );
+    }
+    return null;
+  }
+
   @override
   Future<RealtimeModelFiles> activeRealtimeModelFiles() async {
-    await initialize();
-    var manifest = _manifest(_activeRealtimeModelId);
-    try {
-      return await _realtimeFiles(manifest, fullHash: true);
-    } catch (_) {
-      manifest = _manifest(lightweightRealtimeModelId);
-      final fallback = await _realtimeFiles(manifest, fullHash: true);
-      _activeRealtimeModelId = lightweightRealtimeModelId;
-      await _persistActiveSelection(_root!, manifest);
-      _globalMessage = l10n.thePreviousLiveModelFailedVerificationSwitched;
-      _refreshActivePhases();
-      notifyListeners();
-      return fallback;
+    final missing = await missingSelectedRealtimeModel();
+    if (missing != null) {
+      throw LocalModelOperationException(
+        missing.message ?? l10n.isNotFullyInstalled(missing.manifest.name),
+      );
     }
+    return _realtimeFiles(_manifest(_activeRealtimeModelId));
   }
 
   @override
@@ -1207,19 +1309,34 @@ class LocalModelManager extends ChangeNotifier
     }
   }
 
-  Future<RealtimeModelFiles> _realtimeFiles(
-    LocalModelManifest manifest, {
-    required bool fullHash,
-  }) async {
-    final paths = await _installedPaths(manifest, fullHash: fullHash);
+  Future<RealtimeModelFiles> _realtimeFiles(LocalModelManifest manifest) async {
+    late final Map<String, String> paths;
+    try {
+      paths = await _installedPaths(
+        manifest,
+        fullHash: true,
+        reuseRealtimeHash: true,
+      );
+    } catch (_) {
+      if (!manifest.bundled) rethrow;
+      await _ensureBundledModel(_root!, manifest, force: true);
+      // Staged files were hashed before the atomic replacement.
+      paths = await _installedPaths(manifest, fullHash: false);
+    }
     return RealtimeModelFiles(modelId: manifest.id, paths: paths);
   }
 
   Future<Map<String, String>> _installedPaths(
     LocalModelManifest manifest, {
     required bool fullHash,
+    bool reuseRealtimeHash = false,
   }) async {
-    await _verifyInstalledFiles(_root!, manifest, fullHash: fullHash);
+    await _verifyInstalledFiles(
+      _root!,
+      manifest,
+      fullHash: fullHash,
+      reuseRealtimeHash: reuseRealtimeHash,
+    );
     final directory = _installationDirectory(_root!, manifest);
     return {
       for (final file in manifest.files)
@@ -1332,10 +1449,6 @@ class LocalModelManager extends ChangeNotifier
     final finalDirectory = _installationDirectory(root, manifest);
     await finalDirectory.parent.create(recursive: true);
     if (await finalDirectory.exists()) {
-      if (await _verifyDirectoryMarker(finalDirectory, manifest)) {
-        await staging.delete(recursive: true);
-        return;
-      }
       final quarantine = Directory(
         '${finalDirectory.path}.invalid-${DateTime.now().microsecondsSinceEpoch}',
       );
@@ -1418,6 +1531,7 @@ class LocalModelManager extends ChangeNotifier
     Directory root,
     LocalModelManifest manifest, {
     required bool fullHash,
+    bool reuseRealtimeHash = false,
   }) async {
     final directory = _installationDirectory(root, manifest);
     if (!await _verifyDirectoryMarker(directory, manifest)) {
@@ -1425,7 +1539,24 @@ class LocalModelManager extends ChangeNotifier
         l10n.isNotFullyInstalled((manifest.name).toString()),
       );
     }
-    await _verifyFilesInDirectory(directory, manifest, fullHash: fullHash);
+    if (!fullHash) return; // The marker check also verifies all file sizes.
+    if (manifest.kind == LocalModelKind.realtime) {
+      // Compare the pre-hash stamps so a write during hashing forces a recheck.
+      final stamps = await Future.wait([
+        for (final file in manifest.files)
+          File(
+            '${directory.path}/${file.archivePath}',
+          ).stat().then((s) => (s.modified, s.changed)),
+      ]);
+      if (reuseRealtimeHash &&
+          listEquals(stamps, _verifiedRealtimeFiles[manifest.id])) {
+        return;
+      }
+      await _verifyFilesInDirectory(directory, manifest, fullHash: true);
+      _verifiedRealtimeFiles[manifest.id] = stamps;
+    } else {
+      await _verifyFilesInDirectory(directory, manifest, fullHash: true);
+    }
   }
 
   Future<void> _verifyFilesInDirectory(
@@ -1487,12 +1618,11 @@ class LocalModelManager extends ChangeNotifier
     if (!await pointer.exists()) return false;
     try {
       final decoded = jsonDecode(await pointer.readAsString());
-      if (decoded is! Map) return false;
-      final modelId = decoded['modelId']?.toString();
+      if (decoded is! Map || decoded['schemaVersion'] != 1) return false;
+      final modelId = decoded['modelId'] as String?;
       if (modelId == null) return false;
       final manifest = _manifest(modelId);
-      if (manifest.kind != LocalModelKind.realtime ||
-          !await _hasValidInstallMarker(root, manifest)) {
+      if (manifest.kind != LocalModelKind.realtime) {
         return false;
       }
       _activeRealtimeModelId = modelId;
@@ -1555,7 +1685,7 @@ class LocalModelManager extends ChangeNotifier
     for (final entry in _states.entries.toList()) {
       final state = entry.value;
       if (state.busy || state.phase == LocalModelInstallPhase.failed) continue;
-      if (entry.key == _activeRealtimeModelId) {
+      if (entry.key == _activeRealtimeModelId && state.installed) {
         _states[entry.key] = state.copyWith(
           phase: LocalModelInstallPhase.active,
         );
@@ -1586,7 +1716,11 @@ class LocalModelManager extends ChangeNotifier
           phase: LocalModelInstallPhase.unavailable,
         );
     _states[modelId] = current.copyWith(
-      phase: phase,
+      phase:
+          phase == LocalModelInstallPhase.installed &&
+              modelId == _activeRealtimeModelId
+          ? LocalModelInstallPhase.active
+          : phase,
       downloadedBytes: downloadedBytes,
       resumedFromBytes: resumedFromBytes,
       bytesPerSecond: bytesPerSecond,

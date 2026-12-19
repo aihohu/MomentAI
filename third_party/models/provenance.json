@@ -49,6 +49,12 @@
       "source": "https://www.apache.org/licenses/LICENSE-2.0.txt",
       "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
       "representation": "license or provenance snapshot"
+    },
+    {
+      "file": "Zipformer-bilingual-metadata.json",
+      "source": "https://huggingface.co/csukuangfj/k2fsa-zipformer-bilingual-zh-en-t/blob/e2382758de9a0219b4efe682b95af30b399db3b8/README.md",
+      "sha256": "e11e12b3dd1aa5a82326bd6933a7ae8aae63f1626f7bb17803c5d5a5df38d7c5",
+      "representation": "selected pinned model card metadata and original model attribution"
     }
   ]
 }

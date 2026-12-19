@@ -1,5 +1,6 @@
 {
   "globs": ["*.md", ".github/**/*.md", "docs/**/*.md"],
+  "ignores": ["AGENTS.md", "DESIGN.md"],
   "config": {
     "default": true,
     // Tables and Chinese prose are clearer without an ASCII character limit.

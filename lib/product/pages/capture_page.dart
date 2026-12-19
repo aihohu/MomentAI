@@ -3,13 +3,12 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:momentai/l10n/app_localization.dart';
 
-import '../../domain/timeline/timeline_item.dart';
+import '../../core/asr/bailian_recording.dart';
 import '../../poc/poc_bridge.dart';
 import '../app_coordinator.dart';
 import '../product_formatters.dart';
 import '../product_theme.dart';
 import '../widgets/product_timeline_card.dart';
-import '../widgets/record_content_view.dart';
 
 class ProductCapturePage extends StatefulWidget {
   const ProductCapturePage({
@@ -31,10 +30,11 @@ class _ProductCapturePageState extends State<ProductCapturePage> {
   Timer? _timelineTimer;
   final _captureScrollController = ScrollController();
   var _allowPop = false;
-  var _selectedView = RecordContentView.timeline;
   var _followTimelineTail = true;
   var _userDraggingTimeline = false;
   var _lastTimelineItemCount = 0;
+  var _followRequest = 0;
+  var _lastDraft = '';
   String? _detailNavigationSessionId;
   Object? _detailNavigationError;
 
@@ -117,14 +117,21 @@ class _ProductCapturePageState extends State<ProductCapturePage> {
     final snapshot = coordinator.capture;
     final interrupted = snapshot.state == 'interrupted';
     final paused = snapshot.state == 'paused';
-    final timeline = coordinator.captureTimeline;
-    final transcripts = committedTranscripts(timeline);
-    final showsTimelineItems =
-        _selectedView == RecordContentView.timeline &&
-        coordinator.timelineError == null;
-    _scheduleTimelineTailFollow(timeline.length);
+    final saved = coordinator.captureTimeline;
+    final cloud = snapshot.bailianRealtime ? coordinator.bailian : null;
+    final timeline = (cloud?.liveTimeline(snapshot.sessionId, saved) ?? saved)
+        .where((item) => !item.isRoutineDeviceEvent)
+        .toList(growable: false);
+    final showsTimelineItems = coordinator.timelineError == null;
+    final hasHeader =
+        cloud == null ||
+        paused ||
+        interrupted ||
+        timeline.isEmpty ||
+        !showsTimelineItems;
+    _scheduleTimelineTailFollow(timeline.length, cloud?.partial ?? '');
 
-    return Stack(
+    final content = Stack(
       children: [
         NotificationListener<ScrollNotification>(
           onNotification: _handleCaptureScroll,
@@ -132,83 +139,52 @@ class _ProductCapturePageState extends State<ProductCapturePage> {
             key: const Key('product-capture-page'),
             controller: _captureScrollController,
             padding: const EdgeInsets.fromLTRB(20, 10, 20, 28),
-            itemCount: 1 + (showsTimelineItems ? timeline.length : 0),
+            itemCount:
+                (hasHeader ? 1 : 0) +
+                (showsTimelineItems ? timeline.length : 0),
             itemBuilder: (context, index) {
-              if (index > 0) {
-                final item = timeline[index - 1];
+              if (!hasHeader || index > 0) {
+                final rowIndex = hasHeader ? index - 1 : index;
+                final item = timeline[rowIndex];
                 return ProductTimelineRow(
                   item: item,
-                  isFirst: index == 1,
-                  isLast: index == timeline.length,
-                  inactivePlaybackLabel: l10n.playbackIsAvailableAfterRecording,
+                  isFirst: rowIndex == 0,
+                  isLast: rowIndex == timeline.length - 1,
+                  inactivePlaybackLabel: null,
                   showImagePlaybackAction: false,
                 );
               }
               return Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  _CaptureClock(snapshot: snapshot),
-                  const SizedBox(height: 18),
-                  _RecordingStatusPanel(coordinator: coordinator),
-                  if (interrupted) ...[
-                    const SizedBox(height: 12),
-                    Text(
-                      l10n.youCanAddNotesAfterResuming,
-                      style: TextStyle(
-                        color: ProductColors.amber,
-                        fontWeight: FontWeight.w800,
+                  if (interrupted || paused)
+                    Padding(
+                      padding: const EdgeInsets.only(
+                        bottom: ProductMetrics.inlineGap,
+                      ),
+                      child: Text(
+                        interrupted
+                            ? (snapshot.canResumeAfterInterruption
+                                  ? l10n.recordingWasInterruptedCheckMicrophoneAccessAnd
+                                  : l10n.recordingIsInterruptedWaitingForTheSystem)
+                            : l10n.youCanStillAddPhotosNotesAnd,
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                          color: interrupted
+                              ? context.productColors.tertiary
+                              : context.productColors.onSurfaceVariant,
+                        ),
                       ),
                     ),
-                    const SizedBox(height: 3),
-                    Text(
-                      l10n.photosNotesAndHighlightsCannotBeAdded,
-                      style: TextStyle(
-                        color: ProductColors.amber,
-                        fontSize: 12,
-                        height: 1.4,
-                      ),
-                    ),
-                  ],
-                  if (paused) ...[
-                    const SizedBox(height: 12),
-                    Text(
-                      l10n.theMicrophoneIsStoppedAndTheAudio,
-                      style: TextStyle(
-                        color: ProductColors.forest,
-                        fontWeight: FontWeight.w800,
-                      ),
-                    ),
-                    const SizedBox(height: 3),
-                    Text(
-                      l10n.youCanStillAddPhotosNotesAnd,
-                      style: TextStyle(
-                        color: ProductColors.mutedInk,
-                        fontSize: 12,
-                        height: 1.4,
-                      ),
-                    ),
-                  ],
-                  const SizedBox(height: 22),
-                  RecordContentSwitcher(
-                    groupName: 'capture',
-                    selected: _selectedView,
-                    onChanged: _changeSelectedView,
-                  ),
-                  const SizedBox(height: 18),
-                  if (_selectedView == RecordContentView.timeline)
-                    _LiveTimeline(coordinator: coordinator)
-                  else
-                    _LiveFullText(items: transcripts),
-                  if (showsTimelineItems && timeline.isNotEmpty)
-                    const SizedBox(height: 10),
+                  if (cloud == null)
+                    _RecordingStatusPanel(coordinator: coordinator),
+                  if (timeline.isEmpty || coordinator.timelineError != null)
+                    _LiveTimeline(coordinator: coordinator),
                 ],
               );
             },
           ),
         ),
-        if (_selectedView == RecordContentView.timeline &&
-            timeline.isNotEmpty &&
-            !_followTimelineTail)
+        if (timeline.isNotEmpty && !_followTimelineTail)
           Positioned(
             right: 20,
             bottom: 14,
@@ -221,20 +197,16 @@ class _ProductCapturePageState extends State<ProductCapturePage> {
           ),
       ],
     );
-  }
-
-  void _changeSelectedView(RecordContentView view) {
-    setState(() {
-      _selectedView = view;
-      if (view == RecordContentView.timeline) {
-        _followTimelineTail = true;
-        _lastTimelineItemCount = -1;
-      }
-    });
+    if (cloud == null) return content;
+    return Column(
+      children: [
+        _RecordingStatusPanel(coordinator: coordinator),
+        Expanded(child: content),
+      ],
+    );
   }
 
   bool _handleCaptureScroll(ScrollNotification notification) {
-    if (_selectedView != RecordContentView.timeline) return false;
     if (notification is ScrollStartNotification &&
         notification.dragDetails != null) {
       _userDraggingTimeline = true;
@@ -257,12 +229,12 @@ class _ProductCapturePageState extends State<ProductCapturePage> {
     setState(() => _followTimelineTail = value);
   }
 
-  void _scheduleTimelineTailFollow(int itemCount) {
-    final itemCountChanged = itemCount != _lastTimelineItemCount;
+  void _scheduleTimelineTailFollow(int itemCount, String draft) {
+    final itemCountChanged =
+        itemCount != _lastTimelineItemCount || draft != _lastDraft;
+    _lastDraft = draft;
     _lastTimelineItemCount = itemCount;
-    if (!itemCountChanged ||
-        !_followTimelineTail ||
-        _selectedView != RecordContentView.timeline) {
+    if (!itemCountChanged || !_followTimelineTail) {
       return;
     }
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -280,71 +252,113 @@ class _ProductCapturePageState extends State<ProductCapturePage> {
   }
 
   Future<void> _scrollToTimelineTail() async {
-    if (!_captureScrollController.hasClients) return;
+    if (_userDraggingTimeline || !_captureScrollController.hasClients) return;
+    final request = ++_followRequest;
     final position = _captureScrollController.position;
     final target = position.maxScrollExtent;
     if ((target - position.pixels).abs() <= 1) return;
-    await _captureScrollController.animateTo(
-      target,
-      duration: const Duration(milliseconds: 220),
-      curve: Curves.easeOutCubic,
-    );
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _captureScrollController.jumpTo(target);
+    } else {
+      await _captureScrollController.animateTo(
+        target,
+        duration: const Duration(milliseconds: 220),
+        curve: Curves.easeOutCubic,
+      );
+    }
+    // A long lazily built list estimates its extent from the first screen.
+    // Re-check after layout, but never pull a reader back from an older row.
+    for (var i = 0; i < 3; i++) {
+      await WidgetsBinding.instance.endOfFrame;
+      if (!mounted ||
+          request != _followRequest ||
+          !_followTimelineTail ||
+          _userDraggingTimeline ||
+          !_captureScrollController.hasClients ||
+          position != _captureScrollController.position ||
+          position.extentAfter <= 1) {
+        return;
+      }
+      _captureScrollController.jumpTo(position.maxScrollExtent);
+    }
   }
 
   Widget _endButton() {
     final snapshot = coordinator.capture;
-    final finalizing = snapshot.state == 'finalizing';
-    return OutlinedButton.icon(
+    final busy = coordinator.isBusy || snapshot.state == 'finalizing';
+    final colors = context.productColors;
+    final label = busy ? l10n.finishingSafely464 : l10n.captureEndLabel;
+    final compact =
+        MediaQuery.sizeOf(context).width < 360 ||
+        MediaQuery.textScalerOf(context).scale(16) > 19;
+    return FilledButton.icon(
       key: const Key('end-product-recording'),
-      style: OutlinedButton.styleFrom(
-        backgroundColor: ProductColors.paper,
-        foregroundColor: ProductColors.vermilion,
-        side: const BorderSide(color: ProductColors.vermilion),
+      style: FilledButton.styleFrom(
+        backgroundColor: colors.primary,
+        foregroundColor: colors.onPrimary,
+        shape: const StadiumBorder(),
+        minimumSize: const Size(0, ProductMetrics.rowHeight),
+        padding: const EdgeInsets.symmetric(horizontal: ProductMetrics.itemGap),
       ),
-      onPressed:
-          snapshot.canStop &&
-              !coordinator.isBusy &&
-              !coordinator.isCaptureActionBusy
+      onPressed: snapshot.canStop && !busy && !coordinator.isCaptureActionBusy
           ? _confirmStop
           : null,
-      icon: coordinator.isBusy || finalizing
+      icon: busy
           ? const SizedBox.square(
               dimension: 18,
               child: CircularProgressIndicator(strokeWidth: 2),
             )
-          : const Icon(Icons.stop_circle_outlined),
-      label: Text(finalizing ? l10n.finishingSafely464 : l10n.finishAndSave),
+          : const Icon(Icons.stop_rounded),
+      label: Text(
+        compact
+            ? (busy ? l10n.captureSavingShort : l10n.captureEndShort)
+            : label,
+        semanticsLabel: label,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+      ),
     );
   }
 
   Widget _pauseButton() {
     final snapshot = coordinator.capture;
-    final pausing = snapshot.state == 'pausing';
-    final resuming = snapshot.state == 'resuming';
-    return FilledButton.icon(
+    final waiting = snapshot.state == 'interrupted' && !snapshot.canResume;
+    final label = waiting
+        ? l10n.waitingToResume
+        : snapshot.canResume
+        ? l10n.resumeRecording
+        : l10n.pauseRecording;
+    final busy = coordinator.isCaptureActionBusy || coordinator.isBusy;
+    final shortLabel = waiting
+        ? label
+        : snapshot.canResume
+        ? l10n.captureResumeLabel
+        : l10n.capturePauseLabel;
+    return Tooltip(
       key: const Key('toggle-product-recording-pause'),
-      onPressed:
-          !coordinator.isBusy &&
-              !coordinator.isCaptureActionBusy &&
-              (snapshot.canPause || snapshot.canResume)
-          ? _togglePause
-          : null,
-      icon: pausing || resuming
-          ? const SizedBox.square(
-              dimension: 18,
-              child: CircularProgressIndicator(strokeWidth: 2),
-            )
-          : Icon(snapshot.canResume ? Icons.mic_rounded : Icons.pause_rounded),
-      label: Text(
-        pausing
-            ? l10n.pausing
-            : resuming
-            ? l10n.resuming
-            : snapshot.canResume
-            ? l10n.resumeRecording
-            : snapshot.state == 'interrupted'
-            ? l10n.waitingToResume
-            : l10n.pauseRecording,
+      message: label,
+      excludeFromSemantics: true,
+      child: FilledButton.tonalIcon(
+        style: FilledButton.styleFrom(
+          backgroundColor: context.productColors.surfaceContainer,
+          foregroundColor: context.productColors.onSurface,
+          minimumSize: const Size(0, ProductMetrics.rowHeight),
+          padding: const EdgeInsets.symmetric(
+            horizontal: ProductMetrics.inlineGap,
+          ),
+          shape: const StadiumBorder(),
+        ),
+        onPressed: !busy && (snapshot.canPause || snapshot.canResume)
+            ? _togglePause
+            : null,
+        icon: Icon(
+          waiting
+              ? Icons.hourglass_empty_rounded
+              : snapshot.canResume
+              ? Icons.play_arrow_rounded
+              : Icons.pause_rounded,
+        ),
+        label: Text(shortLabel, semanticsLabel: label),
       ),
     );
   }
@@ -357,16 +371,6 @@ class _ProductCapturePageState extends State<ProductCapturePage> {
       } else {
         await coordinator.pauseRecording();
       }
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            wasPaused
-                ? l10n.recordingResumedFromTheSameAudioPosition
-                : l10n.recordingPausedTheMicrophoneIsStopped,
-          ),
-        ),
-      );
     } catch (_) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -551,11 +555,10 @@ class _ProductCapturePageState extends State<ProductCapturePage> {
   }
 
   Future<void> _openThought() async {
-    final result = await showModalBottomSheet<Map<Object?, Object?>>(
+    final result = await showDialog<Map<Object?, Object?>>(
       context: context,
-      isScrollControlled: true,
-      useSafeArea: true,
-      builder: (_) => _ThoughtSheet(coordinator: coordinator),
+      barrierDismissible: false,
+      builder: (_) => _ThoughtDialog(coordinator: coordinator),
     );
     if (result == null || !mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
@@ -614,7 +617,7 @@ class _ProductCapturePageState extends State<ProductCapturePage> {
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, false),
-            child: Text(l10n.keepRecording),
+            child: Text(l10n.cancel),
           ),
           FilledButton(
             key: const Key('confirm-end-product-recording'),
@@ -651,126 +654,94 @@ class _CaptureAppBarTitle extends StatelessWidget {
       'pausing',
       'resuming',
     }.contains(snapshot.state);
-    return Column(
-      mainAxisAlignment: MainAxisAlignment.center,
-      crossAxisAlignment: CrossAxisAlignment.start,
+    return Row(
       children: [
-        Row(
+        Expanded(
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                interrupted
+                    ? Icons.pause_circle_filled_rounded
+                    : paused || transitioningPause
+                    ? Icons.pause_circle_outline_rounded
+                    : Icons.fiber_manual_record,
+                size: 13,
+                color: interrupted || transitioningPause
+                    ? context.productColors.tertiary
+                    : paused
+                    ? context.productColors.primary
+                    : context.productColors.error,
+              ),
+              const SizedBox(width: 7),
+              Flexible(
+                child: Text(
+                  finalizing
+                      ? l10n.finishingSafely464
+                      : interrupted
+                      ? l10n.recordingInterrupted
+                      : snapshot.state == 'pausing'
+                      ? l10n.pausingSafely
+                      : snapshot.state == 'resuming'
+                      ? l10n.resumingRecording
+                      : paused
+                      ? l10n.recordingPaused
+                      : l10n.recording506,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(width: 8),
+        Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(
-              interrupted
-                  ? Icons.pause_circle_filled_rounded
-                  : paused || transitioningPause
-                  ? Icons.pause_circle_outline_rounded
-                  : Icons.fiber_manual_record,
-              size: 13,
-              color: interrupted || transitioningPause
-                  ? ProductColors.amber
-                  : paused
-                  ? ProductColors.forest
-                  : ProductColors.vermilion,
+            Text(
+              formatDuration(snapshot.capturedMs),
+              key: const Key('product-capture-duration'),
+              style: const TextStyle(
+                fontSize: 16,
+                fontWeight: FontWeight.w600,
+                fontFeatures: [FontFeature.tabularFigures()],
+              ),
             ),
-            const SizedBox(width: 7),
-            Flexible(
-              child: Text(
-                finalizing
-                    ? l10n.finishingSafely464
-                    : interrupted
-                    ? l10n.recordingInterrupted
-                    : snapshot.state == 'pausing'
-                    ? l10n.pausingSafely
-                    : snapshot.state == 'resuming'
-                    ? l10n.resumingRecording
-                    : paused
-                    ? l10n.recordingPaused
-                    : l10n.recording506,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  fontSize: 14,
-                  fontWeight: FontWeight.w800,
+            const SizedBox(height: 2),
+            ExcludeSemantics(
+              child: SizedBox(
+                key: const Key('capture-state-wave'),
+                height: 9,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    for (final height in const [
+                      3.0,
+                      6.0,
+                      9.0,
+                      5.0,
+                      7.0,
+                      4.0,
+                      2.0,
+                    ])
+                      Container(
+                        margin: const EdgeInsets.symmetric(horizontal: 1),
+                        width: 2,
+                        height: snapshot.state == 'recording' ? height : 2,
+                        decoration: BoxDecoration(
+                          color: context.productColors.primary,
+                          borderRadius: BorderRadius.circular(2),
+                        ),
+                      ),
+                  ],
                 ),
               ),
             ),
           ],
-        ),
-        const SizedBox(height: 2),
-        Text(
-          formatDuration(snapshot.capturedMs),
-          style: const TextStyle(
-            fontSize: 16,
-            fontWeight: FontWeight.w600,
-            fontFeatures: [FontFeature.tabularFigures()],
-          ),
-        ),
-      ],
-    );
-  }
-}
-
-class _CaptureClock extends StatelessWidget {
-  const _CaptureClock({required this.snapshot});
-
-  final PoCSnapshot snapshot;
-
-  @override
-  Widget build(BuildContext context) {
-    context.strings; // Rebuild when the application language changes.
-    final interrupted = snapshot.state == 'interrupted';
-    final paused = snapshot.state == 'paused';
-    final finalizing = snapshot.state == 'finalizing';
-    final pausing = snapshot.state == 'pausing';
-    final resuming = snapshot.state == 'resuming';
-    return Column(
-      children: [
-        Icon(
-          interrupted
-              ? Icons.pause_circle_outline_rounded
-              : paused || pausing || resuming
-              ? Icons.pause_circle_outline_rounded
-              : Icons.graphic_eq_rounded,
-          size: 48,
-          color: interrupted || pausing || resuming
-              ? ProductColors.amber
-              : paused
-              ? ProductColors.forest
-              : ProductColors.vermilion,
-        ),
-        const SizedBox(height: 10),
-        Text(
-          formatDuration(snapshot.capturedMs),
-          key: const Key('product-capture-duration'),
-          style: Theme.of(context).textTheme.displayMedium?.copyWith(
-            color: ProductColors.ink,
-            fontWeight: FontWeight.w300,
-            fontFeatures: const [FontFeature.tabularFigures()],
-          ),
-        ),
-        const SizedBox(height: 6),
-        Text(
-          finalizing
-              ? l10n.finishingSafely464
-              : interrupted
-              ? (snapshot.canResumeAfterInterruption
-                    ? l10n.recordingWasInterruptedCheckMicrophoneAccessAnd
-                    : l10n.recordingIsInterruptedWaitingForTheSystem)
-              : pausing
-              ? l10n.savingTheFinalAudioAndStoppingThe
-              : resuming
-              ? l10n.reactivatingTheMicrophone
-              : paused
-              ? l10n.recordingPausedAudioTimeIsNotAdvancing
-              : l10n.recordingContinuesInTheBackgroundAndWith,
-          textAlign: TextAlign.center,
-          style: TextStyle(
-            color: interrupted || pausing || resuming
-                ? ProductColors.amber
-                : paused
-                ? ProductColors.forest
-                : ProductColors.mutedInk,
-            fontWeight: FontWeight.w600,
-          ),
         ),
       ],
     );
@@ -819,7 +790,7 @@ class _CaptureActions extends StatelessWidget {
         Expanded(
           child: _CaptureActionButton(
             buttonKey: const Key('product-capture-bookmark'),
-            icon: Icons.bookmark_add_outlined,
+            icon: Icons.outlined_flag_rounded,
             label: l10n.highlight,
             busy: coordinator.captureAction == 'bookmark',
             onTap: enabled ? onBookmark : null,
@@ -851,14 +822,18 @@ class _CaptureDock extends StatelessWidget {
   Widget build(BuildContext context) {
     context.strings; // Rebuild when the application language changes.
     return Material(
-      color: ProductColors.surface,
+      color: context.productColors.surface,
       surfaceTintColor: Colors.transparent,
-      elevation: 10,
-      shadowColor: Colors.black26,
+      shape: Border(
+        top: BorderSide(
+          color: context.productColors.outlineVariant,
+          width: 0.5,
+        ),
+      ),
       child: SafeArea(
         top: false,
         child: Padding(
-          padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -868,13 +843,29 @@ class _CaptureDock extends StatelessWidget {
                 onThought: onThought,
                 onBookmark: onBookmark,
               ),
-              const SizedBox(height: 10),
-              Row(
-                children: [
-                  Expanded(child: pauseButton),
-                  const SizedBox(width: 10),
-                  Expanded(child: endButton),
-                ],
+              const SizedBox(height: ProductMetrics.gutter),
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 338),
+                child: LayoutBuilder(
+                  builder: (context, constraints) {
+                    final pauseWidth = MediaQuery.textScalerOf(context)
+                        .scale(104)
+                        .clamp(
+                          0.0,
+                          (constraints.maxWidth - ProductMetrics.gutter) / 2,
+                        );
+                    return IntrinsicHeight(
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          SizedBox(width: pauseWidth, child: pauseButton),
+                          const SizedBox(width: ProductMetrics.gutter),
+                          Expanded(child: endButton),
+                        ],
+                      ),
+                    );
+                  },
+                ),
               ),
             ],
           ),
@@ -910,25 +901,20 @@ class _CaptureActionButton extends StatelessWidget {
       child: ExcludeSemantics(
         child: Material(
           key: buttonKey,
-          color: onTap == null
-              ? ProductColors.line.withValues(alpha: 0.35)
-              : ProductColors.surface,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(16),
-            side: const BorderSide(color: ProductColors.line),
-          ),
+          color: Colors.transparent,
           child: InkWell(
             onTap: onTap,
-            borderRadius: BorderRadius.circular(16),
+            borderRadius: BorderRadius.circular(ProductMetrics.controlRadius),
             child: ConstrainedBox(
-              constraints: const BoxConstraints(minHeight: 54),
+              constraints: const BoxConstraints(
+                minHeight: ProductMetrics.touchTarget,
+              ),
               child: Padding(
                 padding: const EdgeInsets.symmetric(
                   vertical: 10,
                   horizontal: 8,
                 ),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
+                child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     if (busy)
@@ -939,19 +925,19 @@ class _CaptureActionButton extends StatelessWidget {
                     else
                       Icon(
                         icon,
-                        size: 21,
+                        size: 20,
                         color: onTap == null
-                            ? ProductColors.mutedInk
-                            : ProductColors.forest,
+                            ? Theme.of(context).disabledColor
+                            : context.productColors.onSurface,
                       ),
-                    const SizedBox(width: 7),
-                    Flexible(
-                      child: Text(
-                        label,
-                        maxLines: 1,
-                        overflow: TextOverflow.fade,
-                        softWrap: false,
-                        style: const TextStyle(fontWeight: FontWeight.w700),
+                    const SizedBox(height: ProductMetrics.compactGap),
+                    Text(
+                      label,
+                      textAlign: TextAlign.center,
+                      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                        color: onTap == null
+                            ? Theme.of(context).disabledColor
+                            : context.productColors.onSurface,
                       ),
                     ),
                   ],
@@ -965,190 +951,151 @@ class _CaptureActionButton extends StatelessWidget {
   }
 }
 
-class _LiveFullText extends StatelessWidget {
-  const _LiveFullText({required this.items});
-
-  final List<TimelineItem> items;
-
-  @override
-  Widget build(BuildContext context) {
-    context.strings; // Rebuild when the application language changes.
-    final visible = items.length <= 20
-        ? items
-        : items.sublist(items.length - 20);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          children: [
-            Expanded(
-              child: Text(
-                l10n.savedTranscript,
-                style: Theme.of(
-                  context,
-                ).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w800),
-              ),
-            ),
-            Text(
-              l10n.segments((items.length).toString()),
-              style: const TextStyle(color: ProductColors.mutedInk),
-            ),
-          ],
-        ),
-        const SizedBox(height: 10),
-        TranscriptFullText(
-          items: visible,
-          emptyMessage: l10n.savedLocalTranscriptionAppearsHerePhotosNotes,
-        ),
-        if (visible.length < items.length) ...[
-          const SizedBox(height: 10),
-          Text(
-            l10n.showingTheLatestSegmentsEarlierTextWill(
-              (visible.length).toString(),
-            ),
-            style: const TextStyle(color: ProductColors.mutedInk, fontSize: 12),
-          ),
-        ],
-      ],
-    );
-  }
-}
-
 class _RecordingStatusPanel extends StatelessWidget {
   const _RecordingStatusPanel({required this.coordinator});
 
   final AppCoordinator coordinator;
 
+  Future<void> _changeRoute(
+    BuildContext context,
+    BailianRecording cloud,
+    PoCSnapshot snapshot,
+    bool useLocal,
+  ) async {
+    try {
+      await cloud.stopCloudAudio(snapshot, useLocal: useLocal);
+    } catch (_) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(l10n.speechCloudControlFailed)));
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     context.strings; // Rebuild when the application language changes.
     final snapshot = coordinator.capture;
-    final paused = snapshot.state == 'paused';
-    final pausing = snapshot.state == 'pausing';
-    final resuming = snapshot.state == 'resuming';
-    final interrupted = snapshot.state == 'interrupted';
-    final hasCommittedAudio =
-        snapshot.chunkCount > 0 || snapshot.committedMs > 0;
-    final transcriptionDelayed = snapshot.asrQueueDepth > 0;
-    final transcriptionUnavailable = snapshot.asrMode != 'normal';
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 8),
-        child: Column(
-          children: [
-            _StatusRow(
-              icon: paused
-                  ? Icons.pause_circle_outline_rounded
-                  : Icons.fiber_manual_record,
-              iconColor: interrupted || pausing || resuming
-                  ? ProductColors.amber
-                  : paused
-                  ? ProductColors.forest
-                  : ProductColors.vermilion,
-              label: interrupted
-                  ? l10n.recordingInterrupted
-                  : pausing
-                  ? l10n.pausingSafely
-                  : resuming
-                  ? l10n.resumingRecording
-                  : paused
-                  ? l10n.recordingPaused
-                  : l10n.recording519,
-              value: formatDuration(snapshot.capturedMs),
-              detail: paused
-                  ? l10n.pausedTimesPausesAreExcludedFromAudio(
-                      (snapshot.userPauseCount).toString(),
-                    )
-                  : null,
-            ),
-            const Divider(height: 1),
-            _StatusRow(
-              icon: hasCommittedAudio
-                  ? Icons.check_circle_outline_rounded
-                  : Icons.hourglass_top_rounded,
-              iconColor: hasCommittedAudio
-                  ? ProductColors.forest
-                  : ProductColors.mutedInk,
-              label: hasCommittedAudio
-                  ? l10n.safelySavedThrough
-                  : l10n.savingTheFirstAudioChunk,
-              value: hasCommittedAudio
-                  ? formatDuration(snapshot.committedMs)
-                  : l10n.pleaseWait,
-              detail: hasCommittedAudio
-                  ? l10n.aboutMsBehind((snapshot.rpoMs).toString())
-                  : null,
-            ),
-            const Divider(height: 1),
-            _StatusRow(
-              icon: transcriptionUnavailable
-                  ? Icons.closed_caption_disabled_outlined
-                  : Icons.notes_rounded,
-              iconColor: transcriptionUnavailable || transcriptionDelayed
-                  ? ProductColors.amber
-                  : ProductColors.forest,
-              label: transcriptionUnavailable
+    final cloud = snapshot.bailianRealtime ? coordinator.bailian : null;
+    final gap = cloud?.missingRange;
+    final stopped = cloud != null && !cloud.isAuthorized(snapshot.sessionId);
+    final status =
+        snapshot.localFromSample != null &&
+            cloud?.localWorkerActive?.call(snapshot.sessionId) == true
+        ? l10n.speechLocalAfterCloud
+        : stopped
+        ? l10n.speechCloudStopped
+        : switch (cloud?.status) {
+            BailianStatus.connecting => l10n.speechCloudConnecting,
+            BailianStatus.live => l10n.speechCloudLive,
+            BailianStatus.reconnecting => l10n.speechCloudReconnecting,
+            BailianStatus.checkSettings => l10n.speechCloudCheckSettings,
+            BailianStatus.paused => l10n.speechCloudPaused,
+            null =>
+              snapshot.recordingOnly
+                  ? l10n.recordOnlyState
+                  : snapshot.asrMode != 'normal'
                   ? l10n.transcriptionUnavailable
-                  : transcriptionDelayed
-                  ? l10n.transcriptionIsSlightlyBehind
-                  : l10n.transcriptionIsLive,
-              value: l10n.recordingIsUnaffected,
-            ),
-          ],
-        ),
+                  : null,
+          };
+    if (status == null) return const SizedBox.shrink();
+    final statusText = Text(
+      status,
+      style: Theme.of(context).textTheme.bodySmall?.copyWith(
+        color: context.productColors.onSurfaceVariant,
       ),
     );
-  }
-}
-
-class _StatusRow extends StatelessWidget {
-  const _StatusRow({
-    required this.icon,
-    required this.iconColor,
-    required this.label,
-    required this.value,
-    this.detail,
-  });
-
-  final IconData icon;
-  final Color iconColor;
-  final String label;
-  final String value;
-  final String? detail;
-
-  @override
-  Widget build(BuildContext context) {
-    context.strings; // Rebuild when the application language changes.
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 12),
-      child: Row(
-        children: [
-          Icon(icon, size: 19, color: iconColor),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Text(
-              label,
-              style: const TextStyle(fontWeight: FontWeight.w700),
-            ),
+    if (cloud == null) {
+      return Padding(
+        padding: const EdgeInsets.only(bottom: ProductMetrics.inlineGap),
+        child: statusText,
+      );
+    }
+    final canSwitch = snapshot.canStop && snapshot.localFromSample == null;
+    final actions = <Widget>[
+      if (canSwitch && snapshot.cloudStoppedAtSample == null)
+        TextButton(
+          key: const Key('capture-stop-cloud'),
+          onPressed: cloud.changingRoute
+              ? null
+              : () => _changeRoute(context, cloud, snapshot, false),
+          child: Text(
+            l10n.speechStopCloudShort,
+            semanticsLabel: l10n.speechStopCloudUpload,
           ),
-          const SizedBox(width: 10),
-          Flexible(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: [
-                Text(value, textAlign: TextAlign.end),
-                if (detail != null)
-                  Text(
-                    detail!,
-                    style: const TextStyle(
-                      fontSize: 11,
-                      color: ProductColors.mutedInk,
+        ),
+      if (canSwitch && cloud.canUseLocal)
+        TextButton(
+          key: const Key('capture-switch-local'),
+          onPressed: cloud.changingRoute
+              ? null
+              : () => _changeRoute(context, cloud, snapshot, true),
+          child: Text(
+            l10n.speechLocalShort,
+            semanticsLabel: l10n.speechUseLocalFromNow,
+          ),
+        ),
+    ];
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        border: Border(
+          bottom: BorderSide(
+            color: context.productColors.outlineVariant,
+            width: 0.5,
+          ),
+        ),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: ProductMetrics.gutter),
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
+            final stacked = constraints.maxWidth < 336 * scale;
+            final warning = cloud.saveFailed
+                ? l10n.speechCloudSaveFailed
+                : gap != null
+                ? transcriptionGapLabel(gap.$1, gap.$2)
+                : null;
+            return ConstrainedBox(
+              constraints: const BoxConstraints(
+                minHeight: ProductMetrics.touchTarget,
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                mainAxisAlignment: MainAxisAlignment.center,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (stacked) ...[
+                    statusText,
+                    if (actions.isNotEmpty)
+                      Row(
+                        children: [
+                          for (final button in actions) Flexible(child: button),
+                        ],
+                      ),
+                  ] else
+                    Row(
+                      children: [
+                        Expanded(child: statusText),
+                        ...actions,
+                      ],
                     ),
-                  ),
-              ],
-            ),
-          ),
-        ],
+                  if (warning != null)
+                    Padding(
+                      padding: const EdgeInsets.only(
+                        bottom: ProductMetrics.inlineGap,
+                      ),
+                      child: Text(
+                        warning,
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                    ),
+                ],
+              ),
+            );
+          },
+        ),
       ),
     );
   }
@@ -1156,54 +1103,25 @@ class _StatusRow extends StatelessWidget {
 
 class _LiveTimeline extends StatelessWidget {
   const _LiveTimeline({required this.coordinator});
-
   final AppCoordinator coordinator;
 
   @override
   Widget build(BuildContext context) {
-    context.strings; // Rebuild when the application language changes.
-    final items = coordinator.captureTimeline;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          children: [
-            Expanded(
-              child: Text(
-                l10n.liveTimeline,
-                style: Theme.of(
-                  context,
-                ).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w800),
-              ),
-            ),
-            if (items.isNotEmpty)
-              Text(
-                l10n.items((items.length).toString()),
-                style: const TextStyle(color: ProductColors.mutedInk),
-              ),
-          ],
+    if (coordinator.timelineError != null) {
+      return _TimelineReadError(onRetry: coordinator.refreshCaptureTimeline);
+    }
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: ProductMetrics.itemGap),
+      child: Text(
+        coordinator.capture.recordingOnly
+            ? context.strings.recordOnlyNotes
+            : context
+                  .strings
+                  .transcriptsPhotosNotesHighlightsAndNecessarySystem,
+        style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+          color: context.productColors.onSurfaceVariant,
         ),
-        const SizedBox(height: 10),
-        if (coordinator.timelineError != null)
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(16),
-              child: _TimelineReadError(
-                onRetry: coordinator.refreshCaptureTimeline,
-              ),
-            ),
-          )
-        else if (items.isEmpty)
-          Card(
-            child: Padding(
-              padding: EdgeInsets.all(20),
-              child: Text(
-                l10n.transcriptsPhotosNotesHighlightsAndNecessarySystem,
-                style: TextStyle(color: ProductColors.mutedInk, height: 1.45),
-              ),
-            ),
-          ),
-      ],
+      ),
     );
   }
 }
@@ -1228,16 +1146,16 @@ class _TimelineReadError extends StatelessWidget {
   }
 }
 
-class _ThoughtSheet extends StatefulWidget {
-  const _ThoughtSheet({required this.coordinator});
+class _ThoughtDialog extends StatefulWidget {
+  const _ThoughtDialog({required this.coordinator});
 
   final AppCoordinator coordinator;
 
   @override
-  State<_ThoughtSheet> createState() => _ThoughtSheetState();
+  State<_ThoughtDialog> createState() => _ThoughtDialogState();
 }
 
-class _ThoughtSheetState extends State<_ThoughtSheet> {
+class _ThoughtDialogState extends State<_ThoughtDialog> {
   static const maximumCharacters = 4000;
   final _controller = TextEditingController();
   var _saving = false;
@@ -1263,71 +1181,57 @@ class _ThoughtSheetState extends State<_ThoughtSheet> {
   Widget build(BuildContext context) {
     context.strings; // Rebuild when the application language changes.
     final canSave = _controller.text.trim().isNotEmpty && !_saving;
-    return AnimatedPadding(
-      duration: const Duration(milliseconds: 180),
-      padding: EdgeInsets.fromLTRB(
-        20,
-        16,
-        20,
-        20 + MediaQuery.viewInsetsOf(context).bottom,
-      ),
-      child: SingleChildScrollView(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              l10n.writeANote,
-              style: Theme.of(
-                context,
-              ).textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.w800),
-            ),
-            const SizedBox(height: 8),
-            Text(
-              l10n.theNoteWillBeAnchoredToThe(
-                (formatDuration(
-                  widget.coordinator.capture.committedMs,
-                )).toString(),
-              ),
-              style: const TextStyle(color: ProductColors.mutedInk),
-            ),
-            const SizedBox(height: 16),
-            TextField(
-              key: const Key('product-thought-input'),
-              controller: _controller,
-              autofocus: true,
-              minLines: 4,
-              maxLines: 8,
-              maxLength: maximumCharacters,
-              textCapitalization: TextCapitalization.sentences,
-              decoration: InputDecoration(
-                hintText: l10n.forExampleRevisitTheKeyDecisionDiscussed,
-                errorText: _error,
-              ),
-            ),
-            const SizedBox(height: 8),
-            Row(
-              children: [
-                TextButton(
-                  onPressed: _saving ? null : () => Navigator.pop(context),
-                  child: Text(l10n.cancel),
+    return PopScope(
+      canPop: !_saving,
+      child: AlertDialog(
+        scrollable: true,
+        insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+        title: Text(l10n.writeANote),
+        content: SizedBox(
+          width: 360,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                l10n.theNoteWillBeAnchoredToThe(
+                  formatDuration(widget.coordinator.capture.committedMs),
                 ),
-                const Spacer(),
-                FilledButton.icon(
-                  key: const Key('save-product-thought'),
-                  onPressed: canSave ? _save : null,
-                  icon: _saving
-                      ? const SizedBox.square(
-                          dimension: 18,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : const Icon(Icons.check_rounded),
-                  label: Text(_saving ? l10n.saving : l10n.saveNote),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                key: const Key('product-thought-input'),
+                controller: _controller,
+                autofocus: true,
+                minLines: 4,
+                maxLines: 8,
+                maxLength: maximumCharacters,
+                textCapitalization: TextCapitalization.sentences,
+                decoration: InputDecoration(
+                  hintText: l10n.forExampleRevisitTheKeyDecisionDiscussed,
+                  errorText: _error,
                 ),
-              ],
-            ),
-          ],
+              ),
+            ],
+          ),
         ),
+        actions: [
+          TextButton(
+            onPressed: _saving ? null : () => Navigator.pop(context),
+            child: Text(l10n.cancel),
+          ),
+          FilledButton.icon(
+            key: const Key('save-product-thought'),
+            onPressed: canSave ? _save : null,
+            icon: _saving
+                ? const SizedBox.square(
+                    dimension: 18,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const Icon(Icons.check_rounded),
+            label: Text(_saving ? l10n.saving : l10n.saveNote),
+          ),
+        ],
       ),
     );
   }
@@ -1376,7 +1280,9 @@ class _CaptureDirectingView extends StatelessWidget {
               Icon(
                 Icons.error_outline_rounded,
                 size: 48,
-                color: hasGaps ? ProductColors.amber : ProductColors.vermilion,
+                color: hasGaps
+                    ? context.productColors.tertiary
+                    : context.productColors.error,
               ),
             const SizedBox(height: 18),
             Text(
@@ -1388,7 +1294,7 @@ class _CaptureDirectingView extends StatelessWidget {
               textAlign: TextAlign.center,
               style: Theme.of(
                 context,
-              ).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w800),
+              ).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w600),
             ),
             if (error != null) ...[
               const SizedBox(height: 14),

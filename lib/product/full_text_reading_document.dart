@@ -1,5 +1,7 @@
+import '../domain/speaker/speaker_diarization.dart';
 import '../domain/timeline/timeline_item.dart';
 import 'full_text_search.dart';
+import 'speaker_localization.dart';
 
 /// Text offsets belong to this reading projection, never to persisted audio.
 class FullTextAttachment {
@@ -21,6 +23,48 @@ class FullTextReadingDocument {
   const FullTextReadingDocument(this.search, this.attachments);
   final FullTextSearchDocument search;
   final List<FullTextAttachment> attachments;
+}
+
+/// Presentation boundaries in the original UTF-16 coordinate space. A null
+/// boundary ends attribution where composed text has no verified audio anchor.
+Map<int, String?> fullTextSpeakerLabels(
+  FullTextSearchDocument reading,
+  SpeakerDiarizationDocument? speakers,
+) {
+  if (speakers == null || reading.anchors.isEmpty) return const {};
+  final labels = <int, String?>{};
+  final segments = speakers.effectiveSegments;
+  String? previousLabel;
+  var previousEnd = 0;
+  for (final anchor in reading.anchors) {
+    final item = anchor.item;
+    if (anchor.start > previousEnd &&
+        reading.text.substring(previousEnd, anchor.start).trim().isNotEmpty) {
+      if (previousLabel != null) labels[previousEnd] = null;
+      previousLabel = null;
+    }
+    final label =
+        item.isTranscript &&
+            item.sampleOffset >= 0 &&
+            item.endSample > item.sampleOffset &&
+            item.endSample <= speakers.sourceAudioSamples
+        ? localizedSpeakerAttribution(
+                document: speakers,
+                startSample: item.sampleOffset,
+                endSample: item.endSample,
+                effectiveSegments: segments,
+              )['label']
+              as String?
+        : null;
+    if (label != previousLabel) labels[anchor.start] = label;
+    previousLabel = label;
+    previousEnd = anchor.end;
+  }
+  if (previousLabel != null &&
+      reading.text.substring(previousEnd).trim().isNotEmpty) {
+    labels[previousEnd] = null;
+  }
+  return labels;
 }
 
 /// Inserts capture events only at paragraph boundaries backed by verified

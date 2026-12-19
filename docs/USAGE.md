@@ -7,35 +7,25 @@ packages and installation instructions. If no package is available for your
 platform, use the [build guide](BUILDING.md). Git contains no model weights,
 compiled apps, or signing credentials.
 
-1. Tap **Start recording** and allow microphone access. The built-in lightweight
-   Mandarin model works offline; choose **Later** to postpone optional downloads.
-2. Add photos, notes, or highlights. Use **Pause recording** and **Resume recording**
-   when needed. Pauses do not add silence to saved audio.
-3. Tap **Finish and save**, wait for completion, then replay the recording.
-   Open saved items from **Recordings**; timeline items link to audio positions.
-4. To transfer a recording, choose **Recording actions → Share and export →
-   Create export**, wait for verification, and share the `.momentai` file.
-5. On the receiving device, choose **Recordings → Import recording**, select
-   the original file, review the preview, and choose **Import and open**.
+1. On **Home**, tap the microphone and grant access. The built-in Mandarin model works offline.
+2. Add photos, notes and highlights. Pausing and resuming adds no silence to the saved audio.
+3. Tap **End recording** and confirm. Find the saved recording by date or keyword on Home. Tap a highlight or note to play from its position.
+4. To transcribe an audio file, use the import button at the top left of Home and select **Import audio**. This runs on device and may require a model download.
+5. To transfer a complete recording, open its details. In the top-right menu, choose **Share and export**. Create and verify a `.momentai` archive before sharing. On the receiving device, open the import menu on Home, select **Import recording**, review the preview and confirm.
 
-Save through the system share sheet: **Save to Files** on iPhone, or an available
-file provider on Android. If Android offers no local Downloads destination, use
+Use **Save to Files** on iPhone or a file provider on Android. If Android offers no local Downloads destination, use
 another local provider or transfer through a trusted share destination. Verify
 imported audio, photos, and text before deleting the source. Keep archives unchanged;
 recompressed, encrypted, split archives and files over 2 GiB are unsupported.
 
 ## Features and privacy
 
-- Audio recording, pause/resume, interruption recovery, and anchored playback.
-- On-device transcription, optional refinement and speaker labeling, recording search.
-- Photos, notes, and highlights at original audio positions; text, Markdown, WAV,
-  and complete `.momentai` recording export/import.
-- English/Chinese interfaces and optional AI summaries/conversations.
+- **On-device transcription** uses models on your device. Manage downloads under **Settings → On-device speech models**. Downloads contact the model host. With Bailian selected, **On-device default** identifies the model to use when you switch back.
+- **Bailian live transcription** sends microphone audio to Bailian after you select the connection in **Settings → Live transcription** and authorize it. Pausing stops transmission. The original audio stays on your device. If you skip future prompts for this connection, you can restore them in its settings.
+- **Stop sending audio** stops further streaming for this recording. Audio already sent cannot be recalled. If a connection drops, check whether recording continues. After saving, review transcript gaps and transcribe missing sections on device.
+- **Post-recording language** sets a language preference for recognizing saved audio. AI summaries use existing text.
 
-Recordings and local speech analysis remain in the app's private container.
-Manage optional models in **Settings → Transcription model**; downloads contact
-model hosts. Remote AI sends text/context to your selected provider after consent
-and does not attach audio or photos. Keys use platform secure storage.
+Keys use platform secure storage.
 `.momentai` excludes keys, model files, AI conversations, and app settings.
 File providers may use their own cloud storage. Export important recordings before
 uninstalling or clearing data; do not rely on system backup for all app content.
@@ -64,11 +54,11 @@ retry/reopen recovery; do not clear the app's data to recover a recording.
 
 ## Optional AI
 
-Open **Settings → AI services**, add a service, choose OpenAI Compatible or Anthropic
-Messages, and enter your provider's HTTPS API base URL and key. Add the provider's
-exact model ID and save. Open a saved recording's AI summary or conversation, select
-the configured model, review the text/context and consent prompt, then submit.
-A saved configuration alone does not verify provider compatibility or available credit.
+Add a connection and model under **Settings → AI models and services**, then choose defaults for summaries and questions. You can use a provider preset, Ollama, LM Studio or a custom connection. Availability depends on your account, region and model access. Use local HTTP connections only on trusted networks. HTTP is unencrypted and the app blocks API keys over HTTP.
+
+- **Chat** sends your message and recent conversation to the selected service. Attaching recordings or opening **Ask AI** from a recording also includes the selected titles, transcripts and existing speaker labels. Check the model and selection before sending.
+- **AI summary** uses the current title, transcript and speaker labels. After saving a new recording, you can generate a title, introduction and summary. With **Settings → AI summary → Summarize after saving** enabled, eligible new recordings automatically use the current summary model. This setting remains active when you change models.
+- These text requests exclude audio, photos and notes. Deleting a recording leaves existing independent chats in place. Delete those conversations separately if needed.
 
 The base URL cannot contain embedded credentials, a query, or a fragment. For an
 authentication/model error, check the key, endpoint and model ID with that provider;

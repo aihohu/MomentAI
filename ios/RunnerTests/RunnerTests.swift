@@ -9,6 +9,32 @@ import XCTest
 final class RunnerTests: XCTestCase {
   private var rootURL: URL!
 
+  func testPrivacyReasonsAreBundledWithTheAppAndSpeechRuntime() throws {
+    func reasons(in bundle: URL) throws -> [String: Set<String>] {
+      let data = try Data(contentsOf: bundle.appendingPathComponent("PrivacyInfo.xcprivacy"))
+      let plist = try PropertyListSerialization.propertyList(from: data, format: nil)
+      let manifest = try XCTUnwrap(plist as? [String: Any])
+      let entries = try XCTUnwrap(manifest["NSPrivacyAccessedAPITypes"] as? [[String: Any]])
+      var result = [String: Set<String>]()
+      for entry in entries {
+        let category = try XCTUnwrap(entry["NSPrivacyAccessedAPIType"] as? String)
+        let codes = try XCTUnwrap(entry["NSPrivacyAccessedAPITypeReasons"] as? [String])
+        result[category, default: []].formUnion(codes)
+      }
+      return result
+    }
+
+    let app = try reasons(in: Bundle.main.bundleURL)
+    XCTAssertEqual(app["NSPrivacyAccessedAPICategoryUserDefaults"], ["CA92.1"])
+    XCTAssertEqual(app["NSPrivacyAccessedAPICategoryDiskSpace"], ["E174.1", "85F4.1"])
+    XCTAssertEqual(app["NSPrivacyAccessedAPICategoryFileTimestamp"], ["C617.1", "3B52.1"])
+    XCTAssertEqual(app["NSPrivacyAccessedAPICategorySystemBootTime"], ["35F9.1"])
+
+    let frameworks = try XCTUnwrap(Bundle.main.privateFrameworksURL)
+    let speech = try reasons(in: frameworks.appendingPathComponent("SherpaOnnxC.framework"))
+    XCTAssertEqual(speech["NSPrivacyAccessedAPICategoryFileTimestamp"], ["C617.1"])
+  }
+
   func testSpeechRuntimeLoadsWithTtsDisabled() throws {
     let handle = try XCTUnwrap(dlopen("SherpaOnnxC.framework/SherpaOnnxC", RTLD_NOW))
     defer { dlclose(handle) }
@@ -39,6 +65,206 @@ final class RunnerTests: XCTestCase {
 
   override func tearDownWithError() throws {
     try? FileManager.default.removeItem(at: rootURL)
+  }
+
+  func testAudioFileImportPreservesSourceAndCommitsOnlyAfterConfirmation() throws {
+    let importer = AudioFileImport(root: rootURL)
+    for ext in ["wav", "mp3", "m4a"] {
+      let file = try XCTUnwrap(
+        Bundle(for: RunnerTests.self).url(
+          forResource: "tone", withExtension: ext, subdirectory: "audio_import"))
+      importer.begin()
+      let preview = try importer.prepare(file)
+      XCTAssertEqual(preview["duplicate"] as? Bool, false)
+      let saved = try importer.commit(
+        token: try XCTUnwrap(preview["token"] as? String), title: "Music")
+      let dir = URL(fileURLWithPath: try XCTUnwrap(saved["directory"] as? String))
+      let store = try SessionStore(directoryURL: dir, create: false)
+      let manifest = try CommittedAudioManifest(store: store)
+      XCTAssertLessThan(abs(manifest.durationSamples - 8000), 1600)
+      XCTAssertEqual(try store.productSummary()["isAudioImport"] as? Bool, true)
+      let original = try XCTUnwrap(
+        FileManager.default.contentsOfDirectory(
+          at: dir.appendingPathComponent("source"), includingPropertiesForKeys: nil
+        ).first)
+      let originalBytes = try Data(contentsOf: file)
+      XCTAssertEqual(originalBytes, try Data(contentsOf: original))
+      let exporter = SessionExporter()
+      let marker = dir.appendingPathComponent("audio_import.json")
+      let metadata = try Data(contentsOf: marker)
+      var altered = try XCTUnwrap(JSONSerialization.jsonObject(with: metadata) as? [String: Any])
+      altered["originalName"] = "../访谈." + ext.uppercased()
+      try JSONSerialization.data(withJSONObject: altered).write(to: marker)
+      XCTAssertEqual(
+        try store.productSummary()["originalAudioName"] as? String, "访谈." + ext.uppercased())
+      let share = try exporter.exportShare(directoryPath: dir.path, format: "original")
+      XCTAssertEqual(share.lastPathComponent, "访谈." + ext.uppercased())
+      XCTAssertEqual(try Data(contentsOf: share), originalBytes)
+      altered["sourcePath"] = "../" + original.lastPathComponent
+      try JSONSerialization.data(withJSONObject: altered).write(to: marker)
+      XCTAssertNil(ImportedAudioOriginal.read(dir))
+      XCTAssertThrowsError(try exporter.exportShare(directoryPath: dir.path, format: "original"))
+      try metadata.write(to: marker)
+      try Data([1, 2, 3]).write(to: original)
+      XCTAssertThrowsError(try exporter.exportShare(directoryPath: dir.path, format: "original"))
+      try originalBytes.write(to: original)
+      importer.begin()
+      let duplicate = try importer.prepare(file)
+      XCTAssertEqual(duplicate["duplicate"] as? Bool, true)
+      importer.requestCancel()
+      XCTAssertThrowsError(
+        try importer.commit(token: try XCTUnwrap(duplicate["token"] as? String), title: "Cancelled")
+      )
+    }
+    XCTAssertEqual(
+      try FileManager.default.contentsOfDirectory(atPath: rootURL.path).filter {
+        $0.hasPrefix("session_")
+      }.count, 3)
+  }
+
+  func testImportedAudioArchiveKeepsTimedPostTranscriptionOnCopy() throws {
+    let file = try XCTUnwrap(
+      Bundle(for: Self.self).url(
+        forResource: "tone", withExtension: "wav", subdirectory: "audio_import"))
+    let audioImport = AudioFileImport(root: rootURL)
+    audioImport.begin()
+    let input = try audioImport.prepare(file)
+    let saved = try audioImport.commit(token: input["token"] as! String, title: "访谈")
+    let dir = URL(fileURLWithPath: saved["directory"] as! String)
+    let store = try SessionStore(directoryURL: dir, create: false)
+    let samples = (try store.snapshot()["lastCommittedSample"] as! NSNumber).int64Value
+    let windows: [[String: Any]] = [
+      ["startSample": 0, "endSample": 3200, "text": "第一段"],
+      ["startSample": 4000, "endSample": samples, "text": "第二段"],
+    ]
+    let full = "第一段，第二段。"
+    let data: [String: Any] = [
+      "schemaVersion": 4, "composerVersion": 4, "status": "ready", "sessionId": store.sessionID,
+      "modelId": "fixture", "sampleRate": 16_000, "sourceAudioSamples": samples,
+      "sourceTimelineFingerprint": try SessionExporter.sourceTimelineFingerprint(store.timeline()),
+      "timelineProjection": [], "segments": windows, "fullText": full,
+    ]
+    let json = "full_text_refinement.json"
+    try JSONSerialization.data(withJSONObject: data).write(to: dir.appendingPathComponent(json))
+    let exported = try SessionExporter().export(directoryPath: dir.path)
+    let markdown = try String(
+      contentsOfFile: XCTUnwrap(exported["markdownPath"] as? String),
+      encoding: .utf8)
+    XCTAssertEqual(markdown.components(separatedBy: full).count, 2)
+    let archive = SessionImporter(root: rootURL, freeBytes: { 10_000_000_000 })
+    let preview = try archive.prepare(
+      archive: URL(fileURLWithPath: exported["archivePath"] as! String))
+    XCTAssertEqual(preview["conflict"] as? Bool, true)
+    let copy = try archive.commit(token: preview["token"] as! String, asCopy: true)
+    let copyDir = URL(fileURLWithPath: copy["directory"] as! String)
+    XCTAssertNotEqual(copyDir, dir)
+    XCTAssertEqual(copy["isAudioImport"] as? Bool, true)
+    XCTAssertEqual(copy["originalAudioName"] as? String, "")
+    XCTAssertThrowsError(
+      try SessionExporter().exportShare(directoryPath: copyDir.path, format: "original"))
+    XCTAssertFalse(
+      FileManager.default.fileExists(atPath: copyDir.appendingPathComponent("source").path))
+    let result = try transferObject(Data(contentsOf: copyDir.appendingPathComponent(json)))
+    XCTAssertEqual(result["fullText"] as? String, full)
+    XCTAssertEqual(result["segments"] as? NSArray, windows as NSArray)
+    XCTAssertThrowsError(
+      try PortablePostTranscription.windows(
+        [["startSample": 0, "endSample": samples + 1, "text": "超出原音"]], samples: samples))
+  }
+
+  func testRecordingOnlyChoiceSurvivesRecoveryAndIsScopedToOneRecording() throws {
+    let recording = rootURL.appendingPathComponent("session_audio_only")
+    let store = try SessionStore(directoryURL: recording, create: true, title: "访谈")
+    try store.insertRecordingStart(recordingOnly: true)
+    try store.updateStatus("recording")
+    let audio = Data(repeating: 0x2A, count: 32_000)
+    let chunk = "audio/chunk_000000.pcm"
+    try audio.write(to: recording.appendingPathComponent(chunk))
+    try store.commitChunk(
+      index: 0, relativePath: chunk, sampleCount: 16_000,
+      byteCount: Int64(audio.count), sha256: SessionStore.sha256(audio), lastCommittedSample: 16_000
+    )
+    try writeProbe(observedSamples: 16_000, to: recording)
+    _ = try RecoveryCoordinator().recover(directoryPath: recording.path)
+
+    let recovered = try SessionStore(directoryURL: recording, create: false)
+    let timeline = try recovered.timeline()
+    let start = try XCTUnwrap(timeline.first { $0["type"] as? String == "session_started" })
+    XCTAssertEqual((start["payload"] as? [String: Bool])?["recordingOnly"], true)
+    XCTAssertFalse(timeline.contains { $0["kind"] as? String == "transcript" })
+    XCTAssertEqual(try recovered.productSummary()["isAudioImport"] as? Bool, false)
+    XCTAssertEqual(try CommittedAudioManifest(store: recovered).durationSamples, 16_000)
+    XCTAssertEqual(try Data(contentsOf: recording.appendingPathComponent(chunk)), audio)
+
+    let next = try SessionStore(
+      directoryURL: rootURL.appendingPathComponent("session_next"),
+      create: true, title: "下一条")
+    try next.insertRecordingStart(recordingOnly: false)
+    let ordinary = try XCTUnwrap(
+      try next.timeline().first { $0["type"] as? String == "session_started" })
+    XCTAssertNil((ordinary["payload"] as? [String: Any])?["recordingOnly"])
+  }
+
+  func testRecoveryRestrictsPlaybackAndExportToVerifiedAudio() throws {
+    for fault in ["missing", "truncated", "modified", "first"] {
+      let url = rootURL.appendingPathComponent("session_test_\(fault)", isDirectory: true)
+      let store = try SessionStore(directoryURL: url, create: true, title: "Interrupted")
+      try store.updateStatus("recording")
+      for i in 0..<3 {
+        let path = "audio/chunk_\(i).pcm"
+        let bytes = Data(repeating: 1, count: 32000)
+        try bytes.write(to: url.appendingPathComponent(path))
+        try store.commitChunk(
+          index: i, relativePath: path, sampleCount: 16000, byteCount: 32000,
+          sha256: SessionStore.sha256(bytes), lastCommittedSample: Int64(i + 1) * 16000)
+      }
+      let bad = url.appendingPathComponent("audio/chunk_\(fault == "first" ? 0 : 1).pcm")
+      if fault == "missing" {
+        try FileManager.default.removeItem(at: bad)
+      } else {
+        try Data(repeating: 2, count: fault == "truncated" ? 4 : 32000).write(to: bad)
+      }
+      let result = try RecoveryCoordinator().recover(directoryPath: url.path)
+      XCTAssertEqual(result["state"] as? String, "completed_with_gaps")
+      let reopened = try SessionStore(directoryURL: url, create: false)
+      XCTAssertEqual(try reopened.chunks().count, 3)
+      XCTAssertTrue(
+        FileManager.default.fileExists(atPath: url.appendingPathComponent("audio/chunk_2.pcm").path)
+      )
+      if fault == "first" {
+        XCTAssertTrue(try reopened.committedChunks().isEmpty)
+        XCTAssertThrowsError(try CommittedAudioManifest(store: reopened))
+      } else {
+        XCTAssertEqual(try reopened.committedChunks().count, 1)
+        XCTAssertTrue(try reopened.committedChunks(afterSample: 16000).isEmpty)
+        XCTAssertEqual(try CommittedAudioManifest(store: reopened).durationSamples, 16000)
+        let wav = try SessionExporter().exportShare(directoryPath: url.path, format: "audio")
+        XCTAssertEqual(try Data(contentsOf: wav).count, 32044)
+      }
+    }
+  }
+
+  func testCaptureMonitorRequiresSustainedLossOfSamples() {
+    var monitor = CaptureProgress(samples: 0)
+    XCTAssertFalse(monitor.stalled(samples: 0))
+    XCTAssertFalse(monitor.stalled(samples: 0))
+    XCTAssertFalse(monitor.stalled(samples: 16000))
+    XCTAssertFalse(monitor.stalled(samples: 16000))
+    XCTAssertFalse(monitor.stalled(samples: 16000))
+    XCTAssertTrue(monitor.stalled(samples: 16000))
+  }
+
+  func testColdLaunchOnlyRemovesAbandonedAudioImport() throws {
+    let workspace = rootURL.appendingPathComponent(".AudioImport")
+    let saved = rootURL.appendingPathComponent("session_saved")
+    for url in [workspace, saved] {
+      try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+      try Data([1, 2]).write(to: url.appendingPathComponent("original.wav"))
+    }
+    AudioFileImport.removeAbandonedWorkspace(root: rootURL)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: workspace.path))
+    XCTAssertTrue(
+      FileManager.default.fileExists(atPath: saved.appendingPathComponent("original.wav").path))
   }
 
   func testRecoveryComputesRPOAndIsIdempotent() throws {
@@ -1269,6 +1495,13 @@ final class RunnerTests: XCTestCase {
     XCTAssertNil(manifest.location(for: 36_000))
     XCTAssertEqual(manifest.clampedSample(-1), 0)
     XCTAssertEqual(manifest.clampedSample(40_000), 36_000)
+
+    let preview = try CommittedAudioManifest(store: store, endSample: 20_001)
+    XCTAssertEqual(preview.chunks.count, 2)
+    XCTAssertEqual(preview.chunks.last?.byteCount, 8_002)
+    XCTAssertEqual(preview.location(for: 20_000)?.offsetInChunk, 4_000)
+    XCTAssertNil(preview.location(for: 20_001))
+    XCTAssertThrowsError(try CommittedAudioManifest(store: store, endSample: 36_001))
   }
 
   func testPlaybackLoudnessProfileRaisesQuietSpeechWithoutBoostingSilenceOrLoudAudio() {
@@ -1588,6 +1821,42 @@ final class RunnerTests: XCTestCase {
     }
     wait(for: [completed], timeout: 5)
     player.setEventHandler(nil)
+
+    let previewEnd = expectation(description: "preview ends inside the second chunk")
+    let previewStarted = expectation(description: "preview starts")
+    player.setEventHandler { snapshot in
+      if snapshot["state"] as? String == "completed",
+        snapshot["anchorType"] as? String == "speaker-preview"
+      {
+        XCTAssertEqual((snapshot["positionSample"] as? NSNumber)?.int64Value, 20_001)
+        previewEnd.fulfill()
+      }
+    }
+    player.play(
+      directoryPath: sessionURL.path, sampleOffset: 15_999, anchorID: "speaker_1",
+      anchorType: "speaker-preview", endSample: 20_001
+    ) { result in
+      if case .failure(let error) = result { XCTFail(error.localizedDescription) }
+      previewStarted.fulfill()
+    }
+    wait(for: [previewStarted, previewEnd], timeout: 10)
+    player.setEventHandler(nil)
+
+    let restored = expectation(description: "restore paused playhead")
+    player.play(
+      directoryPath: sessionURL.path, sampleOffset: 17_031, anchorID: "original",
+      anchorType: "session", playImmediately: false
+    ) { result in
+      if case .success(let snapshot) = result {
+        XCTAssertEqual(snapshot["state"] as? String, "paused")
+        XCTAssertEqual((snapshot["positionSample"] as? NSNumber)?.int64Value, 17_031)
+        XCTAssertEqual((snapshot["durationSamples"] as? NSNumber)?.int64Value, expectedSamples)
+      } else {
+        XCTFail("Could not restore the original audio")
+      }
+      restored.fulfill()
+    }
+    wait(for: [restored], timeout: 5)
 
     let stopped = expectation(description: "playback engine stops")
     player.stop { result in
@@ -2102,6 +2371,28 @@ final class RunnerTests: XCTestCase {
     XCTAssertTrue(FileManager.default.fileExists(atPath: sessionURL.path))
   }
 
+  func testHomeSummaryKeepsOtherTranscriptionGapsAfterARepair() throws {
+    let sessionURL = rootURL.appendingPathComponent("session_gap_summary")
+    let store = try SessionStore(directoryURL: sessionURL, create: true, title: "Interview")
+    func event(_ end: Int, filled: Bool, text: String = "核对配置。") throws {
+      var payload: [String: Any] = ["fromSample": 10, "toSample": end]
+      if filled {
+        payload["modelId"] = "sensevoice"
+        payload["segments"] = [["startSample": 10, "endSample": end, "text": text]]
+      }
+      try store.insertEvent(
+        type: filled ? "bailian_transcription_gap_filled" : "bailian_transcription_gap",
+        sampleOffset: 10, payload: payload)
+    }
+    try event(30, filled: false)
+    try event(40, filled: false)
+    try event(30, filled: true)
+    try event(40, filled: true, text: "")
+    XCTAssertEqual(try store.productSummary()["hasTranscriptionGaps"] as? Bool, true)
+    try event(40, filled: true)
+    XCTAssertEqual(try store.productSummary()["hasTranscriptionGaps"] as? Bool, false)
+  }
+
   func testProductSummaryPreservesHistoricalGapEvidenceWithoutMutatingStore() throws {
     let sessionURL = rootURL.appendingPathComponent("session_historical_gap", isDirectory: true)
     let store = try SessionStore(directoryURL: sessionURL, create: true, title: "Historical gap")
@@ -2190,8 +2481,11 @@ final class RunnerTests: XCTestCase {
       info?["NSMicrophoneUsageDescription"] as? String
     )
     let camera = try XCTUnwrap(info?["NSCameraUsageDescription"] as? String)
-    XCTAssertTrue(microphone.contains("主动开始"))
-    XCTAssertTrue(microphone.contains("只保存在本机"))
+    XCTAssertTrue(microphone.contains("原音保存在本机"))
+    XCTAssertTrue(microphone.contains("确认后"))
+    XCTAssertTrue(microphone.contains("发送至百炼"))
+    let dictation = try XCTUnwrap(info?["NSSpeechRecognitionUsageDescription"] as? String)
+    XCTAssertTrue(dictation.contains("本机语音识别"))
     XCTAssertTrue(camera.contains("对应录音时刻"))
     for engineeringTerm in ["Stage", "PoC", "RPO", "Chunk", "sample"] {
       XCTAssertFalse(microphone.localizedCaseInsensitiveContains(engineeringTerm))

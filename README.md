@@ -4,9 +4,9 @@
 
 **Let sound, images, and thoughts leave a trace.**
 
-MomentAI (迹录时刻) is a local recording notebook for iOS and Android. Record audio,
-transcribe on your device, and keep photos, notes, and highlights on one timeline.
-Optional AI summaries and conversations use a provider and API key you choose.
+MomentAI (迹录时刻) is a recording notebook for iOS and Android. Record or import
+audio and revisit transcripts, photos, notes and highlights on one timeline.
+Live transcription runs on device by default. Bailian is an optional cloud service.
 
 ## Get started
 
@@ -16,8 +16,9 @@ reading paths for users, developers, and maintainers.
 
 ## Features and privacy
 
-Local recording and transcription, photos, notes, highlights, search, and optional
-remote AI summaries and conversations are supported. See the
+When you select and authorize Bailian, microphone audio goes to that connection.
+Post-recording transcription runs on device. Summaries and chat use your chosen
+model. Chat never attaches your library automatically. See the
 [user guide](docs/USAGE.md#features-and-privacy) for scope, data flows, and limitations.
 
 ## Build from source

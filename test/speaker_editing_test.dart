@@ -92,6 +92,31 @@ void main() {
   });
 
   test(
+    'speaker previews prefer isolated audio and disclose overlap when necessary',
+    () {
+      final base = _document().toMap();
+      final mixed = SpeakerDiarizationDocument.fromMap({
+        ...base,
+        'sourceAudioSamples': 160000,
+        'segments': [
+          {'speakerId': 'speaker_1', 'startSample': 0, 'endSample': 160000},
+          {'speakerId': 'speaker_2', 'startSample': 0, 'endSample': 32000},
+        ],
+      });
+      final clean = speakerPreviewRange(mixed, 'speaker_1')!;
+      expect(
+        (clean.clip.startSample, clean.clip.endSample, clean.overlapping),
+        (32000, 112000, false),
+      );
+      final overlap = speakerPreviewRange(mixed, 'speaker_2')!;
+      expect(
+        (overlap.clip.startSample, overlap.clip.endSample, overlap.overlapping),
+        (0, 32000, true),
+      );
+    },
+  );
+
+  test(
     'merge chains flatten and overlap constraints propagate across groups',
     () {
       final merged = _document().applyEdit(

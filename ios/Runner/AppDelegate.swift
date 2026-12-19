@@ -35,6 +35,24 @@ import UIKit
       UserDefaults.standard.set(language, forKey: "appLanguage")
       result(nil)
     }
+    let providerDocs = FlutterMethodChannel(
+      name: "org.hohu.momentai/provider_docs", binaryMessenger: messenger)
+    providerDocs.setMethodCallHandler { call, result in
+      guard call.method == "open" else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      guard let args = call.arguments as? [String: Any], let raw = args["url"] as? String,
+        let url = URL(string: raw), url.scheme?.lowercased() == "https",
+        let host = url.host, !host.isEmpty, url.user == nil, url.password == nil
+      else {
+        result(FlutterError(code: "invalid_url", message: nil, details: nil))
+        return
+      }
+      UIApplication.shared.open(url, options: [:]) { opened in
+        result(opened ? nil : FlutterError(code: "cannot_open", message: nil, details: nil))
+      }
+    }
     poCBridge = PoCBridge(messenger: messenger)
     productSessionRepositoryBridge = ProductSessionRepositoryBridge(messenger: messenger)
     sessionTransferBridge = SessionTransferBridge(messenger: messenger)
@@ -67,6 +85,19 @@ import UIKit
           values.isExcludedFromBackup = true
           var url = URL(fileURLWithPath: path, isDirectory: true)
           try url.setResourceValues(values)
+          if arguments["verifyBackupExclusion"] as? Bool == true {
+            url.removeAllCachedResourceValues()
+            guard
+              try url.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
+                == true
+            else {
+              result(
+                FlutterError(
+                  code: "backup_exclusion_unconfirmed",
+                  message: "Could not verify the backup exclusion.", details: nil))
+              return
+            }
+          }
           result(nil)
         } catch {
           result(

@@ -621,6 +621,79 @@ void main() {
     },
   );
 
+  for (final hadResult in [false, true]) {
+    test(
+      'speaker cancellation keeps saved labels and discards late native output: $hadResult',
+      () async {
+        final directory = await _temporary();
+        if (hadResult) await _savePrevious(directory, withUserLabels: true);
+        final file = File(
+          '${directory.path}/$speakerDiarizationResultFileName',
+        );
+        final oldBytes = hadResult ? await file.readAsBytes() : null;
+        final started = Completer<void>();
+        final releaseNative = Completer<void>();
+        final cancelled = Completer<void>();
+        final service = SherpaSpeakerDiarizationService(
+          modelResolver: const _Resolver(),
+          worker: (message) async {
+            final commands = ReceivePort()..listen((_) => cancelled.complete());
+            (message['progressPort'] as SendPort).send(commands.sendPort);
+            started.complete();
+            await releaseNative.future;
+            commands.close();
+            return _result(message);
+          },
+        );
+        final controller = SessionDetailController(
+          session: SessionSummary.fromMap({
+            'sessionId': 'session',
+            'directory': directory.path,
+            'state': 'completed',
+          }),
+          gateway: ProductSessionExperienceGateway(
+            _Bridge(directory.path),
+            speakerDiarizationService: service,
+          ),
+        );
+        addTearDown(controller.dispose);
+        await controller.refreshSpeakerDiarization();
+        final running = controller.rebuildSpeakerDiarization(
+          requestedSpeakerCount: 2,
+        );
+        await started.future;
+        controller.cancelSpeakerAnalysis();
+        expect(controller.speakerDiarization.cancelling, isTrue);
+        expect(service.hasActiveJobs, isTrue);
+        await cancelled.future;
+        releaseNative.complete();
+        await running;
+        expect(service.hasActiveJobs, isFalse);
+        expect(controller.speakerAnalysisWasCancelled, isTrue);
+        expect(
+          controller.speakerDiarization.status,
+          hadResult
+              ? SpeakerDiarizationStatus.ready
+              : SpeakerDiarizationStatus.unavailable,
+        );
+        expect(await file.exists(), hadResult);
+        if (hadResult) {
+          expect(await file.readAsBytes(), oldBytes);
+          expect(
+            controller.speakerDiarization.document?.displayName('speaker_1'),
+            '小林',
+          );
+        }
+        expect(
+          File(
+            '${directory.path}/$speakerDiarizationTaskFileName',
+          ).existsSync(),
+          isFalse,
+        );
+      },
+    );
+  }
+
   test(
     'explicit rebuild bypasses matching cache and atomically replaces it after success',
     () async {

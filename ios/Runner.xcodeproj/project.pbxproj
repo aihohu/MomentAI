@@ -10,7 +10,9 @@
 		A26101100000000000000001 /* CameraControlsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A26101100000000000000002 /* CameraControlsView.swift */; };
 		A26101110000000000000001 /* CameraZoomDial.swift in Sources */ = {isa = PBXBuildFile; fileRef = A26101110000000000000002 /* CameraZoomDial.swift */; };
 		A21000000000000000000003 /* m2 in Resources */ = {isa = PBXBuildFile; fileRef = A21000000000000000000004 /* m2 */; };
+		B8F100000000000000000053 /* audio_import in Resources */ = {isa = PBXBuildFile; fileRef = B8F100000000000000000054 /* audio_import */; };
 		A21000000000000000000001 /* SpeakerTextContract.swift in Sources */ = {isa = PBXBuildFile; fileRef = A21000000000000000000002 /* SpeakerTextContract.swift */; };
+		C62400000000000000000001 /* ChatDictation.swift in Sources */ = {isa = PBXBuildFile; fileRef = C62400000000000000000002 /* ChatDictation.swift */; };
 		1498D2341E8E89220040F4C2 /* GeneratedPluginRegistrant.m in Sources */ = {isa = PBXBuildFile; fileRef = 1498D2331E8E89220040F4C2 /* GeneratedPluginRegistrant.m */; };
 		331C808B294A63AB00263BE5 /* RunnerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 331C807B294A618700263BE5 /* RunnerTests.swift */; };
 		3B3967161E833CAA004F5970 /* AppFrameworkInfo.plist in Resources */ = {isa = PBXBuildFile; fileRef = 3B3967151E833CAA004F5970 /* AppFrameworkInfo.plist */; };
@@ -29,9 +31,11 @@
 		A10000000000000000000021 /* StoredZIPReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = A27000000000000000000011 /* StoredZIPReader.swift */; };
 		A10000000000000000000022 /* SessionImporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = A27000000000000000000012 /* SessionImporter.swift */; };
 		A10000000000000000000023 /* SessionTransferBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = A27000000000000000000013 /* SessionTransferBridge.swift */; };
+		B8F100000000000000000051 /* AudioFileImport.swift in Sources */ = {isa = PBXBuildFile; fileRef = B8F100000000000000000052 /* AudioFileImport.swift */; };
 		78A318202AECB46A00862997 /* FlutterGeneratedPluginSwiftPackage in Frameworks */ = {isa = PBXBuildFile; productRef = 78A3181F2AECB46A00862997 /* FlutterGeneratedPluginSwiftPackage */; };
 		97C146FC1CF9000F007C117D /* Main.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FA1CF9000F007C117D /* Main.storyboard */; };
 		97C146FE1CF9000F007C117D /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FD1CF9000F007C117D /* Assets.xcassets */; };
+		B8F100000000000000000055 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = B8F100000000000000000056 /* PrivacyInfo.xcprivacy */; };
 		97C147011CF9000F007C117D /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FF1CF9000F007C117D /* LaunchScreen.storyboard */; };
 		A26092000000000000000000 /* Localizable.strings in Resources */ = {isa = PBXBuildFile; fileRef = A26092000000000000000001; };
 		A26092010000000000000000 /* InfoPlist.strings in Resources */ = {isa = PBXBuildFile; fileRef = A26092010000000000000001; };
@@ -64,7 +68,9 @@
 		A26101100000000000000002 /* CameraControlsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraControlsView.swift; sourceTree = "<group>"; };
 		A26101110000000000000002 /* CameraZoomDial.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraZoomDial.swift; sourceTree = "<group>"; };
 		A21000000000000000000004 /* m2 */ = {isa = PBXFileReference; lastKnownFileType = folder; path = ../test/fixtures/m2; sourceTree = SOURCE_ROOT; };
+		B8F100000000000000000054 /* audio_import */ = {isa = PBXFileReference; lastKnownFileType = folder; path = ../test/fixtures/audio_import; sourceTree = SOURCE_ROOT; };
 		A21000000000000000000002 /* SpeakerTextContract.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeakerTextContract.swift; sourceTree = "<group>"; };
+		C62400000000000000000002 /* ChatDictation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatDictation.swift; sourceTree = "<group>"; };
 		1498D2321E8E86230040F4C2 /* GeneratedPluginRegistrant.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = GeneratedPluginRegistrant.h; sourceTree = "<group>"; };
 		1498D2331E8E89220040F4C2 /* GeneratedPluginRegistrant.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = GeneratedPluginRegistrant.m; sourceTree = "<group>"; };
 		331C807B294A618700263BE5 /* RunnerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunnerTests.swift; sourceTree = "<group>"; };
@@ -80,6 +86,7 @@
 		97C146EE1CF9000F007C117D /* Runner.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Runner.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		97C146FB1CF9000F007C117D /* Base */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; name = Base; path = Base.lproj/Main.storyboard; sourceTree = "<group>"; };
 		97C146FD1CF9000F007C117D /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		B8F100000000000000000056 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		97C147001CF9000F007C117D /* Base */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; name = Base; path = Base.lproj/LaunchScreen.storyboard; sourceTree = "<group>"; };
 		97C147021CF9000F007C117D /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		A10000000000000000000001 /* SessionStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionStore.swift; sourceTree = "<group>"; };
@@ -95,6 +102,7 @@
 		A27000000000000000000011 /* StoredZIPReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StoredZIPReader.swift; sourceTree = "<group>"; };
 		A27000000000000000000012 /* SessionImporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionImporter.swift; sourceTree = "<group>"; };
 		A27000000000000000000013 /* SessionTransferBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionTransferBridge.swift; sourceTree = "<group>"; };
+		B8F100000000000000000052 /* AudioFileImport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioFileImport.swift; sourceTree = "<group>"; };
 		A26092000000000000000002 = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "en"; path = "en.lproj/Localizable.strings"; sourceTree = "<group>"; };
 		A26092000000000000000003 = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/Localizable.strings"; sourceTree = "<group>"; };
 		A26092010000000000000002 = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "en"; path = "en.lproj/InfoPlist.strings"; sourceTree = "<group>"; };
@@ -118,6 +126,7 @@
 			children = (
 				331C807B294A618700263BE5 /* RunnerTests.swift */,
 				A21000000000000000000004 /* m2 */,
+				B8F100000000000000000054 /* audio_import */,
 			);
 			path = RunnerTests;
 			sourceTree = "<group>";
@@ -167,15 +176,18 @@
 				A10000000000000000000007 /* CommittedAudioPlayer.swift */,
 				A10000000000000000000008 /* SessionExporter.swift */,
 				A21000000000000000000002 /* SpeakerTextContract.swift */,
+				C62400000000000000000002 /* ChatDictation.swift */,
 				A10000000000000000000009 /* Stage1S15Probe.swift */,
 				A10000000000000000000010 /* ProductSessionRepository.swift */,
 				A27000000000000000000011 /* StoredZIPReader.swift */,
 				A27000000000000000000012 /* SessionImporter.swift */,
 				A27000000000000000000013 /* SessionTransferBridge.swift */,
+				B8F100000000000000000052 /* AudioFileImport.swift */,
 				A26092000000000000000001 /* Localizable.strings */,
 				A26092010000000000000001 /* InfoPlist.strings */,
 				97C146FA1CF9000F007C117D /* Main.storyboard */,
 				97C146FD1CF9000F007C117D /* Assets.xcassets */,
+				B8F100000000000000000056 /* PrivacyInfo.xcprivacy */,
 				97C146FF1CF9000F007C117D /* LaunchScreen.storyboard */,
 				97C147021CF9000F007C117D /* Info.plist */,
 				1498D2321E8E86230040F4C2 /* GeneratedPluginRegistrant.h */,
@@ -279,6 +291,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				A21000000000000000000003 /* m2 in Resources */,
+				B8F100000000000000000053 /* audio_import in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -291,6 +304,7 @@
 				97C147011CF9000F007C117D /* LaunchScreen.storyboard in Resources */,
 				3B3967161E833CAA004F5970 /* AppFrameworkInfo.plist in Resources */,
 				97C146FE1CF9000F007C117D /* Assets.xcassets in Resources */,
+				B8F100000000000000000055 /* PrivacyInfo.xcprivacy in Resources */,
 				97C146FC1CF9000F007C117D /* Main.storyboard in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -355,11 +369,13 @@
 				A10000000000000000000017 /* CommittedAudioPlayer.swift in Sources */,
 				A10000000000000000000018 /* SessionExporter.swift in Sources */,
 				A21000000000000000000001 /* SpeakerTextContract.swift in Sources */,
+				C62400000000000000000001 /* ChatDictation.swift in Sources */,
 				A10000000000000000000019 /* Stage1S15Probe.swift in Sources */,
 				A10000000000000000000020 /* ProductSessionRepository.swift in Sources */,
 				A10000000000000000000021 /* StoredZIPReader.swift in Sources */,
 				A10000000000000000000022 /* SessionImporter.swift in Sources */,
 				A10000000000000000000023 /* SessionTransferBridge.swift in Sources */,
+				B8F100000000000000000051 /* AudioFileImport.swift in Sources */,
 				74858FAF1ED2DC5600515810 /* AppDelegate.swift in Sources */,
 				1498D2341E8E89220040F4C2 /* GeneratedPluginRegistrant.m in Sources */,
 				7884E8682EC3CC0700C636F2 /* SceneDelegate.swift in Sources */,

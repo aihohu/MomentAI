@@ -560,6 +560,199 @@ void main() {
     },
   );
 
+  group('recording preflight with a saved realtime choice', () {
+    LocalModelManager start({RealtimeModelRuntimeSwitcher? switcher}) {
+      final manager = _manager(
+        root: root,
+        catalog: catalog,
+        payloads: modelPayloads,
+        downloader: _Downloader(archiveBytes),
+      );
+      manager.attachRuntimeSwitcher(switcher ?? _Switcher());
+      addTearDown(manager.dispose);
+      return manager;
+    }
+
+    File tokens(int index) => File(
+      '${root.path}/installed/${catalog[index].id}/${catalog[index].installationName}/tokens.txt',
+    );
+    File pointer() => File('${root.path}/active_realtime_v1.json');
+
+    Future<LocalModelManager> installAndSelect() async {
+      final manager = start();
+      await manager.download(balancedRealtimeModelId);
+      await manager.activateRealtime(balancedRealtimeModelId);
+      return manager;
+    }
+
+    test(
+      'relaunch retains a missing selection and download restores it without a switch',
+      () async {
+        await installAndSelect();
+        final choice = await pointer().readAsString();
+        await tokens(1).delete();
+        final manager = start();
+        final missing = await manager.missingSelectedRealtimeModel();
+        expect(missing?.manifest.id, balancedRealtimeModelId);
+        expect(missing?.installed, isFalse);
+        expect(manager.snapshot.activeRealtimeModelId, balancedRealtimeModelId);
+        await expectLater(
+          manager.activeRealtimeModelFiles(),
+          throwsA(isA<LocalModelOperationException>()),
+        );
+        expect(await pointer().readAsString(), choice);
+        await manager.download(balancedRealtimeModelId);
+        expect(await manager.missingSelectedRealtimeModel(), isNull);
+        expect(
+          manager.snapshot.stateFor(balancedRealtimeModelId)?.phase,
+          LocalModelInstallPhase.active,
+        );
+        expect(
+          (await manager.activeRealtimeModelFiles()).modelId,
+          balancedRealtimeModelId,
+        );
+        expect(await pointer().readAsString(), choice);
+      },
+    );
+
+    test(
+      'same-size damage is detected and a verified replacement wins over the old install marker',
+      () async {
+        final manager = await installAndSelect();
+        expect(await manager.missingSelectedRealtimeModel(), isNull);
+        await tokens(1).writeAsBytes([8, 8, 8, 8], flush: true);
+        await tokens(1).setLastModified(DateTime.utc(2020, 1, 1));
+        final missing = await manager.missingSelectedRealtimeModel();
+        expect(missing?.phase, LocalModelInstallPhase.failed);
+        final restarted = start();
+        await restarted.initialize();
+        expect(
+          restarted.snapshot.stateFor(balancedRealtimeModelId)?.phase,
+          LocalModelInstallPhase.failed,
+        );
+        await restarted.download(balancedRealtimeModelId);
+        expect(await tokens(1).readAsBytes(), modelPayloads['tokens.txt']);
+        expect(await restarted.missingSelectedRealtimeModel(), isNull);
+      },
+    );
+
+    test(
+      'switching away from a missing previous model persists the requested replacement',
+      () async {
+        await installAndSelect();
+        await tokens(1).delete();
+        await tokens(0).writeAsBytes([42, 42, 42, 42], flush: true);
+        final switcher = _RecordingSwitcher(),
+            manager = start(switcher: switcher);
+        await manager.activateRealtime(lightweightRealtimeModelId);
+        expect(switcher.modelIds, [lightweightRealtimeModelId]);
+        expect(
+          manager.snapshot.activeRealtimeModelId,
+          lightweightRealtimeModelId,
+        );
+        expect(
+          manager.snapshot.stateFor(balancedRealtimeModelId)?.installed,
+          isFalse,
+        );
+        expect(
+          (await manager.activeRealtimeModelFiles()).modelId,
+          lightweightRealtimeModelId,
+        );
+        final next = start();
+        await next.initialize();
+        expect(next.snapshot.activeRealtimeModelId, lightweightRealtimeModelId);
+      },
+    );
+
+    test(
+      'switch commit failure unloads the new runtime if previous files are gone',
+      () async {
+        await installAndSelect();
+        await tokens(1).delete();
+        final switcher = _RecordingSwitcher(),
+            manager = start(switcher: switcher);
+        await manager.initialize();
+        await pointer().delete();
+        await Directory(pointer().path).create();
+        await expectLater(
+          manager.activateRealtime(lightweightRealtimeModelId),
+          throwsA(isA<FileSystemException>()),
+        );
+        expect(switcher.modelIds, [lightweightRealtimeModelId]);
+        expect(switcher.resets, 1);
+        expect(manager.snapshot.activeRealtimeModelId, balancedRealtimeModelId);
+        expect(
+          (await manager.missingSelectedRealtimeModel())?.manifest.id,
+          balancedRealtimeModelId,
+        );
+      },
+    );
+
+    test(
+      'bundled model is restored from package assets with no network download',
+      () async {
+        final manager = start();
+        await manager.initialize();
+        await tokens(0).delete();
+        expect(await manager.missingSelectedRealtimeModel(), isNull);
+        expect(await tokens(0).readAsBytes(), modelPayloads['tokens.txt']);
+        expect(
+          (await manager.activeRealtimeModelFiles()).modelId,
+          lightweightRealtimeModelId,
+        );
+      },
+    );
+
+    test(
+      'a damaged bundled asset leaves recording preflight available and can be retried offline',
+      () async {
+        // The manifest is the original release manifest; simulate a bundle read
+        // that returns the wrong bytes, then restore the asset for a retry.
+        final manager = start();
+        final original = modelPayloads['tokens.txt']!;
+        modelPayloads['tokens.txt'] = [42, 42, 42, 42];
+        await manager.initialize();
+        expect(manager.snapshot.initialized, isTrue);
+        expect(
+          manager.snapshot.stateFor(lightweightRealtimeModelId)?.installed,
+          isFalse,
+        );
+        final missing = await manager.missingSelectedRealtimeModel();
+        expect(missing?.manifest.id, lightweightRealtimeModelId);
+        expect(missing?.phase, LocalModelInstallPhase.failed);
+        modelPayloads['tokens.txt'] = original;
+        expect(await manager.missingSelectedRealtimeModel(), isNull);
+        expect(
+          (await manager.activeRealtimeModelFiles()).modelId,
+          lightweightRealtimeModelId,
+        );
+      },
+    );
+
+    test(
+      'corrupt or unknown preferences fall back to the bundled selection',
+      () async {
+        for (final value in [
+          'bad',
+          '{"schemaVersion":1,"modelId":"old-missing-id"}',
+          '{"schemaVersion":1,"modelId":"$senseVoiceRefinementModelId"}',
+        ]) {
+          await pointer().writeAsString(value);
+          final manager = start();
+          await manager.initialize();
+          expect(
+            (await manager.activeRealtimeModelFiles()).modelId,
+            lightweightRealtimeModelId,
+          );
+          expect(
+            await pointer().readAsString(),
+            contains(lightweightRealtimeModelId),
+          );
+        }
+      },
+    );
+  });
+
   test('successful switch persists and is restored after relaunch', () async {
     final first = _manager(
       root: root,
@@ -1012,6 +1205,7 @@ void main() {
     addTearDown(manager.dispose);
     expect(manager.catalog.map((model) => model.id), {
       lightweightRealtimeModelId,
+      bilingualRealtimeModelId,
       senseVoiceRefinementModelId,
       speakerDiarizationModelId,
     });
@@ -1021,6 +1215,25 @@ void main() {
   });
 
   test('official catalog defines verifiable model artifacts', () async {
+    final bilingual = OfficialLocalModelCatalog.models.firstWhere(
+      (model) => model.id == bilingualRealtimeModelId,
+    );
+    expect(bilingual.kind, LocalModelKind.realtime);
+    expect(bilingual.bundled, isFalse);
+    expect(bilingual.downloadByteCount, 60142871);
+    expect(bilingual.files.map((file) => file.logicalName), [
+      'encoder',
+      'decoder',
+      'joiner',
+      'tokens',
+    ]);
+    for (final artifact in bilingual.artifacts) {
+      expect(artifact.format, LocalModelArtifactFormat.directFile);
+      expect(
+        artifact.downloadSources.first.uri.pathSegments,
+        contains('e2382758de9a0219b4efe682b95af30b399db3b8'),
+      );
+    }
     final senseVoice = OfficialLocalModelCatalog.models.firstWhere(
       (manifest) => manifest.id == senseVoiceRefinementModelId,
     );
@@ -1432,6 +1645,9 @@ class _Switcher implements RealtimeModelRuntimeSwitcher {
   final bool fail;
 
   @override
+  Future<void> resetRealtimeModel() async {}
+
+  @override
   Future<void> switchToRealtimeModel(RealtimeModelFiles candidate) async {
     if (fail) throw StateError('injected switch failure');
   }
@@ -1439,6 +1655,12 @@ class _Switcher implements RealtimeModelRuntimeSwitcher {
 
 class _RecordingSwitcher implements RealtimeModelRuntimeSwitcher {
   final modelIds = <String>[];
+  int resets = 0;
+
+  @override
+  Future<void> resetRealtimeModel() async {
+    resets++;
+  }
 
   @override
   Future<void> switchToRealtimeModel(RealtimeModelFiles candidate) async {
@@ -1473,6 +1695,9 @@ class _DeferredSwitcher implements RealtimeModelRuntimeSwitcher {
   final started = Completer<void>();
   final finish = Completer<void>();
   int calls = 0;
+  @override
+  Future<void> resetRealtimeModel() async {}
+
   @override
   Future<void> switchToRealtimeModel(RealtimeModelFiles candidate) async {
     calls++;

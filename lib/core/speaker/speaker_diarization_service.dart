@@ -62,6 +62,7 @@ abstract interface class SpeakerDiarizationService {
   bool get hasActiveJobs;
 
   bool isProcessing(String directory);
+  bool cancel(String directory);
 
   Future<SpeakerDiarizationSnapshot> snapshot(String directory);
 
@@ -102,6 +103,9 @@ class SherpaSpeakerDiarizationService implements SpeakerDiarizationService {
   bool isProcessing(String directory) => _jobs.containsKey(directory);
 
   @override
+  bool cancel(String directory) => _jobs[directory]?.cancel() ?? false;
+
+  @override
   Future<SpeakerDiarizationSnapshot> snapshot(String directory) async {
     await _resultMutations[directory]?.future;
     final activeJob = _jobs[directory];
@@ -110,6 +114,7 @@ class SherpaSpeakerDiarizationService implements SpeakerDiarizationService {
         requestedSpeakerCount: activeJob.requestedSpeakerCount,
         document: activeJob.document,
         message: activeJob.progressMessage,
+        cancelling: activeJob.cancelled,
       );
     }
     return _persistedSnapshot(directory);
@@ -231,6 +236,8 @@ class SherpaSpeakerDiarizationService implements SpeakerDiarizationService {
     if (request.sessionId.isEmpty || request.directory.isEmpty) {
       throw ArgumentError('Session id and directory are required.');
     }
+    final job = _jobs[request.directory]!;
+    job.checkCancelled();
     final requestedSpeakerCount = request.requestedSpeakerCount;
     if (requestedSpeakerCount != null &&
         (requestedSpeakerCount < 1 ||
@@ -273,7 +280,8 @@ class SherpaSpeakerDiarizationService implements SpeakerDiarizationService {
     );
     final persisted = await _persistedSnapshot(request.directory);
     final persistedDocument = persisted.document;
-    _jobs[request.directory]?.document = persistedDocument;
+    job.document = persistedDocument;
+    job.checkCancelled();
     if (!request.forceRebuild &&
         persisted.status == SpeakerDiarizationStatus.ready &&
         persistedDocument != null &&
@@ -315,16 +323,25 @@ class SherpaSpeakerDiarizationService implements SpeakerDiarizationService {
       'startedAt': DateTime.now().toUtc().toIso8601String(),
       'requestedSpeakerCount': requestedSpeakerCount,
     };
+    job.checkCancelled();
     await _writeAtomically(taskFile, task);
     final progress = ReceivePort();
     final subscription = progress.listen((value) {
-      if (value is Map) _jobs[request.directory]?.updateProgress(value);
+      if (value is SendPort) {
+        job.worker = value;
+        if (job.cancelled) value.send(true);
+      } else if (value is Map) {
+        job.updateProgress(value);
+      }
     });
     message['progressPort'] = progress.sendPort;
     try {
+      job.checkCancelled();
       final result = await worker(message);
+      job.checkCancelled();
       final document = SpeakerDiarizationDocument.fromMap(result);
       _validateDocument(document);
+      job.committing = true;
       await _writeAtomically(file, {
         ...document.toMap(),
         'analysisRunId': runId,
@@ -337,6 +354,11 @@ class SherpaSpeakerDiarizationService implements SpeakerDiarizationService {
       }
       return document;
     } catch (error) {
+      if (job.cancelled) {
+        await taskFile.delete();
+        throw const SpeakerAnalysisCancelled();
+      }
+      job.committing = true;
       await _writeAtomically(taskFile, {
         ...task,
         'status': 'failed',
@@ -568,9 +590,23 @@ Future<Map<String, dynamic>> _runSpeakerWorkerInIsolate(
   Map<String, Object?> message,
 ) {
   final language = applicationLocale.languageCode;
-  return Isolate.run(() {
+  return Isolate.run(() async {
     setApplicationLanguage(language);
-    return _runSpeakerWorker(message);
+    var cancelled = false;
+    final commands = ReceivePort()..listen((_) => cancelled = true);
+    (message['progressPort'] as SendPort).send(commands.sendPort);
+    // Native diarization 1.13.5 ignores its callback return value. Yield at
+    // safe boundaries and release FFI resources through the normal finally.
+    Future<void> checkpoint() async {
+      await Future<void>.delayed(Duration.zero);
+      if (cancelled) throw const SpeakerAnalysisCancelled();
+    }
+
+    try {
+      return await _runSpeakerWorker(message, checkpoint);
+    } finally {
+      commands.close();
+    }
   });
 }
 
@@ -582,19 +618,30 @@ int speakerWindowClusterCount({
   required int? requestedSpeakerCount,
 }) => windows.length == 1 ? requestedSpeakerCount ?? -1 : -1;
 
-Map<String, dynamic> _runSpeakerWorker(Map<String, Object?> message) {
+Future<Map<String, dynamic>> _runSpeakerWorker(
+  Map<String, Object?> message,
+  Future<void> Function() checkpoint,
+) async {
   final fast =
       Platform.isAndroid || const bool.fromEnvironment('SPEAKER_FAST_WINDOWS');
   final total = Stopwatch()..start();
-  final candidate = _runSpeakerWorkerPass(message, fastWindows: fast);
+  final candidate = await _runSpeakerWorkerPass(
+    message,
+    checkpoint,
+    fastWindows: fast,
+  );
   if (candidate.remove('_requiresFullPass') != true) return candidate;
   if (_profileSpeaker) {
     debugPrint(
       'SPEAKER_PROFILE uncertain fast pass; using full-window fallback',
     );
   }
-  final result = _runSpeakerWorkerPass(message, fastWindows: false)
-    ..remove('_requiresFullPass');
+  final result = await _runSpeakerWorkerPass(
+    message,
+    checkpoint,
+    fastWindows: false,
+  );
+  result.remove('_requiresFullPass');
   result['processingMs'] = total.elapsedMilliseconds;
   result['realTimeFactor'] =
       total.elapsedMilliseconds * 16 / (message['sourceAudioSamples']! as int);
@@ -605,10 +652,12 @@ Map<String, dynamic> _runSpeakerWorker(Map<String, Object?> message) {
   return result;
 }
 
-Map<String, dynamic> _runSpeakerWorkerPass(
-  Map<String, Object?> message, {
+Future<Map<String, dynamic>> _runSpeakerWorkerPass(
+  Map<String, Object?> message,
+  Future<void> Function() checkpoint, {
   required bool fastWindows,
-}) {
+}) async {
+  await checkpoint();
   final watch = Stopwatch()..start();
   final threads = _speakerThreads > 0 ? _speakerThreads : 2;
   sherpa.initBindings(message['nativeLibraryPath'] as String?);
@@ -674,6 +723,7 @@ Map<String, dynamic> _runSpeakerWorkerPass(
   var requiresFullPass = false;
   try {
     for (var windowIndex = 0; windowIndex < windows.length; windowIndex++) {
+      await checkpoint();
       final window = windows[windowIndex];
       final port = message['progressPort'] as SendPort?;
       void report(String stage, [int processed = 0, int total = 0]) =>
@@ -698,6 +748,7 @@ Map<String, dynamic> _runSpeakerWorkerPass(
           return 0;
         },
       );
+      await checkpoint();
       report('alignment');
       if (_profileSpeaker) {
         debugPrint(
@@ -737,6 +788,7 @@ Map<String, dynamic> _runSpeakerWorkerPass(
         );
       }
       for (final localId in finalizedLocally ? const <int>[] : localIds) {
+        await checkpoint();
         final embedding = _embeddingForLocalSpeaker(
           extractor!,
           samples,
@@ -810,6 +862,7 @@ Map<String, dynamic> _runSpeakerWorkerPass(
     extractor?.free();
     diarizer.free();
   }
+  await checkpoint();
   (message['progressPort'] as SendPort?)?.send({'stage': 'finalizing'});
   final assignment = finalizedLocally
       ? const <int>[]
@@ -1076,6 +1129,21 @@ class _SpeakerDiarizationJob {
   int processed = 0;
   int total = 0;
   String stage = 'preparing';
+
+  bool cancelled = false;
+  bool committing = false;
+  SendPort? worker;
+
+  bool cancel() {
+    if (committing || cancelled) return false;
+    cancelled = true;
+    worker?.send(true);
+    return true;
+  }
+
+  void checkCancelled() {
+    if (cancelled) throw const SpeakerAnalysisCancelled();
+  }
 
   void updateProgress(Map value) {
     stage = value['stage'] as String? ?? stage;

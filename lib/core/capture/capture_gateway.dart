@@ -4,7 +4,11 @@ import '../../poc/poc_bridge.dart';
 abstract interface class CaptureGateway {
   Stream<PoCSnapshot> get events;
   Future<PoCSnapshot> snapshot();
-  Future<PoCSnapshot> start({required String title});
+  Future<PoCSnapshot> start({
+    required String title,
+    bool bailianRealtime = false,
+    bool recordingOnly = false,
+  });
   Future<PoCSnapshot> stop();
   Future<PoCSnapshot> pause();
   Future<PoCSnapshot> resume();
@@ -49,8 +53,15 @@ class ProductCaptureGateway implements CaptureGateway {
   Future<PoCSnapshot> snapshot() => _bridge.snapshot();
 
   @override
-  Future<PoCSnapshot> start({required String title}) =>
-      _bridge.start(title: title);
+  Future<PoCSnapshot> start({
+    required String title,
+    bool bailianRealtime = false,
+    bool recordingOnly = false,
+  }) => _bridge.start(
+    title: title,
+    bailianRealtime: bailianRealtime,
+    recordingOnly: recordingOnly,
+  );
 
   @override
   Future<PoCSnapshot> stop() => _bridge.stop();

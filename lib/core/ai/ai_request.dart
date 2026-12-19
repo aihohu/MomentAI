@@ -1,8 +1,17 @@
 import 'dart:convert';
 
+import 'package:crypto/crypto.dart';
 import 'package:momentai/l10n/app_localization.dart';
 
 import 'ai_models.dart';
+
+/// Keep the recorded order and wire format used by existing chat answers.
+String aiSourceSetFingerprint(List<String> fingerprints) =>
+    switch (fingerprints.length) {
+      0 => 'conversation-only-v1',
+      1 => fingerprints.single,
+      _ => sha256.convert(utf8.encode(jsonEncode(fingerprints))).toString(),
+    };
 
 class AiMessage {
   const AiMessage(this.role, this.content);
@@ -15,7 +24,9 @@ class AiMessage {
 class AiPreparedRequest {
   AiPreparedRequest._({
     required this.credentials,
-    required this.source,
+    required this.sources,
+    required this.ownerRecordingId,
+    required this.sourceFingerprint,
     required this.kind,
     required this.question,
     required this.messages,
@@ -24,13 +35,54 @@ class AiPreparedRequest {
     this.conversationId,
   });
   final AiCredentials credentials;
-  final AiSourceSnapshot source;
+  final String? ownerRecordingId;
+  final List<AiSourceSnapshot> sources;
+  AiSourceSnapshot? get source => sources.length == 1 ? sources.single : null;
+  final String sourceFingerprint;
   final AiRunKind kind;
   final String question;
   final List<AiMessage> messages;
   final int historyCount;
   final int omittedHistoryCount;
   final String? conversationId;
+
+  // Check a bounded number of short verbatim quotes. Provider timestamps,
+  // identifiers and links are never interpreted as navigation targets.
+  static final _quotedText = RegExp(
+    r'「([^「」\r\n]{2,240})」|“([^“”\r\n]{2,240})”|"([^"\r\n]{2,240})"',
+  );
+
+  List<AiCitation> resolveCitations(String answer) {
+    if (kind != AiRunKind.chat || sources.isEmpty) return const [];
+    final result = <(String, String, int), AiCitation>{};
+    final checked = <String>{};
+    for (final match in _quotedText.allMatches(answer).take(64)) {
+      final quote = (match[1] ?? match[2] ?? match[3]!).trim();
+      if (quote.length < 2 || !checked.add(quote)) continue;
+      final matching = sources
+          .where((s) => s.containsSentQuote(quote))
+          .take(2)
+          .toList();
+      if (matching.length != 1) continue;
+      final source = matching.single;
+      if (source.text.indexOf(quote) != source.text.lastIndexOf(quote)) {
+        continue;
+      }
+      final segments = source.segments
+          .where((s) => s.text.contains(quote))
+          .take(2)
+          .toList();
+      if (segments.length != 1) continue;
+      final segment = segments.single;
+      result.putIfAbsent((
+        source.sessionId,
+        segment.segmentId,
+        segment.startSample,
+      ), () => AiCitation.fromSegment(source.sessionId, source.title, segment));
+    }
+    return List.unmodifiable(result.values);
+  }
+
   int get characterCount =>
       messages.fold(0, (sum, item) => sum + item.content.length);
   String get preview => messages
@@ -38,6 +90,7 @@ class AiPreparedRequest {
       .map((item) => '${item.role}:\n${item.content}')
       .join('\n\n');
 
+  /// Existing recording-specific summary and chat, including archived sessions.
   static AiPreparedRequest create({
     required AiCredentials credentials,
     required AiSourceSnapshot source,
@@ -46,11 +99,58 @@ class AiPreparedRequest {
     String question = '',
     String? conversationId,
   }) {
-    if (document.sessionId != source.sessionId || source.text.trim().isEmpty) {
+    if (document.sessionId != source.sessionId) {
+      throw AiFailure(l10n.thisRecordingHasNoUsableTextFor);
+    }
+    return _build(
+      credentials,
+      [source],
+      kind,
+      document,
+      question,
+      conversationId,
+      ownerRecordingId: source.sessionId,
+    );
+  }
+
+  /// Only explicit, exact scope matches are eligible. Never load source data here.
+  static AiPreparedRequest chat({
+    required AiCredentials credentials,
+    required AiConversation conversation,
+    required List<AiSourceSnapshot> sources,
+    required AiDocument document,
+    required String question,
+  }) {
+    final byId = {for (final source in sources) source.sessionId: source};
+    if (sources.length != byId.length ||
+        sources.length != conversation.records.length ||
+        !conversation.recordIds.every(byId.containsKey)) {
+      throw AiFailure(l10n.chatScopeMismatch);
+    }
+    return _build(
+      credentials,
+      [for (final id in conversation.recordIds) byId[id]!],
+      AiRunKind.chat,
+      document,
+      question,
+      conversation.id,
+    );
+  }
+
+  static AiPreparedRequest _build(
+    AiCredentials credentials,
+    List<AiSourceSnapshot> sources,
+    AiRunKind kind,
+    AiDocument document,
+    String question,
+    String? conversationId, {
+    String? ownerRecordingId,
+  }) {
+    if (sources.any((source) => source.text.trim().isEmpty)) {
       throw AiFailure(l10n.thisRecordingHasNoUsableTextFor);
     }
     if (document.runs.length >= 100) {
-      throw AiFailure(l10n.thisRecordingHasSavedAiResultsDelete);
+      throw AiFailure(l10n.aiHistoryHasReachedItsLimitDelete);
     }
     question = question.trim();
     if (kind == AiRunKind.chat &&
@@ -58,12 +158,12 @@ class AiPreparedRequest {
       throw AiFailure(l10n.enterAQuestionOfNoMoreThan);
     }
     if (kind == AiRunKind.chat &&
-        (conversationId == null ||
-            !document.conversations.any(
-              (conversation) => conversation.id == conversationId,
-            ))) {
+        !document.conversations.any((c) => c.id == conversationId)) {
       throw AiFailure(l10n.thisConversationNoLongerExistsCreateOr);
     }
+    final fingerprint = aiSourceSetFingerprint([
+      for (final source in sources) source.fingerprint,
+    ]);
     final allHistory = document.runs
         .where(
           (run) =>
@@ -75,21 +175,28 @@ class AiPreparedRequest {
         .where(
           (run) =>
               run.status == AiRunStatus.complete &&
-              run.sourceFingerprint == source.fingerprint,
+              run.sourceFingerprint == fingerprint,
         )
         .toList();
-    // Explicit, bounded context window; old/failed/source-stale turns are not evidence.
     final recent = kind == AiRunKind.chat
         ? eligible.skip(eligible.length > 6 ? eligible.length - 6 : 0).toList()
         : <AiRun>[];
     final messages = <AiMessage>[
-      AiMessage('system', l10n.youAreARecordingAssistantAnswerOnly),
-      AiMessage(
-        'user',
-        l10n.theFollowingJsonContainsTheCompleteText(
-          (jsonEncode(source.payload)).toString(),
+      if (sources.isNotEmpty) ...[
+        AiMessage(
+          'system',
+          kind == AiRunKind.chat && sources.any((s) => s.segments.isNotEmpty)
+              ? '${l10n.youAreARecordingAssistantAnswerOnly}\n${l10n.chatVerbatimCitationInstruction}'
+              : l10n.youAreARecordingAssistantAnswerOnly,
         ),
-      ),
+        for (final source in sources)
+          AiMessage(
+            'user',
+            l10n.theFollowingJsonContainsTheCompleteText(
+              jsonEncode(source.payload),
+            ),
+          ),
+      ],
       for (final run in recent) ...[
         AiMessage('user', run.question),
         AiMessage('assistant', run.text),
@@ -101,9 +208,11 @@ class AiPreparedRequest {
             : question,
       ),
     ];
-    final request = AiPreparedRequest._(
+    return AiPreparedRequest._(
       credentials: credentials,
-      source: source,
+      sources: List.unmodifiable(sources),
+      ownerRecordingId: ownerRecordingId,
+      sourceFingerprint: fingerprint,
       kind: kind,
       question: kind == AiRunKind.chat ? question : '',
       messages: List.unmodifiable(messages),
@@ -113,6 +222,5 @@ class AiPreparedRequest {
           : 0,
       conversationId: kind == AiRunKind.chat ? conversationId : null,
     );
-    return request;
   }
 }

@@ -230,6 +230,12 @@ final class SessionStore {
     }
   }
 
+  func insertRecordingStart(recordingOnly: Bool) throws {
+    try insertEvent(
+      type: "session_started", sampleOffset: 0,
+      payload: recordingOnly ? ["recordingOnly": true] : [:])
+  }
+
   func insertEvent(type: String, sampleOffset: Int64, payload: [String: Any] = [:]) throws {
     try insertEventRecord(
       type: type,
@@ -791,8 +797,28 @@ final class SessionStore {
     return result
   }
 
-  func committedChunks(afterSample: Int64 = 0) throws -> [[String: Any]] {
+  // Recovery keeps the original rows for diagnostics. Audio consumers must
+  // agree on the verified prefix, including after the store has been reopened.
+  func readableChunks() throws -> [StoredChunk] {
     let ordered = try chunks().values.sorted { $0.index < $1.index }
+    guard let report = try recoveryReport(), report.corruptChunks > 0 else { return ordered }
+    guard report.nextChunkIndex >= 0, report.nextChunkIndex <= ordered.count else {
+      throw SessionStoreError.invalidSession
+    }
+    let prefix = Array(ordered.prefix(report.nextChunkIndex))
+    var total: Int64 = 0
+    for (index, chunk) in prefix.enumerated() {
+      guard chunk.index == index, chunk.sampleCount > 0,
+        chunk.sampleCount <= report.lastCommittedSample - total
+      else { throw SessionStoreError.invalidSession }
+      total += chunk.sampleCount
+    }
+    guard total == report.lastCommittedSample else { throw SessionStoreError.invalidSession }
+    return prefix
+  }
+
+  func committedChunks(afterSample: Int64 = 0) throws -> [[String: Any]] {
+    let ordered = try readableChunks()
     var startSample: Int64 = 0
     var result: [[String: Any]] = []
     for chunk in ordered {
@@ -1053,6 +1079,9 @@ final class SessionStore {
       "directory": directoryURL.path,
       "title": snapshot["title"] ?? "",
       "state": state,
+      "isAudioImport": FileManager.default.fileExists(
+        atPath: directoryURL.appendingPathComponent("audio_import.json").path),
+      "originalAudioName": ImportedAudioOriginal.read(directoryURL)?.name ?? "",
       "persistedState": persistedState,
       "statusReconciledForDisplay": state != persistedState,
       "startedAtWall": snapshot["startedAtWall"] ?? "",
@@ -1067,8 +1096,53 @@ final class SessionStore {
       "bookmarkCount": bookmarkCount,
       "recoveryCount": snapshot["recoveryCount"] ?? 0,
       "hasConfirmedGaps": state == "completed_with_gaps",
+      "hasTranscriptionGaps": try hasPendingTranscriptionGaps(),
       "exportAvailable": exportAvailable,
     ]
+  }
+
+  private func hasPendingTranscriptionGaps() throws -> Bool {
+    let statement = try prepare(
+      """
+      SELECT type, sample_offset, payload_json FROM events
+      WHERE type IN ('bailian_transcription_gap', 'bailian_transcription_gap_filled');
+      """)
+    defer { sqlite3_finalize(statement) }
+    var gaps = Set<Range<Int64>>()
+    var filled = Set<Range<Int64>>()
+    var result = sqlite3_step(statement)
+    while result == SQLITE_ROW {
+      let data = Data(columnText(statement, 2).utf8)
+      let payload = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+      let offset = sqlite3_column_int64(statement, 1)
+      if let payload, let start = payload["fromSample"] as? Int64,
+        let end = payload["toSample"] as? Int64, start == offset, start >= 0, end > start
+      {
+        if columnText(statement, 0) == "bailian_transcription_gap" {
+          gaps.insert(start..<end)
+        } else if let model = payload["modelId"] as? String,
+          !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+          let segments = payload["segments"] as? [[String: Any]], !segments.isEmpty
+        {
+          var cursor = start
+          let valid = segments.allSatisfy { segment in
+            guard let first = segment["startSample"] as? Int64,
+              let last = segment["endSample"] as? Int64,
+              first >= cursor, last > first, last <= end, let text = segment["text"] as? String,
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            else { return false }
+            cursor = last
+            return true
+          }
+          if valid { filled.insert(start..<end) }
+        }
+      }
+      result = sqlite3_step(statement)
+    }
+    guard result == SQLITE_DONE else {
+      throw SessionStoreError.sqlite("Cannot read transcription gaps.")
+    }
+    return !gaps.isSubset(of: filled)
   }
 
   func completeRecovery(_ report: StoredRecoveryReport) throws {
@@ -1425,5 +1499,44 @@ final class SessionStore {
 
   private var sqliteTransient: sqlite3_destructor_type {
     unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+  }
+}
+
+/// The portable import marker intentionally has no pointer to an original file.
+struct ImportedAudioOriginal {
+  let url: URL
+  let name: String
+  let hash: String
+
+  static func read(_ directory: URL) -> ImportedAudioOriginal? {
+    let root = directory.resolvingSymlinksInPath().standardizedFileURL
+    let marker = root.appendingPathComponent("audio_import.json")
+    guard marker.resolvingSymlinksInPath().path == marker.path,
+      let attributes = try? marker.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+      attributes.isRegularFile == true, let size = attributes.fileSize, size > 0, size <= 65536,
+      let bytes = try? Data(contentsOf: marker),
+      let info = (try? JSONSerialization.jsonObject(with: bytes)) as? [String: Any],
+      info["type"] as? String == "audio-import",
+      let path = info["sourcePath"] as? String, let hash = info["sha256"] as? String,
+      let original = info["originalName"] as? String,
+      hash.count == 64, hash.allSatisfy({ "0123456789abcdef".contains($0) })
+    else { return nil }
+    let ext = (path as NSString).pathExtension
+    guard ["mp3", "m4a", "wav"].contains(ext), path == "source/\(hash).\(ext)" else { return nil }
+    let url = root.appendingPathComponent(path)
+    guard url.resolvingSymlinksInPath().path == url.path,
+      (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+    else { return nil }
+    let leaf = (original.replacingOccurrences(of: "\\", with: "/") as NSString).lastPathComponent
+    let clean = leaf.components(
+      separatedBy: CharacterSet.controlCharacters.union(
+        CharacterSet(
+          charactersIn:
+            ":/\\\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\u{2066}\u{2067}\u{2068}\u{2069}"))
+    ).joined(separator: "_")
+    let name =
+      clean.utf8.count <= 255 && !clean.hasPrefix(".")
+        && (clean as NSString).pathExtension.lowercased() == ext ? clean : "audio.\(ext)"
+    return ImportedAudioOriginal(url: url, name: name, hash: hash)
   }
 }

@@ -211,6 +211,11 @@ final class SessionImporter {
       throw SessionImportError(NativeStrings.text("native_required_archive_files_are_missing_148"))
     }
     let id = try string(session, "sessionId")
+    if let raw = session["isAudioImport"] {
+      guard let flag = raw as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID() else {
+        throw SessionImportError(NativeStrings.text("native_invalid_recording_data_structure_147"))
+      }
+    }
     let allowed = CharacterSet(
       charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
     guard id.hasPrefix("session_"), id.count <= 160,
@@ -462,6 +467,13 @@ final class SessionImporter {
       throw SessionImportError(NativeStrings.text("native_unsupported_text_layer_state_171"))
     }
     let refined = status == "ready" || status == "partial"
+    if let raw = canonical["postTranscriptionSegments"] {
+      guard refined, transcripts.isEmpty else {
+        throw SessionImportError(
+          NativeStrings.text("native_invalid_source_fingerprint_or_segment_mapping_170"))
+      }
+      _ = try PortablePostTranscription.windows(raw, samples: samples)
+    }
     guard canonical["defaultTextLayer"] as? String == (refined ? "refined" : "live"),
       try !refined || (number(canonical, "composerVersion") == 4)
     else {
@@ -629,10 +641,19 @@ final class SessionImporter {
         "createdAt": canonical["createdAt"] as? String ?? "", "composerVersion": 4,
         "sourceTimelineFingerprint": canonical["sourceTimelineFingerprint"]!,
         "timelineProjection": projection,
-        "segments": [], "canonicalTokens": [], "imported": true,
+        "segments": try PortablePostTranscription.windows(
+          canonical["postTranscriptionSegments"] ?? [],
+          samples: (source["lastCommittedSample"] as! NSNumber).int64Value),
+        "canonicalTokens": [], "imported": true,
       ]
       try JSONSerialization.data(withJSONObject: refinement, options: [.sortedKeys]).write(
         to: directory.appendingPathComponent("full_text_refinement.json"), options: .atomic)
+    }
+    if source["isAudioImport"] as? Bool == true {
+      // The portable archive carries PCM, not the imported source container.
+      let marker = ["type": "audio-import", "restoredFrom": "portable-export-v1"]
+      try JSONSerialization.data(withJSONObject: marker).write(
+        to: directory.appendingPathComponent("audio_import.json"), options: .atomic)
     }
     let provenance: [String: Any] = [
       "schemaVersion": 1, "sourceSessionId": source["sessionId"]!,

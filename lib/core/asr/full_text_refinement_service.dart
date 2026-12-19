@@ -9,9 +9,11 @@ import 'package:sherpa_onnx/sherpa_onnx.dart' as sherpa;
 
 import '../../domain/audio/committed_audio_chunk.dart';
 import '../../domain/timeline/timeline_item.dart';
+import '../../domain/timeline/transcription_gap.dart';
 import '../../domain/transcript/refined_full_text.dart';
 import '../models/local_model_manifest.dart';
 import '../models/local_model_runtime.dart';
+import 'post_transcription.dart';
 
 const senseVoiceFullTextModelId = senseVoiceRefinementModelId;
 const _senseVoiceAssetDirectory = 'assets/$senseVoiceFullTextModelId';
@@ -111,6 +113,7 @@ class FullTextRefinementRequest {
     required this.chunks,
     required this.timeline,
     this.forceRebuild = false,
+    this.run,
   });
 
   final String sessionId;
@@ -118,6 +121,7 @@ class FullTextRefinementRequest {
   final List<CommittedAudioChunk> chunks;
   final List<TimelineItem> timeline;
   final bool forceRebuild;
+  final PostTranscriptionRun? run;
 }
 
 abstract interface class FullTextRefinementService {
@@ -144,7 +148,11 @@ class SenseVoiceFullTextRefinementService implements FullTextRefinementService {
   @override
   Future<FullTextRefinementSnapshot> snapshot(String directory) async {
     if (isRefining(directory)) {
-      return const FullTextRefinementSnapshot.processing();
+      final saved = await _readPersistedSnapshot(directory);
+      return FullTextRefinementSnapshot(
+        status: FullTextRefinementStatus.processing,
+        document: saved.document,
+      );
     }
     final saved = await _readPersistedSnapshot(directory);
     final failure = _failures[directory];
@@ -237,12 +245,18 @@ class SenseVoiceFullTextRefinementService implements FullTextRefinementService {
   @override
   Future<RefinedFullTextDocument> refine(FullTextRefinementRequest request) {
     final existing = _jobs[request.directory];
-    if (existing != null) return existing;
+    if (existing != null) {
+      if (request.run?.gap != null) throw StateError(l10n.manualRefinementBusy);
+      return existing;
+    }
     late final Future<RefinedFullTextDocument> job;
-    _failures.remove(request.directory);
+    if (request.run?.gap == null) _failures.remove(request.directory);
     job = _refineOnce(request)
         .catchError((Object error, StackTrace stack) {
-          _failures[request.directory] = error;
+          if (request.run?.gap == null &&
+              error is! PostTranscriptionCancelled) {
+            _failures[request.directory] = error;
+          }
           Error.throwWithStackTrace(error, stack);
         })
         .whenComplete(() {
@@ -263,16 +277,24 @@ class SenseVoiceFullTextRefinementService implements FullTextRefinementService {
     if (request.chunks.isEmpty) {
       throw StateError(l10n.noSavedAudioIsAvailableForRefinement);
     }
+    final run = request.run;
+    run?.checkCancelled();
     final chunks = request.chunks.toList(growable: false)
       ..sort((left, right) => left.index.compareTo(right.index));
     final sourceAudioSamples = chunks.last.endSample;
     final timelineSources = refinementTimelineSources(request.timeline);
     final timelineFingerprint = sourceTimelineFingerprint(timelineSources);
-    final existing = await _readPersistedSnapshot(request.directory);
-    final existingDocument = existing.document;
+    final gap = run?.gap;
+    final missing = gap == null
+        ? null
+        : _gapRanges(request, gap, sourceAudioSamples);
+    final existingDocument = gap == null
+        ? (await _readPersistedSnapshot(request.directory)).document
+        : null;
     if (!request.forceRebuild &&
         existingDocument != null &&
         existingDocument.modelId == senseVoiceFullTextModelId &&
+        existingDocument.requestedLanguage == (run?.language.name ?? 'auto') &&
         existingDocument.sourceAudioSamples == sourceAudioSamples &&
         existingDocument.sourceTimelineFingerprint == timelineFingerprint &&
         existingDocument.composerVersion == refinedTimelineComposerVersion &&
@@ -295,13 +317,22 @@ class SenseVoiceFullTextRefinementService implements FullTextRefinementService {
             modelPath: runtimeFiles.modelPath,
             tokensPath: runtimeFiles.tokensPath,
           );
-    final ranges = planFullTextRefinementRanges(
-      timeline: request.timeline,
-      sourceAudioSamples: sourceAudioSamples,
-    );
+    // Explicit transcription covers the whole recording, including stretches
+    // without live captions. Automatic cleanup retains the v1 range policy.
+    final ranges =
+        missing ??
+        (run != null
+            ? _fixedRanges(0, sourceAudioSamples)
+            : planFullTextRefinementRanges(
+                timeline: request.timeline,
+                sourceAudioSamples: sourceAudioSamples,
+              ));
     final message = <String, Object?>{
       'sessionId': request.sessionId,
       'directory': request.directory,
+      'language': run?.language.name ?? 'auto',
+      'wholeRecording': run != null,
+      'gapOnly': gap != null,
       'modelPath': modelFiles.modelPath,
       'tokensPath': modelFiles.tokensPath,
       'modelId': modelFiles.modelId,
@@ -315,21 +346,30 @@ class SenseVoiceFullTextRefinementService implements FullTextRefinementService {
           .toList(),
     };
 
+    final updates = run == null ? null : ReceivePort();
+    updates?.listen(run?.onMessage);
+    message['updates'] = updates?.sendPort;
     try {
-      final language = applicationLocale.languageCode;
-      final resultMap = await Isolate.run(() {
-        setApplicationLanguage(language);
-        return _runSenseVoiceWorker(message);
-      });
+      run?.checkCancelled();
+      final resultMap = await _decodeOffThread(
+        message,
+        applicationLocale.languageCode,
+      );
+      run?.checkCancelled();
       final document = RefinedFullTextDocument.fromMap(resultMap);
+      if (gap != null) return document;
+      run?.beginCommit();
       await _writeAtomically(
         File('${request.directory}/$_refinementFileName'),
         document.toMap(),
       );
       return document;
     } catch (error) {
+      if (run?.cancelled == true || error is PostTranscriptionCancelled) {
+        throw const PostTranscriptionCancelled();
+      }
       // A failed retry must not overwrite the last usable refinement.
-      if (existingDocument == null) {
+      if (gap == null && existingDocument == null) {
         await _writeAtomically(
           File('${request.directory}/$_refinementFileName'),
           <String, Object?>{
@@ -344,8 +384,37 @@ class SenseVoiceFullTextRefinementService implements FullTextRefinementService {
         );
       }
       rethrow;
+    } finally {
+      updates?.close();
     }
   }
+}
+
+List<FullTextRefinementRange> _gapRanges(
+  FullTextRefinementRequest request,
+  GapRange gap,
+  int samples,
+) {
+  final index = TranscriptionGapIndex(request.timeline);
+  if (gap.start < 0 ||
+      gap.end <= gap.start ||
+      gap.end > samples ||
+      !index.originals.containsKey(gap) ||
+      index.fills.containsKey(gap) ||
+      request.chunks.any(
+        (chunk) =>
+            chunk.sessionId != request.sessionId ||
+            chunk.directory != request.directory ||
+            chunk.sampleRate != 16000,
+      )) {
+    throw StateError(l10n.gapSourceChanged);
+  }
+  final ranges = index
+      .uncovered(gap, request.timeline)
+      .expand((p) => _fixedRanges(p.start, p.end))
+      .toList(growable: false);
+  if (ranges.isEmpty) throw StateError(l10n.gapSourceChanged);
+  return ranges;
 }
 
 bool _projectionMatchesSources(
@@ -772,11 +841,32 @@ Future<void> _writeAtomically(
     '${const JsonEncoder.withIndent('  ').convert(payload)}\n',
     flush: true,
   );
-  if (await destination.exists()) await destination.delete();
+  // Same-directory rename replaces the old text atomically on Android and iOS.
   await temporary.rename(destination.path);
 }
 
-Map<String, dynamic> _runSenseVoiceWorker(Map<String, Object?> message) {
+Future<Map<String, dynamic>> _decodeOffThread(
+  Map<String, Object?> message,
+  String uiLanguage,
+) => Isolate.run(() async {
+  setApplicationLanguage(uiLanguage);
+  final updates = message['updates'] as SendPort?;
+  final commands = updates == null ? null : ReceivePort();
+  var cancelled = false;
+  commands?.listen((_) => cancelled = true);
+  updates?.send(commands?.sendPort);
+  try {
+    return await _runSenseVoiceWorker(message, () => cancelled, updates);
+  } finally {
+    commands?.close();
+  }
+});
+
+Future<Map<String, dynamic>> _runSenseVoiceWorker(
+  Map<String, Object?> message,
+  bool Function() cancelled,
+  SendPort? updates,
+) async {
   sherpa.initBindings();
   final initializationWatch = Stopwatch()..start();
   final recognizer = sherpa.OfflineRecognizer(
@@ -784,7 +874,7 @@ Map<String, dynamic> _runSenseVoiceWorker(Map<String, Object?> message) {
       model: sherpa.OfflineModelConfig(
         senseVoice: sherpa.OfflineSenseVoiceModelConfig(
           model: message['modelPath']! as String,
-          language: 'auto',
+          language: message['language']! as String,
           useInverseTextNormalization: true,
         ),
         tokens: message['tokensPath']! as String,
@@ -823,6 +913,11 @@ Map<String, dynamic> _runSenseVoiceWorker(Map<String, Object?> message) {
 
   try {
     for (var windowIndex = 0; windowIndex < ranges.length; windowIndex += 1) {
+      if (updates != null) {
+        await Future<void>.delayed(Duration.zero);
+        if (cancelled()) throw const PostTranscriptionCancelled();
+        updates.send(windowIndex / ranges.length);
+      }
       final range = ranges[windowIndex];
       final samples = _readPcmRange(chunks, range);
       final stream = recognizer.createStream();
@@ -908,13 +1003,21 @@ Map<String, dynamic> _runSenseVoiceWorker(Map<String, Object?> message) {
     canonicalTokens: canonicalTokens,
     sources: timelineSources,
   );
-  final fullText = projectedFullText.isNotEmpty
+  final fullText = message['wholeRecording'] == true
+      ? (canonicalFullText.isNotEmpty
+            ? canonicalFullText
+            : composeRefinedFullText(segments))
+      : projectedFullText.isNotEmpty
       ? projectedFullText
       : canonicalFullText.isNotEmpty
       ? canonicalFullText
       : composeRefinedFullText(segments);
   if (fullText.trim().isEmpty) {
-    throw StateError(l10n.sensevoiceDidNotProduceAUsableTranscript);
+    throw StateError(
+      message['gapOnly'] == true
+          ? l10n.gapNoSpeech
+          : l10n.sensevoiceDidNotProduceAUsableTranscript,
+    );
   }
   final decodedSamples = ranges.fold<int>(
     0,
@@ -926,6 +1029,7 @@ Map<String, dynamic> _runSenseVoiceWorker(Map<String, Object?> message) {
     'status': 'ready',
     'sessionId': message['sessionId']! as String,
     'modelId': message['modelId']! as String,
+    'requestedLanguage': message['language'],
     'fullText': fullText,
     'sourceAudioSamples': sourceAudioSamples,
     'sampleRate': sampleRate,
@@ -973,6 +1077,7 @@ RefinedFullTextDocument _copyWithFullText(
 }) => RefinedFullTextDocument(
   sessionId: source.sessionId,
   modelId: source.modelId,
+  requestedLanguage: source.requestedLanguage,
   fullText: fullText,
   sourceAudioSamples: source.sourceAudioSamples,
   sampleRate: source.sampleRate,

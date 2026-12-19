@@ -2,6 +2,7 @@ import 'package:intl/date_symbol_data_local.dart';
 import 'package:intl/intl.dart';
 import 'package:momentai/l10n/app_localization.dart';
 
+import '../core/asr/bailian_settings.dart';
 import '../domain/session/session_summary.dart';
 
 String formatDuration(int milliseconds) {
@@ -13,11 +14,53 @@ String formatDuration(int milliseconds) {
   return '${two(hours)}:${two(minutes)}:${two(seconds)}';
 }
 
-String formatSessionDate(DateTime date) {
+String transcriptionGapLabel(int startSample, int endSample) {
+  final startMs = startSample ~/ 16;
+  final endMs = (endSample + 15) ~/ 16;
+  final subsecond = startMs ~/ 1000 == endMs ~/ 1000;
+  String timestamp(int ms) => subsecond
+      ? '${formatDuration(ms)}.${(ms % 1000).toString().padLeft(3, '0')}'
+      : formatDuration(ms);
+  return l10n.speechGap(timestamp(startMs), timestamp(endMs));
+}
+
+String formatSessionDate(DateTime date, {bool includeYear = false}) {
   initializeDateFormatting(l10n.localeName);
+  if (includeYear) {
+    return DateFormat.yMd(l10n.localeName).add_Hm().format(date.toLocal());
+  }
   final pattern = l10n.localeName == 'zh' ? 'M月d日 HH:mm' : 'MMM d, HH:mm';
   return DateFormat(pattern, l10n.localeName).format(date.toLocal());
 }
+
+String homeDayLabel(DateTime day, DateTime now) {
+  final local = day.toLocal();
+  final today = now.toLocal();
+  initializeDateFormatting(l10n.localeName);
+  final date = DateTime(local.year, local.month, local.day);
+  if (date == DateTime(today.year, today.month, today.day)) {
+    return l10n.homeToday;
+  }
+  if (date == DateTime(today.year, today.month, today.day - 1)) {
+    return l10n.yesterday;
+  }
+  if (date.year != today.year) {
+    return DateFormat.yMMMd(l10n.localeName).format(date);
+  }
+  return DateFormat.MMMd(l10n.localeName).format(date);
+}
+
+String sessionSourceLabel(SessionSummary session) {
+  if (session.importedFromSessionId.isNotEmpty) return l10n.homeArchiveOrigin;
+  return session.isAudioImport
+      ? l10n.homeImportedAudio
+      : l10n.homeLocalRecording;
+}
+
+String sessionDateLabel(SessionSummary session) =>
+    session.isAudioImport && session.importedFromSessionId.isEmpty
+    ? l10n.audioImportDate(formatSessionDate(session.startedAt))
+    : formatSessionDate(session.startedAt);
 
 String defaultSessionTitle(DateTime date) =>
     l10n.recordingAtDate(formatSessionDate(date));
@@ -56,4 +99,29 @@ String? localizedTextLayer(String? value) => switch (value) {
   '精修文字' => l10n.refinedText,
   '实时原文' => l10n.originalTranscript,
   _ => value,
+};
+
+String bailianAddressLabel(BailianEndpointInfo info, AppLocalizations s) {
+  final region = info.region == BailianRegion.beijing
+      ? s.bailianBeijing
+      : s.bailianSingapore;
+  final workspace = info.workspaceId;
+  return '$region · ${workspace == null ? s.bailianSharedAddress : s.bailianWorkspace(workspace)}';
+}
+
+/// Friendly labels are presentation only. Keep aliases, profile IDs and
+/// provider model IDs untouched when switching languages or connections.
+String bailianModelLabel(String id, AppLocalizations s, {String alias = ''}) {
+  if (alias.isNotEmpty) return alias;
+  return switch (id) {
+    bailianModel => s.liveGeneral,
+    bailianParaformerModel => s.liveMixed,
+    _ => id,
+  };
+}
+
+String bailianModelHint(String id, AppLocalizations s) => switch (id) {
+  bailianModel => s.liveGeneralHint,
+  bailianParaformerModel => s.liveMixedHint,
+  _ => id,
 };

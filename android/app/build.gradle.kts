@@ -50,7 +50,8 @@ android {
             abiFilters.clear()
             abiFilters.add("arm64-v8a")
         }
-        versionCode = flutter.versionCode
+        // v0.1.0 shipped with code 12. Android upgrades keep a separate monotonic code.
+        versionCode = maxOf(providers.gradleProperty("momentaiAndroidVersionCode").get().toInt(), flutter.versionCode)
         versionName = flutter.versionName
     }
 
@@ -79,7 +80,7 @@ android {
             enableSplit = false
         }
     }
-    sourceSets.getByName("androidTest").assets.srcDir("../../test/fixtures/m2")
+    sourceSets.getByName("androidTest").assets.srcDirs("../../test/fixtures/m2", "../../test/fixtures/audio_import")
 }
 
 kotlin {

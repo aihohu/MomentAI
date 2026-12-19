@@ -20,6 +20,11 @@ class PoCSnapshot {
     required this.asrDroppedSamples,
     required this.asrFailedSamples,
     required this.directory,
+    this.bailianRealtime = false,
+    this.recordingOnly = false,
+    this.cloudStoppedAtSample,
+    this.localFromSample,
+    int? lastCommittedSample,
     this.sessionId = '',
     this.event,
     this.error,
@@ -35,7 +40,7 @@ class PoCSnapshot {
     this.totalUserPausedMs = 0,
     this.currentUserPauseMs = 0,
     this.canResumeAfterInterruption = false,
-  });
+  }) : committedSamples = lastCommittedSample ?? committedMs * 16;
 
   factory PoCSnapshot.idle() => const PoCSnapshot(
     state: 'idle',
@@ -62,6 +67,11 @@ class PoCSnapshot {
       committedMs: numberValue(map['committedMs']),
       rpoMs: numberValue(map['rpoMs']),
       chunkCount: numberValue(map['chunkCount']),
+      lastCommittedSample: (map['lastCommittedSample'] as num?)?.toInt(),
+      bailianRealtime: map['bailianRealtime'] == true,
+      recordingOnly: map['recordingOnly'] == true,
+      cloudStoppedAtSample: (map['cloudStoppedAtSample'] as num?)?.toInt(),
+      localFromSample: (map['localFromSample'] as num?)?.toInt(),
       asrMode: asr['mode']?.toString() ?? 'normal',
       asrQueueDepth: numberValue(asr['queueDepth']),
       asrDroppedBuffers: numberValue(asr['droppedBuffers']),
@@ -95,6 +105,11 @@ class PoCSnapshot {
   final int committedMs;
   final int rpoMs;
   final int chunkCount;
+  final bool bailianRealtime;
+  final bool recordingOnly;
+  final int? cloudStoppedAtSample;
+  final int? localFromSample;
+  final int committedSamples;
   final String asrMode;
   final int asrQueueDepth;
   final int asrDroppedBuffers;
@@ -332,7 +347,11 @@ class SessionExportResult {
 abstract interface class PoCBridge {
   Stream<PoCSnapshot> get events;
   Stream<PlaybackSnapshot> get playbackEvents;
-  Future<PoCSnapshot> start({String title = 'Stage 1 Capture Alpha'});
+  Future<PoCSnapshot> start({
+    String title = 'Stage 1 Capture Alpha',
+    bool bailianRealtime = false,
+    bool recordingOnly = false,
+  });
   Future<PoCSnapshot> stop();
   Future<PoCSnapshot> pauseRecording();
   Future<PoCSnapshot> resumeRecording();
@@ -372,7 +391,11 @@ abstract interface class PoCBridge {
     required int sampleOffset,
     required String anchorId,
     required String anchorType,
+    double speed = 1,
+    int? endSample,
+    bool playImmediately = true,
   });
+  Future<void> setPlaybackSpeed(double speed);
   Future<PlaybackSoundSettings> getPlaybackSound();
   Future<PlaybackSoundSettings> setPlaybackSound(
     PlaybackSoundSettings settings,
@@ -384,7 +407,18 @@ abstract interface class PoCBridge {
   Future<void> terminateForRecoveryTest();
 }
 
-class NativePoCBridge implements PoCBridge {
+abstract interface class RecordingCloudControl {
+  Future<void> stopCloudAudio(String sessionId, {required bool useLocal});
+}
+
+class NativePoCBridge implements PoCBridge, RecordingCloudControl {
+  @override
+  Future<void> stopCloudAudio(String sessionId, {required bool useLocal}) =>
+      _methods.invokeMethod<void>('stopCloudAudio', {
+        'sessionId': sessionId,
+        'useLocal': useLocal,
+      });
+
   static const _methods = MethodChannel('org.hohu.momentai.poc/methods');
   static const _eventChannel = EventChannel('org.hohu.momentai.poc/events');
   static const _playbackEventChannel = EventChannel(
@@ -416,10 +450,20 @@ class NativePoCBridge implements PoCBridge {
   }
 
   @override
-  Future<PoCSnapshot> start({String title = 'Stage 1 Capture Alpha'}) async {
+  Future<PoCSnapshot> start({
+    String title = 'Stage 1 Capture Alpha',
+    bool bailianRealtime = false,
+    bool recordingOnly = false,
+  }) async {
     ensureMobile();
     return PoCSnapshot.fromMap(
-      mapValue(await _methods.invokeMethod<Object?>('start', {'title': title})),
+      mapValue(
+        await _methods.invokeMethod<Object?>('start', {
+          'title': title,
+          if (recordingOnly) 'recordingOnly': true,
+          if (bailianRealtime && !recordingOnly) 'bailianRealtime': true,
+        }),
+      ),
     );
   }
 
@@ -626,6 +670,9 @@ class NativePoCBridge implements PoCBridge {
     required int sampleOffset,
     required String anchorId,
     required String anchorType,
+    double speed = 1,
+    int? endSample,
+    bool playImmediately = true,
   }) async {
     ensureMobile();
     return PlaybackSnapshot.fromMap(
@@ -635,9 +682,18 @@ class NativePoCBridge implements PoCBridge {
           'sampleOffset': sampleOffset,
           'anchorId': anchorId,
           'anchorType': anchorType,
+          'speed': speed,
+          'endSample': ?endSample,
+          if (!playImmediately) 'playImmediately': false,
         }),
       ),
     );
+  }
+
+  @override
+  Future<void> setPlaybackSpeed(double speed) async {
+    ensureMobile();
+    await _methods.invokeMethod<void>('setPlaybackSpeed', {'speed': speed});
   }
 
   @override

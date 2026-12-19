@@ -14,6 +14,71 @@ import 'package:momentai/product/pages/session_ai_page.dart';
 
 void main() {
   testWidgets(
+    'failed or interrupted regeneration leaves the last successful summary readable after reopening',
+    (tester) async {
+      final store = _DocumentStore();
+      final provider = _Provider(response: '完整访谈结论');
+      final services = AiServices(
+        credentials: _CredentialStore(_catalog()),
+        provider: provider,
+        documentStore: (_) => store,
+      );
+      Future<void> open() async {
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: SingleChildScrollView(
+                child: SessionAiSummaryPane(
+                  sessionId: 'session_1',
+                  services: services,
+                  store: store,
+                  loadSource: _source,
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+      }
+
+      Future<void> tap(Finder target) async {
+        await tester.ensureVisible(target);
+        await tester.pumpAndSettle();
+        await tester.tap(target);
+        await tester.pumpAndSettle();
+      }
+
+      final send = find.byKey(const Key('ai-generate'));
+      await open();
+      await tap(send);
+      final original = store.document.runs.single;
+      await tap(find.byTooltip(l10n.summaryActions));
+      await tap(find.text(l10n.regenerate));
+      provider.failNext = true;
+      await tap(send);
+      expect(store.document.runs.last.status, AiRunStatus.failed);
+      expect(find.textContaining('模拟请求失败'), findsOneWidget);
+      expect(find.textContaining('完整访谈结论'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+      store.document = AiDocument('session_1', [
+        original,
+        store.document.runs.last.withResult(
+          status: AiRunStatus.interrupted,
+          text: '中断的部分',
+        ),
+      ]);
+      await open();
+      expect(find.textContaining('完整访谈结论'), findsOneWidget);
+      expect(find.textContaining('中断的部分'), findsOneWidget);
+      expect(provider.calls, 2);
+      await tap(find.byTooltip(l10n.summaryActions));
+      await tap(find.text(l10n.regenerate));
+      await tap(send);
+      expect(store.document.runs.last.status, AiRunStatus.complete);
+      expect(find.textContaining('中断的部分'), findsNothing);
+    },
+  );
+  testWidgets(
     'summary and chat retain history across navigation and clearing',
     (tester) async {
       final store = _DocumentStore();
@@ -78,6 +143,13 @@ void main() {
       await tester.tap(find.byTooltip(l10n.summaryActions));
       await tester.pumpAndSettle();
       await tester.tap(find.text(l10n.regenerate));
+      await tester.pumpAndSettle();
+      expect(
+        engine.document.runs.where((r) => r.kind == AiRunKind.summary),
+        hasLength(1),
+      );
+      await tester.ensureVisible(find.byKey(const Key('ai-generate')));
+      await tester.tap(find.byKey(const Key('ai-generate')));
       await tester.pumpAndSettle();
       var saved = await store.read('session_1');
       expect(saved.runs.where((r) => r.kind == AiRunKind.summary).length, 2);
@@ -153,7 +225,13 @@ void main() {
                   sessionId: 'session_1',
                   services: services,
                   store: store,
-                  loadSource: _source,
+                  loadSource: () async => AiSourceSnapshot(
+                    sessionId: source.sessionId,
+                    title: source.title,
+                    text: source.text,
+                    textLayer: l10n.refinedText,
+                    hasGaps: source.hasGaps,
+                  ),
                 ),
               ],
             ),
@@ -164,6 +242,10 @@ void main() {
       expect(find.byKey(const Key('ai-summary-structured')), findsOneWidget);
       expect(find.text('保留历史中文内容'), findsOneWidget);
       expect(store.document.runs.single.text, saved);
+      expect(
+        find.text(l10n.theRecordingTextOrSpeakersHaveChanged),
+        findsNothing,
+      );
       expect(provider.calls, 0);
       expect(tester.takeException(), isNull);
     },
@@ -213,7 +295,10 @@ void main() {
       );
       await tester.pumpWidget(page('before'));
       await tester.pumpAndSettle();
-      expect(find.textContaining('这是旧版本总结'), findsNothing);
+      expect(
+        find.text(l10n.theRecordingTextOrSpeakersHaveChanged),
+        findsNothing,
+      );
       current = AiSourceSnapshot(
         sessionId: old.sessionId,
         title: old.title,
@@ -224,7 +309,10 @@ void main() {
       );
       await tester.pumpWidget(page('after'));
       await tester.pumpAndSettle();
-      expect(find.textContaining('这是旧版本总结'), findsOneWidget);
+      expect(
+        find.text(l10n.theRecordingTextOrSpeakersHaveChanged),
+        findsOneWidget,
+      );
       expect(provider.calls, 0);
       expect(store.document.runs.single.text, '已保存总结');
       expect(tester.takeException(), isNull);
@@ -354,7 +442,7 @@ void main() {
     expect(editable.focusNode.hasFocus, isFalse);
   });
 
-  testWidgets('summary pane is independent and reuses app-wide consent', (
+  testWidgets('summary pane presents its scope inline for a single send', (
     tester,
   ) async {
     final credentials = _CredentialStore(_catalog());
@@ -385,11 +473,135 @@ void main() {
     await tester.tap(find.byKey(const Key('ai-generate')));
     await tester.pump();
     await tester.pump(const Duration(seconds: 1));
-    await tester.ensureVisible(find.byKey(const Key('ai-confirm-send')));
-    await tester.tap(find.byKey(const Key('ai-confirm-send')));
+    expect(find.byKey(const Key('ai-confirm-send')), findsNothing);
     await tester.pumpAndSettle();
     expect(provider.calls, 1);
     expect(find.byKey(const Key('ai-markdown-content')), findsOneWidget);
+  });
+
+  testWidgets(
+    'revised text, a failed request and an unsaved result each follow their own send path',
+    (tester) async {
+      final credentials = _CredentialStore(
+        _catalog().withRemoteProcessingConsent(granted: true),
+      );
+      final provider = _Provider()..failNext = true;
+      final store = _DocumentStore();
+      final services = AiServices(
+        credentials: credentials,
+        provider: provider,
+        documentStore: (_) => store,
+      );
+      var source = await _source();
+      Widget pane() => MaterialApp(
+        home: Scaffold(
+          body: ListView(
+            children: [
+              SessionAiSummaryPane(
+                sessionId: 'session_1',
+                services: services,
+                store: store,
+                loadSource: () async => source,
+              ),
+            ],
+          ),
+        ),
+      );
+      Future<void> tap(Finder button) async {
+        await tester.ensureVisible(button);
+        await tester.pumpAndSettle();
+        await tester.tap(button);
+        await tester.pumpAndSettle();
+      }
+
+      final send = find.byKey(const Key('ai-generate'));
+      await tester.pumpWidget(pane());
+      await tester.pumpAndSettle();
+      source = AiSourceSnapshot(
+        sessionId: 'session_1',
+        title: '周五产品访谈',
+        text: '修改后的访谈。',
+        textLayer: '精修文字',
+        hasGaps: false,
+        speakerText: {
+          'segments': [
+            {'speaker': '主持人', 'text': '修改后的访谈。'},
+          ],
+        },
+      );
+      await tap(send);
+      expect(provider.calls, 0);
+      expect(find.text(l10n.summaryReviewChanged), findsOneWidget);
+      expect(find.text(l10n.aiHubSpeakerPayload), findsOneWidget);
+      await tap(send);
+      expect(provider.calls, 1);
+      expect(store.document.runs.single.status, AiRunStatus.failed);
+      expect(send, findsOneWidget);
+      expect(provider.sent, contains('主持人'));
+      expect(provider.sent, isNot(contains('这是待总结的完整原文')));
+      store.failResult = true;
+      await tap(send);
+      expect(provider.calls, 2);
+      expect(send, findsNothing);
+      await tap(find.byKey(const Key('ai-retry-save')));
+      expect(provider.calls, 2);
+      expect(store.document.runs.last.status, AiRunStatus.complete);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpWidget(pane());
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('ai-markdown-content')), findsOneWidget);
+      expect(send, findsNothing);
+      await tap(find.byTooltip(l10n.summaryActions));
+      await tap(find.text(l10n.regenerate));
+      expect(send, findsOneWidget);
+      await tap(find.text(l10n.cancel));
+      expect(send, findsNothing);
+      expect(provider.calls, 2);
+    },
+  );
+
+  testWidgets('leaving the detail before source checks complete never sends', (
+    tester,
+  ) async {
+    final credentials = _CredentialStore(_catalog());
+    final provider = _Provider();
+    final store = _DocumentStore();
+    final services = AiServices(
+      credentials: credentials,
+      provider: provider,
+      documentStore: (_) => store,
+    );
+    final pending = Completer<AiSourceSnapshot>();
+    var reads = 0;
+    final busy = <bool>[];
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: ListView(
+            children: [
+              SessionAiSummaryPane(
+                sessionId: 'session_1',
+                services: services,
+                store: store,
+                loadSource: () => ++reads == 1 ? _source() : pending.future,
+                onBusyChanged: busy.add,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final send = find.byKey(const Key('ai-generate'));
+    await tester.ensureVisible(send);
+    await tester.tap(send);
+    await tester.pump();
+    await tester.pumpWidget(const SizedBox());
+    pending.complete(await _source());
+    await tester.pumpAndSettle();
+    expect(provider.calls, 0);
+    expect(busy.last, isFalse);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('structured summary follows the approved editorial hierarchy', (
@@ -429,8 +641,7 @@ void main() {
     await tester.tap(find.byKey(const Key('ai-generate')));
     await tester.pump();
     await tester.pump(const Duration(seconds: 1));
-    await tester.ensureVisible(find.byKey(const Key('ai-confirm-send')));
-    await tester.tap(find.byKey(const Key('ai-confirm-send')));
+    expect(find.byKey(const Key('ai-confirm-send')), findsNothing);
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('ai-summary-structured')), findsOneWidget);
     expect(find.text('先完成 AI 验收。'), findsOneWidget);
@@ -460,7 +671,9 @@ void main() {
       expect(find.textContaining('2 个模型'), findsOneWidget);
       expect(find.byTooltip('服务操作'), findsNothing);
 
-      await tester.tap(find.text('Test Service'));
+      await tester.tap(find.byKey(const Key('ai-vendor-custom')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('ai-edit-connection')));
       await tester.pumpAndSettle();
       final keyField = tester.widget<TextField>(
         find.byKey(const Key('ai-api-key')),
@@ -588,16 +801,25 @@ class _CredentialStore implements AiCredentialStore {
 
 class _DocumentStore implements AiDocumentStore {
   AiDocument document = AiDocument('session_1', const []);
+  bool failResult = false;
   @override
   Future<AiDocument> read(String sessionId) async => document;
   @override
-  Future<void> save(AiDocument value) async => document = value;
+  Future<void> save(AiDocument value) async {
+    if (failResult && value.runs.lastOrNull?.status == AiRunStatus.complete) {
+      failResult = false;
+      throw StateError('Simulated disk write failure');
+    }
+    document = value;
+  }
 }
 
 class _Provider implements AiProvider {
   _Provider({this.response = '# 模拟 AI 结果\n\n- 要点'});
 
   final String response;
+  bool failNext = false;
+  String sent = '';
   int calls = 0;
   @override
   Stream<AiStreamEvent> generate(
@@ -606,6 +828,11 @@ class _Provider implements AiProvider {
     AiCancellation cancellation,
   ) async* {
     calls++;
+    sent = messages.map((message) => message.content).join('\n');
+    if (failNext) {
+      failNext = false;
+      throw AiFailure('模拟请求失败');
+    }
     cancellation.check();
     yield AiStreamEvent(text: response);
     yield const AiStreamEvent(finished: true, totalTokens: 9);

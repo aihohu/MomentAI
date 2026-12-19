@@ -8,6 +8,10 @@ const maximumSpeakerEditHistory = 20;
 
 enum SpeakerEditKind { rename, merge, undo }
 
+class SpeakerAnalysisCancelled implements Exception {
+  const SpeakerAnalysisCancelled();
+}
+
 class SpeakerEdit {
   const SpeakerEdit.rename(String speakerId, String name)
     : this._(SpeakerEditKind.rename, speakerId, name);
@@ -73,6 +77,56 @@ class SpeakerDiarizationSegment {
     'startSample': startSample,
     'endSample': endSample,
   };
+}
+
+/// Prefer an isolated sample of the selected voice. Segments can overlap
+/// after diarization; subtract other voices before picking the longest clip.
+({SpeakerDiarizationSegment clip, bool overlapping})? speakerPreviewRange(
+  SpeakerDiarizationDocument document,
+  String speakerId,
+) {
+  final segments = document.effectiveSegments
+    ..sort((a, b) => a.startSample.compareTo(b.startSample));
+  final others = segments.where((s) => s.speakerId != speakerId).toList();
+  SpeakerDiarizationSegment? best;
+  final limit = document.sampleRate * 5;
+  var firstOther = 0;
+  void consider(int start, int end) {
+    if (end <= start || end - start <= (best?.sampleCount ?? 0)) return;
+    best = SpeakerDiarizationSegment(
+      speakerId: speakerId,
+      startSample: start,
+      endSample: end - start > limit ? start + limit : end,
+    );
+  }
+
+  for (final segment in segments.where((s) => s.speakerId == speakerId)) {
+    var start = segment.startSample;
+    final end = segment.endSample;
+    while (firstOther < others.length &&
+        others[firstOther].endSample <= start) {
+      firstOther++;
+    }
+    for (
+      var i = firstOther;
+      i < others.length && others[i].startSample < end;
+      i++
+    ) {
+      final other = others[i];
+      consider(start, other.startSample);
+      if (other.endSample > start) start = other.endSample;
+      if (start >= end) break;
+    }
+    consider(start, end);
+    if (best?.sampleCount == limit) break;
+  }
+  if (best != null) return (clip: best!, overlapping: false);
+  // A speaker can be present only during overlapping speech. Keep that audio
+  // available to review, with an explicit overlap label in the editor.
+  final shared = segments.where((s) => s.speakerId == speakerId).firstOrNull;
+  if (shared == null) return null;
+  consider(shared.startSample, shared.endSample);
+  return (clip: best!, overlapping: true);
 }
 
 class SpeakerDiarizationDocument {
@@ -404,18 +458,23 @@ class SpeakerDiarizationSnapshot {
     this.document,
     this.message,
     this.requestedSpeakerCount,
+    this.cancelling = false,
   });
 
   const SpeakerDiarizationSnapshot.unavailable({this.message})
     : status = SpeakerDiarizationStatus.unavailable,
       document = null,
+      cancelling = false,
       requestedSpeakerCount = null;
 
   const SpeakerDiarizationSnapshot.processing({
     this.requestedSpeakerCount,
     this.document,
     this.message,
+    this.cancelling = false,
   }) : status = SpeakerDiarizationStatus.processing;
+
+  final bool cancelling;
 
   final SpeakerDiarizationStatus status;
   final SpeakerDiarizationDocument? document;

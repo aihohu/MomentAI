@@ -5,6 +5,7 @@ import '../../domain/timeline/timeline_item.dart';
 import '../../domain/transcript/refined_full_text.dart';
 import '../../poc/poc_bridge.dart';
 import '../asr/full_text_refinement_service.dart';
+import '../asr/post_transcription.dart';
 import '../asr/stage1_transcription_controller.dart';
 import '../speaker/speaker_diarization_service.dart';
 
@@ -15,9 +16,11 @@ abstract interface class SessionExperienceGateway {
 
   bool isTranscriptionFinishing(String sessionId);
   TranscriptionPhase transcriptionPhase(String sessionId);
+  PostTranscriptionRun? postRun(String sessionId);
   Future<void> refineFullText({
     required String sessionId,
     required String directory,
+    PostTranscriptionRun? run,
     bool forceRebuild = false,
   });
   Future<void> recoverTranscription({
@@ -32,6 +35,7 @@ abstract interface class SessionExperienceGateway {
     int? requestedSpeakerCount,
     bool forceRebuild = false,
   });
+  bool cancelSpeakerAnalysis(String directory);
   Future<void> deleteSpeakerDiarization(String directory);
   Future<SpeakerDiarizationDocument> editSpeakers(
     String directory, {
@@ -44,7 +48,11 @@ abstract interface class SessionExperienceGateway {
     required int sampleOffset,
     required String anchorId,
     required String anchorType,
+    double speed = 1,
+    int? endSample,
+    bool playImmediately = true,
   });
+  Future<void> setPlaybackSpeed(double speed);
   Future<PlaybackSoundSettings> getPlaybackSound();
   Future<PlaybackSoundSettings> setPlaybackSound(
     PlaybackSoundSettings settings,
@@ -57,7 +65,12 @@ abstract interface class SessionExperienceGateway {
   Future<void> shareExport(String archivePath);
 }
 
-class ProductSessionExperienceGateway implements SessionExperienceGateway {
+abstract interface class SessionTextRevisions {
+  int textRevision(String sessionId);
+}
+
+class ProductSessionExperienceGateway
+    implements SessionExperienceGateway, SessionTextRevisions {
   const ProductSessionExperienceGateway(
     this._bridge, {
     this.transcriptionController,
@@ -74,6 +87,10 @@ class ProductSessionExperienceGateway implements SessionExperienceGateway {
 
   @override
   Stream<PlaybackSnapshot> get playbackEvents => _bridge.playbackEvents;
+
+  @override
+  int textRevision(String sessionId) =>
+      transcriptionController?.textRevision(sessionId) ?? 0;
 
   @override
   bool isTranscriptionFinishing(String sessionId) =>
@@ -95,9 +112,14 @@ class ProductSessionExperienceGateway implements SessionExperienceGateway {
   }
 
   @override
+  PostTranscriptionRun? postRun(String sessionId) =>
+      transcriptionController?.postRun(sessionId);
+
+  @override
   Future<void> refineFullText({
     required String sessionId,
     required String directory,
+    PostTranscriptionRun? run,
     bool forceRebuild = false,
   }) {
     final controller = transcriptionController;
@@ -109,6 +131,7 @@ class ProductSessionExperienceGateway implements SessionExperienceGateway {
       return Future.error(StateError(l10n.manualRefinementBusy));
     }
     return controller.refineSavedSession(
+      run: run,
       sessionId: sessionId,
       directory: directory,
       forceRebuild: forceRebuild,
@@ -141,6 +164,7 @@ class ProductSessionExperienceGateway implements SessionExperienceGateway {
 
   @override
   Future<List<TimelineItem>> timeline(String directory) =>
+      transcriptionController?.bailian?.readTimeline(directory) ??
       _bridge.timeline(directory);
 
   @override
@@ -208,6 +232,10 @@ class ProductSessionExperienceGateway implements SessionExperienceGateway {
   }
 
   @override
+  bool cancelSpeakerAnalysis(String directory) =>
+      speakerDiarizationService?.cancel(directory) ?? false;
+
+  @override
   Future<SpeakerDiarizationDocument> editSpeakers(
     String directory, {
     required SpeakerDiarizationDocument expectedDocument,
@@ -237,12 +265,22 @@ class ProductSessionExperienceGateway implements SessionExperienceGateway {
     required int sampleOffset,
     required String anchorId,
     required String anchorType,
+    double speed = 1,
+    int? endSample,
+    bool playImmediately = true,
   }) => _bridge.startPlayback(
     directory,
     sampleOffset: sampleOffset,
     anchorId: anchorId,
     anchorType: anchorType,
+    speed: speed,
+    endSample: endSample,
+    playImmediately: playImmediately,
   );
+
+  @override
+  Future<void> setPlaybackSpeed(double speed) =>
+      _bridge.setPlaybackSpeed(speed);
 
   @override
   Future<PlaybackSoundSettings> getPlaybackSound() =>

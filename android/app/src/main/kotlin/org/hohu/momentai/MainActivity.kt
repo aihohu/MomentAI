@@ -17,13 +17,38 @@ class MainActivity : FlutterActivity() {
     private var pendingPermission: String? = null
     private val permissionRequestCode = 7301
     private var productBridge: ProductPlatformBridge? = null
+    private var dictation: ChatDictationBridge? = null
     private var transferBridge: SessionTransferBridge? = null
     private var cameraResult: MethodChannel.Result? = null
     private val cameraRequestCode = 7302
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        dictation = ChatDictationBridge(
+            this,
+            flutterEngine.dartExecutor.binaryMessenger,
+            { productBridge?.audioBusyForDictation != false },
+            ::requestDictationPermission
+        )
         NativeStrings.initialize(this)
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "org.hohu.momentai/provider_docs")
+            .setMethodCallHandler { call, result ->
+                if (call.method != "open") {
+                    result.notImplemented()
+                    return@setMethodCallHandler
+                }
+                val uri = call.argument<String>("url")?.let(Uri::parse)
+                if (uri == null || uri.scheme != "https" || uri.host.isNullOrEmpty() || uri.userInfo != null) {
+                    result.error("invalid_url", null, null)
+                    return@setMethodCallHandler
+                }
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE))
+                    result.success(null)
+                } catch (_: android.content.ActivityNotFoundException) {
+                    result.error("cannot_open", null, null)
+                }
+            }
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "org.hohu.momentai.localization")
             .setMethodCallHandler { call, result ->
                 if (call.method == "setLanguage") {
@@ -44,7 +69,8 @@ class MainActivity : FlutterActivity() {
                 applicationContext,
                 flutterEngine.dartExecutor.binaryMessenger,
                 ::openProductCamera,
-                transfer
+                transfer,
+                { dictation?.cancel() }
             )
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
@@ -246,7 +272,28 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private fun requestDictationPermission(result: MethodChannel.Result) {
+        requestProductPermission(
+            "microphone",
+            object : MethodChannel.Result {
+                override fun success(value: Any?) {
+                    val granted = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                    result.error(if (granted) "permission_ready" else "permission", null, null)
+                }
+                override fun error(code: String, message: String?, details: Any?) = result.error("permission", null, null)
+                override fun notImplemented() = result.notImplemented()
+            }
+        )
+    }
+
+    override fun onStop() {
+        dictation?.cancel()
+        super.onStop()
+    }
+
     override fun onDestroy() {
+        dictation?.detach()
+        dictation = null
         transferBridge?.close()
         transferBridge = null
         cameraResult?.error(
