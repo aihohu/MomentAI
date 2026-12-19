@@ -19,6 +19,18 @@ Native exporters include generated IDs/times, so validate payloads and assertion
 rather than assuming reruns must be byte-identical. Retain strict invalid-container
 rejection and never regenerate expected data merely to pass a failing test.
 
+## Audio import fixtures
+
+The [audio import fixtures](../test/fixtures/audio_import) use synthetic data. To reproduce the tones with FFmpeg, run these commands in an empty temporary directory. Compare decoded audio properties because encoder metadata and padding vary.
+
+```sh
+ffmpeg -f lavfi -i "sine=frequency=440:sample_rate=44100:duration=0.5" -ac 2 tone.wav
+ffmpeg -i tone.wav -c:a libmp3lame -b:a 128k tone.mp3
+ffmpeg -i tone.wav -c:a aac -b:a 128k tone.m4a
+```
+
+To reproduce the contents of `ios-post-windows.momentai`, follow the [iOS archive test](../ios/RunnerTests/RunnerTests.swift) for timed post-transcription. Create a completed imported session with 8,000 mono PCM16 samples at 16 kHz, using byte 42 throughout. Use the test's two text windows. Insert a transcription gap and its fill for samples [3200, 3500) before computing the timeline fingerprint. Export with `SessionExporter` and verify that both windows and the fill survive [Android import](../android/app/src/androidTest/kotlin/org/hohu/momentai/M3cContracts.kt).
+
 ## Android
 
 After preparing the Android toolchain, runtime, and models in the [build guide](BUILDING.md):

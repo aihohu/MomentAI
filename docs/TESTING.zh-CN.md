@@ -16,6 +16,18 @@ Android 交换样例由 `M3cContracts` 产生，iOS 返回样例对应
 原生导出含生成的 ID 和时间，验证内容与断言，不要求重新运行逐字节相同。
 必须保留非法容器拒绝测试。
 
+## 音频导入样本
+
+[音频导入样本](../test/fixtures/audio_import)均为合成数据。可在空的临时目录中用 FFmpeg 复现测试音。不同编码器的元数据和填充可能不同，核对解码后的音频属性即可。
+
+```sh
+ffmpeg -f lavfi -i "sine=frequency=440:sample_rate=44100:duration=0.5" -ac 2 tone.wav
+ffmpeg -i tone.wav -c:a libmp3lame -b:a 128k tone.mp3
+ffmpeg -i tone.wav -c:a aac -b:a 128k tone.m4a
+```
+
+复现 `ios-post-windows.momentai` 时，参考 [iOS 录后转写归档测试](../ios/RunnerTests/RunnerTests.swift)。创建一条已完成的导入记录，使用 16 kHz 单声道 PCM16，8,000 个采样点，所有字节均为 42。沿用测试中的两段文字时间范围。在计算时间线指纹前插入采样区间 [3200, 3500) 的转写缺口与补齐事件。用 `SessionExporter` 导出后，核对[Android 导入测试](../android/app/src/androidTest/kotlin/org/hohu/momentai/M3cContracts.kt)保留两段时间范围和补齐事件。
+
 ## Android
 
 按构建指南准备工具链、运行库和模型后运行：

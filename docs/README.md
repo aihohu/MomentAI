@@ -3,7 +3,7 @@
 [简体中文](README.zh-CN.md) · [Documentation](README.md)
 
 These guides describe the implementation at the selected source revision. Application
-version comes from [pubspec.yaml](../pubspec.yaml), currently `0.1.0+12`; packaged
+version comes from [pubspec.yaml](../pubspec.yaml), currently `0.2.0+1`; packaged
 compatibility and device coverage belong to that release's notes. This repository
 has no documentation-site build; the website link in README is not a generated copy.
 

@@ -9,6 +9,8 @@ third_party/models/** -text -whitespace
 third_party/android-test/** -text -whitespace
 third_party/gradle/** -text -whitespace
 # Defense in depth for source archives, including accidentally force-added process files.
+/AGENTS.md export-ignore
+/DESIGN.md export-ignore
 .local export-ignore
 artifacts export-ignore
 local export-ignore

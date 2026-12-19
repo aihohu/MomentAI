@@ -79,6 +79,10 @@ skills-lock.json
 /packages/**/.dart_tool/
 /packages/**/.swiftpm/
 
+# Local workspace guidance is outside the public documentation manifest.
+/AGENTS.md
+/DESIGN.md
+
 # Process material is private; legacy paths stay ignored as a migration safeguard.
 /.local/
 /validation/
