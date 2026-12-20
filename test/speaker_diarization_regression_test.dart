@@ -8,6 +8,7 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:momentai/core/models/local_model_manifest.dart';
 import 'package:momentai/core/models/local_model_runtime.dart';
+import 'package:momentai/core/session/recording_ports.dart';
 import 'package:momentai/core/session/session_experience_gateway.dart';
 import 'package:momentai/core/speaker/speaker_diarization_algorithms.dart';
 import 'package:momentai/core/speaker/speaker_diarization_service.dart';
@@ -15,7 +16,6 @@ import 'package:momentai/domain/audio/committed_audio_chunk.dart';
 import 'package:momentai/domain/session/session_summary.dart';
 import 'package:momentai/domain/speaker/speaker_diarization.dart';
 import 'package:momentai/domain/timeline/timeline_item.dart';
-import 'package:momentai/poc/poc_bridge.dart';
 import 'package:momentai/product/session_detail_controller.dart';
 
 void main() {
@@ -986,7 +986,7 @@ class _Resolver implements LocalModelRuntimeResolver {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
-class _Bridge implements PoCBridge {
+class _Bridge implements SessionMediaPort {
   _Bridge(this.directory, {this.timelineEvents = const []});
   final String directory;
   final List<TimelineItem> timelineEvents;

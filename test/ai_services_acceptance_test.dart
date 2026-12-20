@@ -16,13 +16,15 @@ import 'package:momentai/core/asr/post_transcription.dart';
 import 'package:momentai/core/capture/capture_gateway.dart';
 import 'package:momentai/core/models/local_model_manager.dart';
 import 'package:momentai/core/models/local_model_manifest.dart';
+import 'package:momentai/core/session/recording_ports.dart';
 import 'package:momentai/core/session/session_experience_gateway.dart';
 import 'package:momentai/core/session/session_repository.dart';
 import 'package:momentai/core/system/product_system_gateway.dart';
+import 'package:momentai/domain/session/capture_snapshot.dart';
+import 'package:momentai/domain/session/recovery.dart';
 import 'package:momentai/domain/session/session_summary.dart';
 import 'package:momentai/l10n/app_localization.dart';
 import 'package:momentai/l10n/language_controller.dart';
-import 'package:momentai/poc/poc_bridge.dart';
 import 'package:momentai/product/ai_services.dart';
 import 'package:momentai/product/pages/usage_details_page.dart';
 import 'package:momentai/product/post_recording_ai_preference.dart';
@@ -135,9 +137,9 @@ class _Repo extends Fake implements SessionRepository {
 
 class _Capture extends Fake implements CaptureGateway {
   @override
-  Stream<PoCSnapshot> get events => const Stream.empty();
+  Stream<CaptureSnapshot> get events => const Stream.empty();
   @override
-  Future<PoCSnapshot> snapshot() async => PoCSnapshot.idle();
+  Future<CaptureSnapshot> snapshot() async => CaptureSnapshot.idle();
   @override
   Future<List<RecoveryCandidate>> scanRecovery() async => [];
 }
@@ -157,7 +159,7 @@ class _Experience extends Fake implements SessionExperienceGateway {
   bool isTranscriptionFinishing(String id) => false;
 }
 
-class _Bridge extends Fake implements PoCBridge {}
+class _Bridge extends Fake implements CloudRecordingPort {}
 
 class _LiveModelManager extends LocalModelManager {
   bool missing = false, damaged = false;

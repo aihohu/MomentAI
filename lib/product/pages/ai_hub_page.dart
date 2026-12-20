@@ -11,15 +11,15 @@ import '../../core/ai/ai_request.dart';
 import '../../core/ai/ai_session_engine.dart';
 import '../../domain/session/session_summary.dart';
 import '../../l10n/app_localization.dart';
+import '../ai_chat_presentation.dart';
 import '../ai_services.dart';
 import '../product_formatters.dart';
 import '../product_theme.dart';
 import '../widgets/ai_answer_sources.dart';
+import '../widgets/ai_chat_turn.dart';
 import '../widgets/dialog_destructive_action.dart';
 import '../widgets/rename_conversation_dialog.dart';
 import 'ai_settings_page.dart';
-import 'session_ai_page.dart'
-    show AiChatModelOption, AiChatTurn, aiChatModelOptions;
 
 part 'ai_hub_sheets.dart';
 part 'chat_message_field.dart';
@@ -78,11 +78,8 @@ class AiHubPageState extends State<AiHubPage> with WidgetsBindingObserver {
   String? _displayedSourceVersion;
   static final _storedDigest = RegExp(r'^[a-f0-9]{64}$');
 
-  AiConversation? get _current =>
-      _engine.document.conversations.where((c) => c.id == _id).firstOrNull;
-  List<AiRun> get _runs => _engine.document.runs
-      .where((r) => r.conversationId == _id && r.kind == AiRunKind.chat)
-      .toList();
+  AiConversation? get _current => _engine.document.conversationById(_id);
+  List<AiRun> get _runs => _engine.document.chatTurnsFor(_id);
   AiChatModelOption? get _model => AiChatModelOption.selected(
     _engine.catalog,
     AiRunKind.chat,
@@ -754,13 +751,7 @@ class AiHubPageState extends State<AiHubPage> with WidgetsBindingObserver {
       onPick: (c) {
         _shell.currentState?.closeDrawer();
         unawaited(
-          _edit(
-            () async => _select(
-              _engine.document.conversations
-                  .where((chat) => chat.id == c.id)
-                  .firstOrNull,
-            ),
-          ),
+          _edit(() async => _select(_engine.document.conversationById(c.id))),
         );
       },
       onNew: () {

@@ -1,17 +1,21 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:isolate';
 
-import 'package:archive/archive_io.dart';
-import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/services.dart';
 import 'package:momentai/l10n/app_localization.dart';
 import 'package:path_provider/path_provider.dart';
 
+import 'local_model_download.dart';
+import 'local_model_failure.dart';
+import 'local_model_installer.dart';
 import 'local_model_manifest.dart';
 import 'local_model_runtime.dart';
+import 'local_model_storage.dart';
+
+export 'local_model_download.dart';
+export 'local_model_failure.dart';
+export 'local_model_storage.dart' hide writeModelJsonAtomically;
 
 enum LocalModelInstallPhase {
   unavailable,
@@ -127,445 +131,6 @@ class LocalModelManagerSnapshot {
   }
 }
 
-class LocalModelOperationException implements Exception {
-  const LocalModelOperationException(this.message);
-
-  final String message;
-
-  @override
-  String toString() => message;
-}
-
-class LocalModelIntegrityException extends LocalModelOperationException {
-  const LocalModelIntegrityException(super.message);
-}
-
-class LocalModelDownloadSourceException extends LocalModelOperationException {
-  const LocalModelDownloadSourceException(super.message);
-}
-
-class LocalModelDownloadPaused implements Exception {
-  const LocalModelDownloadPaused();
-}
-
-class LocalModelCancellation {
-  bool _cancelled = false;
-  final List<VoidCallback> _listeners = [];
-
-  bool get isCancelled => _cancelled;
-
-  void addListener(VoidCallback listener) {
-    if (_cancelled) {
-      listener();
-    } else {
-      _listeners.add(listener);
-    }
-  }
-
-  void cancel() {
-    if (_cancelled) return;
-    _cancelled = true;
-    for (final listener in List<VoidCallback>.from(_listeners)) {
-      listener();
-    }
-    _listeners.clear();
-  }
-}
-
-abstract interface class LocalModelArtifactDownloader {
-  Future<void> download({
-    required Uri uri,
-    required File destination,
-    required int expectedBytes,
-    required LocalModelCancellation cancellation,
-    required ValueChanged<int> onProgress,
-  });
-}
-
-class LocalModelHttpResponse {
-  const LocalModelHttpResponse({
-    required this.statusCode,
-    required this.body,
-    this.redirectLocation,
-    this.contentRange,
-    this.contentLength = -1,
-  });
-
-  final int statusCode;
-  final Stream<List<int>> body;
-  final Uri? redirectLocation;
-  final String? contentRange;
-  final int contentLength;
-}
-
-abstract interface class LocalModelHttpTransport {
-  Future<LocalModelHttpResponse> get(Uri uri, {required int? rangeStart});
-
-  void close({bool force = false});
-}
-
-class IoLocalModelHttpTransport implements LocalModelHttpTransport {
-  IoLocalModelHttpTransport()
-    : _client = HttpClient()
-        ..connectionTimeout = const Duration(seconds: 60)
-        ..idleTimeout = const Duration(seconds: 30)
-        ..userAgent = 'MomentAI-ModelCenter/1';
-
-  final HttpClient _client;
-
-  @override
-  Future<LocalModelHttpResponse> get(
-    Uri uri, {
-    required int? rangeStart,
-  }) async {
-    final request = await _client.getUrl(uri);
-    request.followRedirects = false;
-    request.maxRedirects = 0;
-    request.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
-    if (rangeStart != null) {
-      request.headers.set(HttpHeaders.rangeHeader, 'bytes=$rangeStart-');
-    }
-    final response = await request.close();
-    final location = response.headers.value(HttpHeaders.locationHeader);
-    return LocalModelHttpResponse(
-      statusCode: response.statusCode,
-      body: response,
-      redirectLocation: location == null ? null : uri.resolve(location),
-      contentRange: response.headers.value(HttpHeaders.contentRangeHeader),
-      contentLength: response.contentLength,
-    );
-  }
-
-  @override
-  void close({bool force = false}) => _client.close(force: force);
-}
-
-class HttpLocalModelArtifactDownloader implements LocalModelArtifactDownloader {
-  HttpLocalModelArtifactDownloader({
-    LocalModelHttpTransport Function()? transportFactory,
-  }) : _transportFactory = transportFactory ?? IoLocalModelHttpTransport.new;
-
-  static const _maximumRedirects = 5;
-  final LocalModelHttpTransport Function() _transportFactory;
-
-  @override
-  Future<void> download({
-    required Uri uri,
-    required File destination,
-    required int expectedBytes,
-    required LocalModelCancellation cancellation,
-    required ValueChanged<int> onProgress,
-  }) async {
-    if (uri.scheme != 'https' || uri.host.isEmpty) {
-      throw LocalModelDownloadSourceException(l10n.theModelDownloadUrlMustBeA);
-    }
-    await destination.parent.create(recursive: true);
-    var existing = await destination.exists() ? await destination.length() : 0;
-    if (existing < 0 || existing > expectedBytes) {
-      await destination.delete();
-      existing = 0;
-    }
-    if (existing == expectedBytes) {
-      onProgress(existing);
-      return;
-    }
-
-    final transport = _transportFactory();
-    cancellation.addListener(() => transport.close(force: true));
-    RandomAccessFile? sink;
-    try {
-      var target = uri;
-      LocalModelHttpResponse? response;
-      for (var redirectCount = 0; ; redirectCount++) {
-        if (!_isSecureModelUri(target)) {
-          throw LocalModelDownloadSourceException(
-            l10n.theModelDownloadWasRedirectedToAn,
-          );
-        }
-        response = await transport.get(
-          target,
-          rangeStart: existing > 0 ? existing : null,
-        );
-        if (!_isRedirectStatus(response.statusCode)) break;
-        final next = response.redirectLocation;
-        await response.body.drain<void>();
-        if (next == null) {
-          throw LocalModelDownloadSourceException(
-            l10n.theModelDownloadRedirectHasNoDestination,
-          );
-        }
-        if (redirectCount >= _maximumRedirects) {
-          throw LocalModelDownloadSourceException(
-            l10n.tooManyModelDownloadRedirects,
-          );
-        }
-        target = next;
-      }
-
-      final resolvedResponse = response;
-      var append = existing > 0;
-      if (append && resolvedResponse.statusCode == HttpStatus.ok) {
-        final contentLength = resolvedResponse.contentLength;
-        if (contentLength >= 0 && contentLength != expectedBytes) {
-          throw LocalModelDownloadSourceException(
-            l10n.theServerIgnoredTheResumeRequestAnd,
-          );
-        }
-        append = false;
-      }
-      if ((!append && resolvedResponse.statusCode != HttpStatus.ok) ||
-          (append &&
-              resolvedResponse.statusCode != HttpStatus.partialContent)) {
-        throw LocalModelDownloadSourceException(
-          l10n.modelDownloadFailedHttp(
-            (resolvedResponse.statusCode).toString(),
-          ),
-        );
-      }
-      if (append &&
-          !_contentRangeIsValid(
-            resolvedResponse,
-            expectedStart: existing,
-            expectedTotal: expectedBytes,
-          )) {
-        throw LocalModelDownloadSourceException(
-          l10n.theServerReturnedAnIncorrectByteRange,
-        );
-      }
-
-      sink = await destination.open(
-        mode: append ? FileMode.append : FileMode.write,
-      );
-      var written = append ? existing : 0;
-      onProgress(written);
-      await for (final chunk in resolvedResponse.body) {
-        if (cancellation.isCancelled) throw const LocalModelDownloadPaused();
-        written += chunk.length;
-        if (written > expectedBytes) {
-          throw LocalModelIntegrityException(
-            l10n.theModelFileExceedsItsDeclaredSize,
-          );
-        }
-        await sink.writeFrom(chunk);
-        onProgress(written);
-      }
-      await sink.flush();
-      if (cancellation.isCancelled) throw const LocalModelDownloadPaused();
-      if (written != expectedBytes) {
-        throw LocalModelDownloadSourceException(
-          l10n.modelDownloadIsIncompleteBytesYouCan(
-            (written).toString(),
-            (expectedBytes).toString(),
-          ),
-        );
-      }
-    } on LocalModelDownloadPaused {
-      rethrow;
-    } on FileSystemException {
-      rethrow;
-    } on LocalModelOperationException {
-      rethrow;
-    } catch (_) {
-      if (cancellation.isCancelled) throw const LocalModelDownloadPaused();
-      throw LocalModelDownloadSourceException(
-        l10n.theModelDownloadConnectionOrTransferWas,
-      );
-    } finally {
-      await sink?.close();
-      transport.close(force: true);
-    }
-  }
-}
-
-bool _isSecureModelUri(Uri uri) => uri.scheme == 'https' && uri.host.isNotEmpty;
-
-bool _isRedirectStatus(int statusCode) => const {
-  HttpStatus.movedPermanently,
-  HttpStatus.found,
-  HttpStatus.seeOther,
-  HttpStatus.temporaryRedirect,
-  HttpStatus.permanentRedirect,
-}.contains(statusCode);
-
-bool _contentRangeIsValid(
-  LocalModelHttpResponse response, {
-  required int expectedStart,
-  required int expectedTotal,
-}) {
-  final value = response.contentRange;
-  if (value == null) return false;
-  final match = RegExp(r'^bytes (\d+)-(\d+)/(\d+|\*)$').firstMatch(value);
-  if (match == null) return false;
-  final start = int.tryParse(match.group(1)!);
-  final end = int.tryParse(match.group(2)!);
-  final total = int.tryParse(match.group(3)!);
-  if (start != expectedStart ||
-      end == null ||
-      total != expectedTotal ||
-      end < expectedStart ||
-      end >= expectedTotal) {
-    return false;
-  }
-  final expectedContentLength = end - expectedStart + 1;
-  return response.contentLength < 0 ||
-      response.contentLength == expectedContentLength;
-}
-
-abstract interface class LocalModelArchiveExtractor {
-  Future<void> extract({
-    required File archive,
-    required Directory destination,
-    required LocalModelManifest manifest,
-    required LocalModelDownloadArtifact artifact,
-  });
-}
-
-class TarBzip2LocalModelArchiveExtractor implements LocalModelArchiveExtractor {
-  const TarBzip2LocalModelArchiveExtractor();
-
-  @override
-  Future<void> extract({
-    required File archive,
-    required Directory destination,
-    required LocalModelManifest manifest,
-    required LocalModelDownloadArtifact artifact,
-  }) => Isolate.run(
-    () => _extractTarBzip2Model(
-      archive.path,
-      destination.path,
-      artifact.archiveRoot ?? manifest.id,
-      {
-        for (final file in manifest.files)
-          if (file.artifactId == artifact.id) file.archivePath: file.byteCount,
-      },
-    ),
-  );
-}
-
-Future<void> _extractTarBzip2Model(
-  String archivePath,
-  String destinationPath,
-  String archiveRoot,
-  Map<String, int> expectedFiles,
-) async {
-  final destination = Directory(destinationPath);
-  await destination.create(recursive: true);
-  final temporaryTar = File('$destinationPath/.payload.tar');
-  InputFileStream? compressed;
-  OutputFileStream? uncompressed;
-  InputFileStream? tarInput;
-  try {
-    compressed = InputFileStream(archivePath);
-    uncompressed = OutputFileStream(temporaryTar.path);
-    BZip2Decoder().decodeBuffer(compressed, output: uncompressed, verify: true);
-    await compressed.close();
-    compressed = null;
-    await uncompressed.close();
-    uncompressed = null;
-
-    tarInput = InputFileStream(temporaryTar.path);
-    final decoded = TarDecoder().decodeBuffer(tarInput);
-    final extracted = <String>{};
-    for (final entry in decoded.files) {
-      final name = entry.name;
-      if (name.contains('\\') ||
-          name.startsWith('/') ||
-          name.split('/').any((part) => part == '..')) {
-        throw LocalModelIntegrityException(
-          l10n.theModelArchiveContainsAnUnsafePath,
-        );
-      }
-      if (entry.isSymbolicLink) {
-        throw LocalModelIntegrityException(
-          l10n.symbolicLinksAreNotAllowedInModel,
-        );
-      }
-      for (final expected in expectedFiles.entries) {
-        if (name != '$archiveRoot/${expected.key}') continue;
-        if (!entry.isFile || entry.size != expected.value) {
-          throw LocalModelIntegrityException(
-            l10n.unexpectedModelFileSize(expected.key),
-          );
-        }
-        if (!extracted.add(expected.key)) {
-          throw LocalModelIntegrityException(
-            l10n.duplicateFileInModelArchive(expected.key),
-          );
-        }
-        final output = OutputFileStream('$destinationPath/${expected.key}');
-        entry.writeContent(output);
-        await output.close();
-      }
-    }
-    final missing = expectedFiles.keys.where(
-      (name) => !extracted.contains(name),
-    );
-    if (missing.isNotEmpty) {
-      throw LocalModelIntegrityException(
-        l10n.missingFileInModelArchive(missing.join('、')),
-      );
-    }
-  } finally {
-    await compressed?.close();
-    await uncompressed?.close();
-    await tarInput?.close();
-    if (await temporaryTar.exists()) await temporaryTar.delete();
-  }
-}
-
-abstract interface class LocalModelAssetSource {
-  Future<void> copyAsset(String assetPath, File destination);
-}
-
-class BundleLocalModelAssetSource implements LocalModelAssetSource {
-  const BundleLocalModelAssetSource();
-
-  @override
-  Future<void> copyAsset(String assetPath, File destination) async {
-    final data = await rootBundle.load(assetPath);
-    final bytes = data.buffer.asUint8List(
-      data.offsetInBytes,
-      data.lengthInBytes,
-    );
-    await destination.parent.create(recursive: true);
-    await destination.writeAsBytes(bytes, flush: true);
-  }
-}
-
-abstract interface class LocalModelStorageProbe {
-  Future<void> prepareStorage(String path);
-
-  Future<int?> availableBytes(String path);
-}
-
-class PlatformLocalModelStorageProbe implements LocalModelStorageProbe {
-  const PlatformLocalModelStorageProbe();
-
-  static const _channel = MethodChannel('momentai/model_center');
-
-  @override
-  Future<void> prepareStorage(
-    String path, {
-    bool verifyBackupExclusion = false,
-  }) => _channel.invokeMethod<void>('prepareModelStorage', {
-    'path': path,
-    if (verifyBackupExclusion) 'verifyBackupExclusion': true,
-  });
-
-  @override
-  Future<int?> availableBytes(String path) async {
-    final value = await _channel.invokeMethod<Object?>(
-      'availableStorageBytes',
-      {'path': path},
-    );
-    return switch (value) {
-      int bytes => bytes,
-      num bytes => bytes.round(),
-      _ => null,
-    };
-  }
-}
-
 typedef LocalModelRootResolver = Future<Directory> Function();
 typedef LocalModelResourceBusy = bool Function();
 
@@ -597,11 +162,10 @@ class LocalModelManager extends ChangeNotifier
   final Map<String, LocalModelInstallState> _states = {};
   final Map<String, LocalModelCancellation> _cancellations = {};
 
-  final _verifiedRealtimeFiles = <String, List<(DateTime, DateTime)>>{};
+  late LocalModelInstaller _installer;
   Future<LocalModelInstallState?>? _realtimePreflight;
   Future<void>? _initialization;
   Future<void>? _refinementSuggestionPersistence;
-  Directory? _root;
   bool _initialized = false;
   bool _refinementSuggestionDismissed = false;
   RealtimeModelRuntimeSwitcher? _runtimeSwitcher;
@@ -649,7 +213,7 @@ class LocalModelManager extends ChangeNotifier
 
   Future<void> _initializeOnce() async {
     final root = await _rootResolver();
-    _root = root;
+    _installer = LocalModelInstaller(root, _extractor, _assetSource);
     await root.create(recursive: true);
     _refinementSuggestionDismissed = await _readRefinementSuggestion(root);
     try {
@@ -657,11 +221,11 @@ class LocalModelManager extends ChangeNotifier
     } catch (_) {
       _globalMessage = l10n.couldNotExcludeTheModelFolderFrom;
     }
-    await _cleanStaging(root);
+    await _installer.cleanStaging();
     for (final manifest in catalog) {
       if (manifest.bundled) {
         try {
-          await _ensureBundledModel(root, manifest);
+          await _installer.ensureBundledModel(manifest);
           _states[manifest.id] = LocalModelInstallState(
             manifest: manifest,
             phase: LocalModelInstallPhase.bundled,
@@ -675,10 +239,10 @@ class LocalModelManager extends ChangeNotifier
           );
         }
       } else {
-        final installed = await _hasValidInstallMarker(root, manifest);
-        var partialBytes = await _downloadedBytes(root, manifest);
+        final installed = await _installer.hasValidInstallMarker(manifest);
+        var partialBytes = await _installer.downloadedBytes(manifest);
         if (installed && partialBytes > 0) {
-          await _deleteDownloads(root, manifest);
+          await _installer.deleteDownloads(manifest);
           partialBytes = 0;
         }
         _states[manifest.id] = LocalModelInstallState(
@@ -713,48 +277,6 @@ class LocalModelManager extends ChangeNotifier
     notifyListeners();
   }
 
-  Future<void> _cleanStaging(Directory root) async {
-    final staging = Directory('${root.path}/staging');
-    if (await staging.exists()) {
-      await staging.delete(recursive: true);
-    }
-    await staging.create(recursive: true);
-  }
-
-  Future<void> _ensureBundledModel(
-    Directory root,
-    LocalModelManifest manifest, {
-    bool force = false,
-  }) async {
-    if (!force && await _hasValidInstallMarker(root, manifest)) {
-      return;
-    }
-    final staging = Directory(
-      '${root.path}/staging/${manifest.id}-${DateTime.now().microsecondsSinceEpoch}',
-    );
-    await staging.create(recursive: true);
-    try {
-      for (final file in manifest.files) {
-        final assetPath = file.assetPath;
-        if (assetPath == null) {
-          throw LocalModelOperationException(
-            l10n.missingBundledModelAsset(file.archivePath),
-          );
-        }
-        await _assetSource.copyAsset(
-          assetPath,
-          File('${staging.path}/${file.archivePath}'),
-        );
-      }
-      await _verifyFilesInDirectory(staging, manifest, fullHash: true);
-      await _writeInstallMarker(staging, manifest);
-      await _commitInstallation(root, staging, manifest);
-    } catch (_) {
-      if (await staging.exists()) await staging.delete(recursive: true);
-      rethrow;
-    }
-  }
-
   Future<void> download(String modelId) async {
     await initialize();
     final manifest = _manifest(modelId);
@@ -774,8 +296,7 @@ class LocalModelManager extends ChangeNotifier
     try {
       if (previous.installed) {
         try {
-          await _verifyInstalledFiles(
-            _root!,
+          await _installer.verifyInstalledFiles(
             manifest,
             fullHash: true,
             reuseRealtimeHash: true,
@@ -790,7 +311,7 @@ class LocalModelManager extends ChangeNotifier
           // The old copy failed verification. Install a freshly checked replacement below.
         }
       }
-      existing = await _downloadedBytes(_root!, manifest);
+      existing = await _installer.downloadedBytes(manifest);
       await _ensureStorage(manifest, existing);
       _ensureResourcesIdle();
     } catch (error) {
@@ -861,7 +382,7 @@ class LocalModelManager extends ChangeNotifier
     try {
       var completedBytes = 0;
       for (final artifact in manifest.artifacts) {
-        final part = _downloadFile(_root!, manifest, artifact);
+        final part = _installer.downloadFile(manifest, artifact);
         await part.parent.create(recursive: true);
         final partBytes = await part.exists() ? await part.length() : 0;
         if (partBytes > artifact.byteCount) {
@@ -890,13 +411,13 @@ class LocalModelManager extends ChangeNotifier
               clearMessage: true,
               clearTransferMetrics: true,
             );
-            await _verifyArtifact(part, artifact);
+            await _installer.verifyArtifact(part, artifact);
             verified = true;
             break;
           } on LocalModelDownloadPaused {
             rethrow;
           } catch (error) {
-            final integrityFailure = _isIntegrityFailure(error);
+            final integrityFailure = error is LocalModelIntegrityException;
             final sourceFailure = error is LocalModelDownloadSourceException;
             final hasFallback =
                 sourceIndex + 1 < artifact.downloadSources.length;
@@ -945,7 +466,20 @@ class LocalModelManager extends ChangeNotifier
         clearMessage: true,
         clearTransferMetrics: true,
       );
-      await _installDownloadedArtifacts(manifest);
+      await _installer.installDownload(
+        manifest,
+        onProgress: (elapsed, bytes, verifying) {
+          final time =
+              '${elapsed.inMinutes}:${(elapsed.inSeconds % 60).toString().padLeft(2, '0')}';
+          _setState(
+            manifest.id,
+            LocalModelInstallPhase.installing,
+            message: verifying
+                ? l10n.modelInstallVerifying(time)
+                : l10n.modelInstallExtracting(_formatBytes(bytes), time),
+          );
+        },
+      );
       _setState(
         modelId,
         LocalModelInstallPhase.installed,
@@ -953,9 +487,9 @@ class LocalModelManager extends ChangeNotifier
         clearMessage: true,
         clearTransferMetrics: true,
       );
-      await _deleteDownloads(_root!, manifest);
+      await _installer.deleteDownloads(manifest);
     } on LocalModelDownloadPaused {
-      final bytes = await _downloadedBytes(_root!, manifest);
+      final bytes = await _installer.downloadedBytes(manifest);
       _setState(
         modelId,
         LocalModelInstallPhase.paused,
@@ -963,7 +497,7 @@ class LocalModelManager extends ChangeNotifier
         message: l10n.downloadPausedSavedYouCanResumeFrom(_formatBytes(bytes)),
       );
     } catch (error) {
-      final bytes = await _downloadedBytes(_root!, manifest);
+      final bytes = await _installer.downloadedBytes(manifest);
       _setState(
         modelId,
         LocalModelInstallPhase.failed,
@@ -990,7 +524,7 @@ class LocalModelManager extends ChangeNotifier
     if (!manifest.downloadable) {
       throw LocalModelOperationException(l10n.thisModelIsIncludedWithTheApp);
     }
-    await _deleteDownloads(_root!, manifest);
+    await _installer.deleteDownloads(manifest);
     _setState(
       modelId,
       LocalModelInstallPhase.unavailable,
@@ -1010,8 +544,8 @@ class LocalModelManager extends ChangeNotifier
     _refinementSuggestionDismissed = true;
     notifyListeners();
     late final Future<void> persistence;
-    persistence = _writeJsonAtomically(
-      File('${_root!.path}/$_refinementSuggestionFileName'),
+    persistence = writeModelJsonAtomically(
+      File('${_installer.root.path}/$_refinementSuggestionFileName'),
       {'schemaVersion': _refinementSuggestionSchemaVersion, 'dismissed': true},
     );
     _refinementSuggestionPersistence = persistence;
@@ -1043,7 +577,7 @@ class LocalModelManager extends ChangeNotifier
     }
     _setState(modelId, LocalModelInstallPhase.verifying, clearMessage: true);
     try {
-      await _verifyInstalledFiles(_root!, manifest, fullHash: true);
+      await _installer.verifyInstalledFiles(manifest, fullHash: true);
       _setState(
         modelId,
         modelId == _activeRealtimeModelId
@@ -1117,7 +651,7 @@ class LocalModelManager extends ChangeNotifier
       _setState(modelId, LocalModelInstallPhase.switching, clearMessage: true);
       await switcher.switchToRealtimeModel(candidate);
       runtimeSwitched = true;
-      await _persistActiveSelection(_root!, manifest);
+      await _persistActiveSelection(_installer.root, manifest);
       _activeRealtimeModelId = modelId;
       _states[modelId] = _states[modelId]!.copyWith(
         phase: LocalModelInstallPhase.installed,
@@ -1185,9 +719,7 @@ class LocalModelManager extends ChangeNotifier
     }
     _setState(modelId, LocalModelInstallPhase.removing, clearMessage: true);
     try {
-      final directory = _installationDirectory(_root!, manifest);
-      if (await directory.exists()) await directory.delete(recursive: true);
-      await _deleteDownloads(_root!, manifest);
+      await _installer.remove(manifest);
       _setState(
         modelId,
         LocalModelInstallPhase.unavailable,
@@ -1268,7 +800,7 @@ class LocalModelManager extends ChangeNotifier
     final manifest = _manifest(senseVoiceRefinementModelId);
     if (_states[manifest.id]?.installed != true) return null;
     try {
-      final paths = await _installedPaths(manifest, fullHash: false);
+      final paths = await _installer.installedPaths(manifest, fullHash: false);
       return RefinementModelFiles(
         modelId: manifest.id,
         modelPath: paths['model']!,
@@ -1290,7 +822,7 @@ class LocalModelManager extends ChangeNotifier
     final manifest = _manifest(speakerDiarizationModelId);
     if (_states[manifest.id]?.installed != true) return null;
     try {
-      final paths = await _installedPaths(manifest, fullHash: false);
+      final paths = await _installer.installedPaths(manifest, fullHash: false);
       return SpeakerDiarizationModelFiles(
         modelId: manifest.id,
         segmentationPath: paths['segmentation']!,
@@ -1309,271 +841,18 @@ class LocalModelManager extends ChangeNotifier
   Future<RealtimeModelFiles> _realtimeFiles(LocalModelManifest manifest) async {
     late final Map<String, String> paths;
     try {
-      paths = await _installedPaths(
+      paths = await _installer.installedPaths(
         manifest,
         fullHash: true,
         reuseRealtimeHash: true,
       );
     } catch (_) {
       if (!manifest.bundled) rethrow;
-      await _ensureBundledModel(_root!, manifest, force: true);
+      await _installer.ensureBundledModel(manifest, force: true);
       // Staged files were hashed before the atomic replacement.
-      paths = await _installedPaths(manifest, fullHash: false);
+      paths = await _installer.installedPaths(manifest, fullHash: false);
     }
     return RealtimeModelFiles(modelId: manifest.id, paths: paths);
-  }
-
-  Future<Map<String, String>> _installedPaths(
-    LocalModelManifest manifest, {
-    required bool fullHash,
-    bool reuseRealtimeHash = false,
-  }) async {
-    await _verifyInstalledFiles(
-      _root!,
-      manifest,
-      fullHash: fullHash,
-      reuseRealtimeHash: reuseRealtimeHash,
-    );
-    final directory = _installationDirectory(_root!, manifest);
-    return {
-      for (final file in manifest.files)
-        file.logicalName: '${directory.path}/${file.archivePath}',
-    };
-  }
-
-  Future<void> _verifyArtifact(
-    File file,
-    LocalModelDownloadArtifact artifact,
-  ) async {
-    final actualBytes = await file.length();
-    if (actualBytes != artifact.byteCount) {
-      throw LocalModelIntegrityException(
-        l10n.theDownloadedModelSizeDoesNotMatch,
-      );
-    }
-    final actualHash = await _fileSha256(file);
-    if (actualHash != artifact.sha256) {
-      throw LocalModelIntegrityException(
-        l10n.theDownloadedModelFailedShaVerification,
-      );
-    }
-  }
-
-  Future<void> _installDownloadedArtifacts(LocalModelManifest manifest) async {
-    final staging = Directory(
-      '${_root!.path}/staging/${manifest.id}-${DateTime.now().microsecondsSinceEpoch}',
-    );
-    await staging.create(recursive: true);
-    final watch = Stopwatch()..start();
-    var phase = 'preparing';
-    var observedBytes = 0;
-    var checking = false;
-    var finished = false;
-    Future<void> report() async {
-      if (checking || finished) return;
-      checking = true;
-      try {
-        final payload = File('${staging.path}/.payload.tar');
-        if (await payload.exists()) observedBytes = await payload.length();
-        if (finished) return;
-        final time =
-            '${watch.elapsed.inMinutes}:${(watch.elapsed.inSeconds % 60).toString().padLeft(2, '0')}';
-        _setState(
-          manifest.id,
-          LocalModelInstallPhase.installing,
-          message: phase == 'verifying'
-              ? l10n.modelInstallVerifying(time)
-              : l10n.modelInstallExtracting(_formatBytes(observedBytes), time),
-        );
-      } on FileSystemException {
-        // The extractor may remove its temporary tar.
-      } finally {
-        checking = false;
-      }
-    }
-
-    await report();
-    final progressTimer = Timer.periodic(
-      const Duration(seconds: 1),
-      (_) => unawaited(report()),
-    );
-    try {
-      for (final artifact in manifest.artifacts) {
-        final part = _downloadFile(_root!, manifest, artifact);
-        await _verifyArtifact(part, artifact);
-        switch (artifact.format) {
-          case LocalModelArtifactFormat.tarBzip2:
-            await _extractor.extract(
-              archive: part,
-              destination: staging,
-              manifest: manifest,
-              artifact: artifact,
-            );
-            break;
-          case LocalModelArtifactFormat.directFile:
-            final installPath = artifact.installPath;
-            if (installPath == null || !_isSafeRelativePath(installPath)) {
-              throw LocalModelIntegrityException(
-                l10n.theModelFileHasNoSafeInstallation,
-              );
-            }
-            final output = File('${staging.path}/$installPath');
-            await output.parent.create(recursive: true);
-            await part.openRead().pipe(output.openWrite());
-            break;
-        }
-      }
-      phase = 'verifying';
-      await report();
-      await _verifyFilesInDirectory(staging, manifest, fullHash: true);
-      await _writeInstallMarker(staging, manifest);
-      await _commitInstallation(_root!, staging, manifest);
-    } catch (_) {
-      if (await staging.exists()) await staging.delete(recursive: true);
-      rethrow;
-    } finally {
-      finished = true;
-      progressTimer.cancel();
-      watch.stop();
-    }
-  }
-
-  Future<void> _commitInstallation(
-    Directory root,
-    Directory staging,
-    LocalModelManifest manifest,
-  ) async {
-    final finalDirectory = _installationDirectory(root, manifest);
-    await finalDirectory.parent.create(recursive: true);
-    if (await finalDirectory.exists()) {
-      final quarantine = Directory(
-        '${finalDirectory.path}.invalid-${DateTime.now().microsecondsSinceEpoch}',
-      );
-      await finalDirectory.rename(quarantine.path);
-      try {
-        await staging.rename(finalDirectory.path);
-        await quarantine.delete(recursive: true);
-      } catch (_) {
-        if (!await finalDirectory.exists() && await quarantine.exists()) {
-          await quarantine.rename(finalDirectory.path);
-        }
-        rethrow;
-      }
-      return;
-    }
-    await staging.rename(finalDirectory.path);
-  }
-
-  Future<void> _writeInstallMarker(
-    Directory directory,
-    LocalModelManifest manifest,
-  ) => _writeJsonAtomically(File('${directory.path}/install.json'), {
-    'schemaVersion': 1,
-    'catalogSchemaVersion': OfficialLocalModelCatalog.schemaVersion,
-    'modelId': manifest.id,
-    'version': manifest.version,
-    'archiveSha256': manifest.archiveSha256,
-    'artifacts': [
-      for (final artifact in manifest.artifacts)
-        {
-          'id': artifact.id,
-          'byteCount': artifact.byteCount,
-          'sha256': artifact.sha256,
-        },
-    ],
-    'installedAt': DateTime.now().toUtc().toIso8601String(),
-    'files': [
-      for (final file in manifest.files)
-        {
-          'path': file.archivePath,
-          'byteCount': file.byteCount,
-          'sha256': file.sha256,
-        },
-    ],
-  });
-
-  Future<bool> _hasValidInstallMarker(
-    Directory root,
-    LocalModelManifest manifest,
-  ) => _verifyDirectoryMarker(_installationDirectory(root, manifest), manifest);
-
-  Future<bool> _verifyDirectoryMarker(
-    Directory directory,
-    LocalModelManifest manifest,
-  ) async {
-    if (!await directory.exists()) return false;
-    final marker = File('${directory.path}/install.json');
-    if (!await marker.exists()) return false;
-    try {
-      final decoded = jsonDecode(await marker.readAsString());
-      if (decoded is! Map) return false;
-      if (decoded['schemaVersion'] != 1 ||
-          decoded['modelId'] != manifest.id ||
-          decoded['version'] != manifest.version) {
-        return false;
-      }
-      if (manifest.downloadArtifacts.isEmpty) {
-        if (decoded['archiveSha256'] != manifest.archiveSha256) return false;
-      } else if (!_markerArtifactsMatch(decoded['artifacts'], manifest)) {
-        return false;
-      }
-      await _verifyFilesInDirectory(directory, manifest, fullHash: false);
-      return true;
-    } catch (_) {
-      return false;
-    }
-  }
-
-  Future<void> _verifyInstalledFiles(
-    Directory root,
-    LocalModelManifest manifest, {
-    required bool fullHash,
-    bool reuseRealtimeHash = false,
-  }) async {
-    final directory = _installationDirectory(root, manifest);
-    if (!await _verifyDirectoryMarker(directory, manifest)) {
-      throw LocalModelOperationException(
-        l10n.isNotFullyInstalled(manifest.name),
-      );
-    }
-    if (!fullHash) return; // The marker check also verifies all file sizes.
-    if (manifest.kind == LocalModelKind.realtime) {
-      // Compare the pre-hash stamps so a write during hashing forces a recheck.
-      final stamps = await Future.wait([
-        for (final file in manifest.files)
-          File(
-            '${directory.path}/${file.archivePath}',
-          ).stat().then((s) => (s.modified, s.changed)),
-      ]);
-      if (reuseRealtimeHash &&
-          listEquals(stamps, _verifiedRealtimeFiles[manifest.id])) {
-        return;
-      }
-      await _verifyFilesInDirectory(directory, manifest, fullHash: true);
-      _verifiedRealtimeFiles[manifest.id] = stamps;
-    } else {
-      await _verifyFilesInDirectory(directory, manifest, fullHash: true);
-    }
-  }
-
-  Future<void> _verifyFilesInDirectory(
-    Directory directory,
-    LocalModelManifest manifest, {
-    required bool fullHash,
-  }) async {
-    for (final expected in manifest.files) {
-      final file = File('${directory.path}/${expected.archivePath}');
-      if (!await file.exists() || await file.length() != expected.byteCount) {
-        throw LocalModelIntegrityException(
-          l10n.modelFileIsMissingOrHasAn(expected.archivePath),
-        );
-      }
-      if (fullHash && await _fileSha256(file) != expected.sha256) {
-        throw LocalModelIntegrityException(
-          l10n.modelFileFailedShaVerification(expected.archivePath),
-        );
-      }
-    }
   }
 
   Future<void> _ensureStorage(
@@ -1582,7 +861,7 @@ class LocalModelManager extends ChangeNotifier
   ) async {
     int? available;
     try {
-      available = await _storageProbe.availableBytes(_root!.path);
+      available = await _storageProbe.availableBytes(_installer.root.path);
     } catch (_) {
       throw LocalModelOperationException(
         l10n.couldNotCheckAvailableStorageDownloadStopped,
@@ -1631,7 +910,7 @@ class LocalModelManager extends ChangeNotifier
   Future<void> _persistActiveSelection(
     Directory root,
     LocalModelManifest manifest,
-  ) => _writeJsonAtomically(File('${root.path}/active_realtime_v1.json'), {
+  ) => writeModelJsonAtomically(File('${root.path}/active_realtime_v1.json'), {
     'schemaVersion': 1,
     'modelId': manifest.id,
     'version': manifest.version,
@@ -1648,31 +927,6 @@ class LocalModelManager extends ChangeNotifier
           decoded['dismissed'] == true;
     } catch (_) {
       return false;
-    }
-  }
-
-  Future<void> _writeJsonAtomically(
-    File destination,
-    Map<String, Object?> value,
-  ) async {
-    final temporary = File('${destination.path}.part');
-    await temporary.parent.create(recursive: true);
-    await temporary.writeAsString('${jsonEncode(value)}\n', flush: true);
-    try {
-      await temporary.rename(destination.path);
-    } on FileSystemException {
-      final backup = File('${destination.path}.previous');
-      if (await backup.exists()) await backup.delete();
-      if (await destination.exists()) await destination.rename(backup.path);
-      try {
-        await temporary.rename(destination.path);
-        if (await backup.exists()) await backup.delete();
-      } catch (_) {
-        if (!await destination.exists() && await backup.exists()) {
-          await backup.rename(destination.path);
-        }
-        rethrow;
-      }
     }
   }
 
@@ -1733,48 +987,6 @@ class LocalModelManager extends ChangeNotifier
     throw LocalModelOperationException(l10n.unknownModel(modelId));
   }
 
-  File _downloadFile(
-    Directory root,
-    LocalModelManifest manifest,
-    LocalModelDownloadArtifact artifact,
-  ) {
-    final name = manifest.downloadArtifacts.isEmpty
-        ? artifact.fileName
-        : '${manifest.id}-${manifest.version}-${artifact.id}-${artifact.fileName}';
-    return File('${root.path}/downloads/$name.part');
-  }
-
-  Future<int> _downloadedBytes(
-    Directory root,
-    LocalModelManifest manifest,
-  ) async {
-    var total = 0;
-    for (final artifact in manifest.artifacts) {
-      final part = _downloadFile(root, manifest, artifact);
-      if (!await part.exists()) continue;
-      final length = await part.length();
-      if (length <= artifact.byteCount) total += length;
-    }
-    return total;
-  }
-
-  Future<void> _deleteDownloads(
-    Directory root,
-    LocalModelManifest manifest,
-  ) async {
-    for (final artifact in manifest.artifacts) {
-      final part = _downloadFile(root, manifest, artifact);
-      if (await part.exists()) await part.delete();
-    }
-  }
-
-  Directory _installationDirectory(
-    Directory root,
-    LocalModelManifest manifest,
-  ) => Directory(
-    '${root.path}/installed/${manifest.id}/${manifest.installationName}',
-  );
-
   static Future<Directory> _defaultRootResolver() async {
     final support = await getApplicationSupportDirectory();
     return Directory('${support.path}/MomentAI/Models');
@@ -1782,48 +994,6 @@ class LocalModelManager extends ChangeNotifier
 
   static bool _neverBusy() => false;
 }
-
-bool _isSafeRelativePath(String value) =>
-    value.isNotEmpty &&
-    !value.startsWith('/') &&
-    !value.contains('\\') &&
-    !value.split('/').any((part) => part.isEmpty || part == '..');
-
-bool _markerArtifactsMatch(Object? value, LocalModelManifest manifest) {
-  if (value is! List || value.length != manifest.artifacts.length) return false;
-  final actual = <String, Map<Object?, Object?>>{};
-  for (final item in value) {
-    if (item is! Map) return false;
-    final id = item['id']?.toString();
-    if (id == null || actual.containsKey(id)) return false;
-    actual[id] = item;
-  }
-  for (final artifact in manifest.artifacts) {
-    final item = actual[artifact.id];
-    if (item == null ||
-        item['byteCount'] != artifact.byteCount ||
-        item['sha256'] != artifact.sha256) {
-      return false;
-    }
-  }
-  return true;
-}
-
-Future<String> _fileSha256(File file) async =>
-    (await sha256.bind(file.openRead()).first).toString();
-
-bool _isIntegrityFailure(Object error) => error is LocalModelIntegrityException;
-
-String localModelFailureMessage(Object error, {String? fallback}) =>
-    switch (error) {
-      LocalModelIntegrityException() => l10n.modelIntegrityFailed,
-      LocalModelOperationException value => value.message,
-      SocketException() ||
-      TimeoutException() ||
-      HttpException() => l10n.theModelDownloadConnectionOrTransferWas,
-      FileSystemException() => l10n.modelStorageFailed,
-      _ => fallback ?? l10n.modelOperationFailed,
-    };
 
 String _formatBytes(int bytes) {
   if (bytes >= 1024 * 1024 * 1024) {

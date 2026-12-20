@@ -9,9 +9,10 @@ import '../core/capture/capture_gateway.dart';
 import '../core/session/session_experience_gateway.dart';
 import '../core/session/session_repository.dart';
 import '../core/system/product_system_gateway.dart';
+import '../domain/session/capture_snapshot.dart';
+import '../domain/session/recovery.dart';
 import '../domain/session/session_summary.dart';
 import '../domain/timeline/timeline_item.dart';
-import '../poc/poc_bridge.dart';
 
 class SessionDeletionResult {
   const SessionDeletionResult({
@@ -44,13 +45,13 @@ class AppCoordinator extends ChangeNotifier with WidgetsBindingObserver {
   final bool Function()? modelOperationActive;
   final Listenable? modelOperationChanges;
 
-  StreamSubscription<PoCSnapshot>? _captureSubscription;
+  StreamSubscription<CaptureSnapshot>? _captureSubscription;
   StreamSubscription<List<SessionSummary>>? _sessionSubscription;
   bool _initialized = false;
   bool _loading = true;
   bool _busy = false;
   Object? _error;
-  PoCSnapshot _capture = PoCSnapshot.idle();
+  CaptureSnapshot _capture = CaptureSnapshot.idle();
   List<SessionSummary> _sessions = const [];
   List<RecoveryCandidate> _recoveryCandidates = const [];
   StorageOverview _storage = const StorageOverview.empty();
@@ -72,7 +73,7 @@ class AppCoordinator extends ChangeNotifier with WidgetsBindingObserver {
   bool get isLoading => _loading;
   bool get isBusy => _busy;
   Object? get error => _error;
-  PoCSnapshot get capture => _capture;
+  CaptureSnapshot get capture => _capture;
   List<SessionSummary> get sessions => _sessions;
   List<RecoveryCandidate> get recoveryCandidates {
     if (!hasActiveCapture) return _recoveryCandidates;
@@ -201,7 +202,7 @@ class AppCoordinator extends ChangeNotifier with WidgetsBindingObserver {
     return _sessionsError ?? _storageError;
   }
 
-  Future<PoCSnapshot> startRecording(
+  Future<CaptureSnapshot> startRecording(
     String title, {
     BailianConnection? confirmedConnection,
     bool recordingOnly = false,
@@ -255,8 +256,8 @@ class AppCoordinator extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
-  Future<PoCSnapshot> _suspendCapture(
-    Future<PoCSnapshot> Function() action,
+  Future<CaptureSnapshot> _suspendCapture(
+    Future<CaptureSnapshot> Function() action,
   ) async {
     final cloud = _capture.bailianRealtime ? bailian : null;
     if (cloud == null) return action();
@@ -269,7 +270,7 @@ class AppCoordinator extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
-  Future<PoCSnapshot> stopRecording() async {
+  Future<CaptureSnapshot> stopRecording() async {
     if (_busy || isCaptureActionBusy || !_capture.canStop) return _capture;
     _busy = true;
     _error = null;
@@ -289,7 +290,7 @@ class AppCoordinator extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
-  Future<PoCSnapshot> pauseRecording() async {
+  Future<CaptureSnapshot> pauseRecording() async {
     if (_busy || isCaptureActionBusy || !_capture.canPause) return _capture;
     _busy = true;
     _error = null;
@@ -308,7 +309,7 @@ class AppCoordinator extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
-  Future<PoCSnapshot> resumeRecording() async {
+  Future<CaptureSnapshot> resumeRecording() async {
     if (_busy || isCaptureActionBusy || !_capture.canResume) return _capture;
     _busy = true;
     _error = null;
@@ -581,7 +582,7 @@ class AppCoordinator extends ChangeNotifier with WidgetsBindingObserver {
     notifyListeners();
   }
 
-  void _handleCaptureEvent(PoCSnapshot snapshot) {
+  void _handleCaptureEvent(CaptureSnapshot snapshot) {
     final previousState = _capture.state;
     final previousSession = _capture.sessionId;
     _capture = snapshot;

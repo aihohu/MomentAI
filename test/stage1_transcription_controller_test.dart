@@ -7,14 +7,14 @@ import 'package:momentai/core/asr/sherpa_onnx_transcription_provider.dart';
 import 'package:momentai/core/asr/stage1_transcription_controller.dart';
 import 'package:momentai/core/asr/transcription_provider.dart';
 import 'package:momentai/core/models/local_model_runtime.dart';
+import 'package:momentai/core/session/recording_ports.dart';
 import 'package:momentai/core/session/session_experience_gateway.dart';
 import 'package:momentai/domain/audio/committed_audio_chunk.dart';
-import 'package:momentai/domain/audio/playback_snapshot.dart';
+import 'package:momentai/domain/session/capture_snapshot.dart';
 import 'package:momentai/domain/session/session_summary.dart';
 import 'package:momentai/domain/timeline/timeline_item.dart';
 import 'package:momentai/domain/transcript/refined_full_text.dart';
 import 'package:momentai/domain/transcript/transcript_segment.dart';
-import 'package:momentai/poc/poc_bridge.dart';
 import 'package:momentai/product/full_text_search.dart';
 import 'package:momentai/product/session_ai_source.dart';
 
@@ -53,6 +53,7 @@ void main() {
       }
       await controller.drainRuntimeEvents();
       expect(controller.activeSessionId, isNull);
+      expect(controller.hasActiveWork, isFalse);
       expect(provider.initializeCount, 0);
       expect(provider.startCount, 0);
       expect(provider.endCount, 0);
@@ -413,10 +414,11 @@ void main() {
       await controller.drainRuntimeEvents().timeout(const Duration(seconds: 2));
       expect(controller.activeSessionId, isNull);
       expect(controller.isSessionFinishing('session_stage1'), isTrue);
+      expect(controller.hasActiveWork, isTrue);
       await Future<void>.delayed(Duration.zero);
       expect(service.requests.single.sessionId, 'session_stage1');
       final gateway = ProductSessionExperienceGateway(
-        bridge,
+        _UnusedMedia(),
         transcriptionController: controller,
       );
       expect(
@@ -475,7 +477,7 @@ void main() {
         fullTextRefinementService: service,
       );
       final gateway = ProductSessionExperienceGateway(
-        bridge,
+        _UnusedMedia(),
         transcriptionController: controller,
       );
       await controller.initialize();
@@ -724,7 +726,7 @@ void main() {
       );
       await controller.initialize();
       bridge.emit(
-        PoCSnapshot.fromMap({
+        CaptureSnapshot.fromMap({
           'state': 'recording',
           'sessionId': 'session_stage1',
           'directory': '/tmp/session_stage1',
@@ -1250,7 +1252,7 @@ TimelineItem _cloudSentence(String id) => TimelineItem.fromMap({
   'text': 'source-$id',
 });
 
-PoCSnapshot _snapshot({
+CaptureSnapshot _snapshot({
   required String state,
   String sessionId = 'session_stage1',
   String? event,
@@ -1258,7 +1260,7 @@ PoCSnapshot _snapshot({
   bool cloud = false,
   bool recordingOnly = false,
   int? localFrom,
-}) => PoCSnapshot(
+}) => CaptureSnapshot(
   bailianRealtime: cloud,
   recordingOnly: recordingOnly,
   cloudStoppedAtSample: localFrom,
@@ -1302,19 +1304,10 @@ class _UnavailableRealtimeFiles extends Fake
   }
 }
 
-class _ControllerBridge implements PoCBridge {
-  @override
-  Future<void> setPlaybackSpeed(double speed) async {}
+class _UnusedMedia extends Fake implements SessionMediaPort {}
 
-  @override
-  Future<PlaybackSoundSettings> getPlaybackSound() async =>
-      const PlaybackSoundSettings();
-  @override
-  Future<PlaybackSoundSettings> setPlaybackSound(
-    PlaybackSoundSettings settings,
-  ) async => settings;
-
-  final _events = StreamController<PoCSnapshot>.broadcast(sync: true);
+class _ControllerBridge implements TranscriptionRuntime {
+  final _events = StreamController<CaptureSnapshot>.broadcast(sync: true);
   int? requestedAfterSample;
   final requestedAfterSamples = <int>[];
   final persistedEventTypes = <String>[];
@@ -1325,15 +1318,12 @@ class _ControllerBridge implements PoCBridge {
   Completer<List<TimelineItem>>? nextRead;
   var timelineCallCount = 0;
 
-  void emit(PoCSnapshot snapshot) => _events.add(snapshot);
+  void emit(CaptureSnapshot snapshot) => _events.add(snapshot);
 
   Future<void> close() => _events.close();
 
   @override
-  Stream<PoCSnapshot> get events => _events.stream;
-
-  @override
-  Stream<PlaybackSnapshot> get playbackEvents => const Stream.empty();
+  Stream<CaptureSnapshot> get events => _events.stream;
 
   @override
   Future<List<CommittedAudioChunk>> committedChunks(
@@ -1401,102 +1391,6 @@ class _ControllerBridge implements PoCBridge {
     }
     return List<TimelineItem>.unmodifiable(timelineItems);
   }
-
-  @override
-  Future<SessionExportResult> exportSession(String directory) async =>
-      throw UnimplementedError();
-
-  @override
-  Future<void> shareExport(String archivePath) async {}
-
-  @override
-  Future<Map<Object?, Object?>> openCamera() async => const {};
-
-  @override
-  Future<Map<Object?, Object?>> addBookmark() async => const {
-    'eventId': 'evt_bookmark',
-    'atMs': 1000,
-  };
-
-  @override
-  Future<Map<Object?, Object?>> addThought(String text) async => {
-    'eventId': 'evt_thought',
-    'atMs': 1000,
-    'text': text,
-  };
-
-  @override
-  Future<PlaybackSnapshot> startPlayback(
-    String directory, {
-    required int sampleOffset,
-    required String anchorId,
-    required String anchorType,
-    double speed = 1,
-    int? endSample,
-    bool playImmediately = true,
-  }) async => PlaybackSnapshot.idle();
-
-  @override
-  Future<PlaybackSnapshot> pausePlayback() async => PlaybackSnapshot.idle();
-
-  @override
-  Future<PlaybackSnapshot> resumePlayback() async => PlaybackSnapshot.idle();
-
-  @override
-  Future<PlaybackSnapshot> seekPlayback(int sampleOffset) async =>
-      PlaybackSnapshot.idle();
-
-  @override
-  Future<PlaybackSnapshot> stopPlayback() async => PlaybackSnapshot.idle();
-
-  @override
-  Future<Map<Object?, Object?>> recover(String directory) async => const {};
-
-  @override
-  Future<List<RecoveryCandidate>> scanRecovery() async => const [];
-
-  @override
-  Future<void> injectAudioInterruptionForTest({int durationMs = 3000}) async {}
-
-  @override
-  Future<Map<Object?, Object?>> runInterruptionStressTest({
-    int count = 100,
-    int durationMs = 500,
-    int settleMs = 250,
-  }) async => const {};
-
-  @override
-  Future<PoCSnapshot> injectLowStorageForTest({
-    int simulatedAvailableBytes = 64 * 1024 * 1024,
-  }) async => PoCSnapshot.idle();
-
-  @override
-  Future<Map<Object?, Object?>> compatibilityReport() async => const {};
-
-  @override
-  Future<void> setASRMode(String mode) async {}
-
-  @override
-  Future<PoCSnapshot> snapshot() async => PoCSnapshot.idle();
-
-  @override
-  Future<PoCSnapshot> start({
-    String title = 'Stage 1 Capture Alpha',
-    bool bailianRealtime = false,
-    bool recordingOnly = false,
-  }) async => PoCSnapshot.idle();
-
-  @override
-  Future<PoCSnapshot> stop() async => PoCSnapshot.idle();
-
-  @override
-  Future<PoCSnapshot> pauseRecording() async => PoCSnapshot.idle();
-
-  @override
-  Future<PoCSnapshot> resumeRecording() async => PoCSnapshot.idle();
-
-  @override
-  Future<void> terminateForRecoveryTest() async {}
 }
 
 class _ControllerProvider implements TranscriptionProvider {

@@ -143,6 +143,7 @@ class _PoCPageState extends State<PoCPage> with WidgetsBindingObserver {
             if (widget.transcriptionController != null) ...[
               const SizedBox(height: 12),
               Stage1TimelineCard(
+                exporter: widget.bridge,
                 controller: widget.transcriptionController!,
                 playbackController: widget.playbackController,
                 playbackEnabled: !activeCapture && !transitioning,

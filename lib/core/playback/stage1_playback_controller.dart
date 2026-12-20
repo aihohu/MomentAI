@@ -4,12 +4,12 @@ import 'package:flutter/foundation.dart';
 
 import '../../domain/audio/playback_snapshot.dart';
 import '../../domain/timeline/timeline_item.dart';
-import '../../poc/poc_bridge.dart';
+import '../session/recording_ports.dart';
 
 class Stage1PlaybackController extends ChangeNotifier {
   Stage1PlaybackController({required this.bridge});
 
-  final PoCBridge bridge;
+  final PlaybackPort bridge;
   PlaybackSnapshot snapshot = PlaybackSnapshot.idle();
   String? selectedItemId;
   String? error;

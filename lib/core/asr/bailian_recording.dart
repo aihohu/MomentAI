@@ -5,10 +5,11 @@ import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+import '../../domain/session/capture_snapshot.dart';
 import '../../domain/timeline/timeline_item.dart';
 import '../../domain/timeline/transcription_gap.dart';
 import '../../domain/transcript/transcript_segment.dart';
-import '../../poc/poc_bridge.dart';
+import '../session/recording_ports.dart';
 import 'bailian_settings.dart';
 import 'bailian_task.dart';
 import 'speech_usage.dart';
@@ -26,7 +27,7 @@ class BailianRecording extends ChangeNotifier {
     this.localWorkerActive,
     this.retryDelay = const Duration(seconds: 1),
   });
-  final PoCBridge bridge;
+  final CloudRecordingPort bridge;
   final BailianSettings settings;
   final Stream<dynamic>? pcmEvents;
   final Future<void> Function(String, SpeechUsage)? saveUsage;
@@ -43,7 +44,7 @@ class BailianRecording extends ChangeNotifier {
   // Grant only from the start action that obtained consent. A new Flutter
   // engine attaching to an existing native recorder has no fresh grant.
   Future<void> authorizeNewRecording(
-    PoCSnapshot snapshot, {
+    CaptureSnapshot snapshot, {
     BailianConnection? confirmedConnection,
   }) {
     final target =
@@ -66,7 +67,7 @@ class BailianRecording extends ChangeNotifier {
   }
 
   Future<void> stopCloudAudio(
-    PoCSnapshot snapshot, {
+    CaptureSnapshot snapshot, {
     required bool useLocal,
   }) async {
     final id = snapshot.sessionId;
@@ -82,10 +83,7 @@ class BailianRecording extends ChangeNotifier {
     if (_active?.id == id) _active!.suspend(requested: true);
     notifyListeners();
     try {
-      await (bridge as RecordingCloudControl).stopCloudAudio(
-        id,
-        useLocal: useLocal,
-      );
+      await bridge.stopCloudAudio(id, useLocal: useLocal);
     } finally {
       _changingSession = null;
       notifyListeners();
@@ -221,16 +219,16 @@ class BailianRecording extends ChangeNotifier {
     if (active?.id == sessionId) active!.suspend(requested: true);
   }
 
-  void restoreAfterFailedAction(PoCSnapshot snapshot) {
+  void restoreAfterFailedAction(CaptureSnapshot snapshot) {
     if (_active?.id != snapshot.sessionId) return;
     _active?.hold = false;
     unawaited(observe(snapshot));
   }
 
   /// Audio gating is synchronous even while text from an earlier task drains.
-  Future<void> observe(PoCSnapshot snapshot) => _observe(snapshot);
+  Future<void> observe(CaptureSnapshot snapshot) => _observe(snapshot);
 
-  Future<void> _observe(PoCSnapshot snapshot, {BailianConnection? grant}) {
+  Future<void> _observe(CaptureSnapshot snapshot, {BailianConnection? grant}) {
     if (!snapshot.bailianRealtime ||
         snapshot.sessionId.isEmpty ||
         snapshot.sessionId == _lastClosed) {
@@ -314,13 +312,16 @@ class BailianRecording extends ChangeNotifier {
   }
 }
 
-Future<void> _commitGap(PoCBridge bridge, String directory, GapRange range) =>
-    bridge.commitStage1Event(
-      directory,
-      type: cloudGapEventType,
-      sampleOffset: range.start,
-      payload: {'fromSample': range.start, 'toSample': range.end},
-    );
+Future<void> _commitGap(
+  TranscriptStore bridge,
+  String directory,
+  GapRange range,
+) => bridge.commitStage1Event(
+  directory,
+  type: cloudGapEventType,
+  sampleOffset: range.start,
+  payload: {'fromSample': range.start, 'toSample': range.end},
+);
 
 typedef _PendingWrite = ({GapRange range, Future<void> Function() write});
 
@@ -337,7 +338,7 @@ class _Recording {
   );
   final String id;
   final String directory;
-  final PoCBridge bridge;
+  final TranscriptStore bridge;
   BailianConnection? config;
   final BailianSocketFactory connect;
   final Duration retryDelay;

@@ -318,6 +318,7 @@ void main() {
         home: Scaffold(
           body: SingleChildScrollView(
             child: Stage1TimelineCard(
+              exporter: bridge,
               controller: transcriptionController,
               playbackController: playbackController,
             ),
@@ -391,6 +392,7 @@ void main() {
       MaterialApp(
         home: Scaffold(
           body: Stage1TimelineCard(
+            exporter: bridge,
             controller: transcriptionController,
             playbackController: playbackController,
             playbackEnabled: false,
@@ -416,8 +418,9 @@ void main() {
   testWidgets('timeline shows 50 items initially and paginates the remainder', (
     tester,
   ) async {
+    final bridge = FakePoCBridge();
     final controller = Stage1TranscriptionController(
-      bridge: FakePoCBridge(),
+      bridge: bridge,
       provider: _NoopTranscriptionProvider(),
     );
     controller.timeline = List.generate(
@@ -435,7 +438,7 @@ void main() {
       MaterialApp(
         home: Scaffold(
           body: SingleChildScrollView(
-            child: Stage1TimelineCard(controller: controller),
+            child: Stage1TimelineCard(exporter: bridge, controller: controller),
           ),
         ),
       ),
@@ -478,7 +481,7 @@ void main() {
       MaterialApp(
         home: Scaffold(
           body: SingleChildScrollView(
-            child: Stage1TimelineCard(controller: controller),
+            child: Stage1TimelineCard(exporter: bridge, controller: controller),
           ),
         ),
       ),
@@ -573,7 +576,10 @@ void main() {
           MaterialApp(
             home: Scaffold(
               body: SingleChildScrollView(
-                child: Stage1TimelineCard(controller: controller),
+                child: Stage1TimelineCard(
+                  exporter: bridge,
+                  controller: controller,
+                ),
               ),
             ),
           ),

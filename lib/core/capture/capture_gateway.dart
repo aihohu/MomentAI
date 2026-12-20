@@ -1,17 +1,19 @@
+import '../../domain/session/capture_snapshot.dart';
+import '../../domain/session/recovery.dart';
 import '../../domain/timeline/timeline_item.dart';
-import '../../poc/poc_bridge.dart';
+import '../session/recording_ports.dart';
 
 abstract interface class CaptureGateway {
-  Stream<PoCSnapshot> get events;
-  Future<PoCSnapshot> snapshot();
-  Future<PoCSnapshot> start({
+  Stream<CaptureSnapshot> get events;
+  Future<CaptureSnapshot> snapshot();
+  Future<CaptureSnapshot> start({
     required String title,
     bool bailianRealtime = false,
     bool recordingOnly = false,
   });
-  Future<PoCSnapshot> stop();
-  Future<PoCSnapshot> pause();
-  Future<PoCSnapshot> resume();
+  Future<CaptureSnapshot> stop();
+  Future<CaptureSnapshot> pause();
+  Future<CaptureSnapshot> resume();
   Future<List<RecoveryCandidate>> scanRecovery();
   Future<RecoveryOutcome> recover(String directory);
   Future<Map<Object?, Object?>> openCamera();
@@ -23,10 +25,10 @@ abstract interface class CaptureGateway {
 class ProductCaptureGateway implements CaptureGateway {
   const ProductCaptureGateway(this._bridge);
 
-  final PoCBridge _bridge;
+  final CaptureRuntime _bridge;
 
   @override
-  Stream<PoCSnapshot> get events => _bridge.events;
+  Stream<CaptureSnapshot> get events => _bridge.events;
 
   @override
   Future<List<RecoveryCandidate>> scanRecovery() => _bridge.scanRecovery();
@@ -50,10 +52,10 @@ class ProductCaptureGateway implements CaptureGateway {
       _bridge.timeline(directory);
 
   @override
-  Future<PoCSnapshot> snapshot() => _bridge.snapshot();
+  Future<CaptureSnapshot> snapshot() => _bridge.snapshot();
 
   @override
-  Future<PoCSnapshot> start({
+  Future<CaptureSnapshot> start({
     required String title,
     bool bailianRealtime = false,
     bool recordingOnly = false,
@@ -64,11 +66,11 @@ class ProductCaptureGateway implements CaptureGateway {
   );
 
   @override
-  Future<PoCSnapshot> stop() => _bridge.stop();
+  Future<CaptureSnapshot> stop() => _bridge.stop();
 
   @override
-  Future<PoCSnapshot> pause() => _bridge.pauseRecording();
+  Future<CaptureSnapshot> pause() => _bridge.pauseRecording();
 
   @override
-  Future<PoCSnapshot> resume() => _bridge.resumeRecording();
+  Future<CaptureSnapshot> resume() => _bridge.resumeRecording();
 }

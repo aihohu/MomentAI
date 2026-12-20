@@ -9,6 +9,10 @@ python scripts/dev.py check
 python scripts/dev.py test
 ```
 
+运行 `flutter test --no-pub test/product_*_test.dart` 可单独检查产品流程。
+[应用外壳测试](../test/product_shell_test.dart)覆盖首页和跨页流程，其余测试按功能组织。
+iOS 原生恢复用例见 [RecoveryTests.swift](../ios/RunnerTests/RecoveryTests.swift)。
+
 共享测试使用合成数据和模拟服务，不安装应用、不实际录音、不调用 AI 服务。
 用 `python scripts/generate_m2_contract_fixtures.py` 生成确定性归档样例，检查变化；不能为了通过测试重写预期结果。
 Android 交换样例由 `M3cContracts` 产生，iOS 返回样例对应

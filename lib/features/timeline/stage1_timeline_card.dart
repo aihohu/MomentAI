@@ -6,20 +6,23 @@ import 'package:flutter/material.dart';
 import '../../core/asr/stage1_transcription_controller.dart';
 import '../../core/asr/transcription_provider.dart';
 import '../../core/playback/stage1_playback_controller.dart';
+import '../../core/session/recording_ports.dart';
 import '../../core/session/session_transfer_gateway.dart';
+import '../../domain/session/session_export_result.dart';
 import '../../domain/timeline/timeline_item.dart';
 import '../../l10n/app_localization.dart';
-import '../../poc/poc_bridge.dart';
 
 /// Internal timeline diagnostics. Render typed state instead of worker logs.
 class Stage1TimelineCard extends StatefulWidget {
   const Stage1TimelineCard({
     super.key,
+    required this.exporter,
     required this.controller,
     this.playbackController,
     this.playbackEnabled = true,
   });
 
+  final SessionExportPort exporter;
   final Stage1TranscriptionController controller;
   final Stage1PlaybackController? playbackController;
   final bool playbackEnabled;
@@ -237,7 +240,7 @@ class _Stage1TimelineCardState extends State<Stage1TimelineCard> {
       _exportError = null;
     });
     try {
-      final exported = await widget.controller.bridge.exportSession(directory);
+      final exported = await widget.exporter.exportSession(directory);
       if (!mounted || _timelineDirectory != directory) return;
       setState(() => _export = exported);
       await _share(directory, exported.archivePath);
@@ -258,7 +261,7 @@ class _Stage1TimelineCardState extends State<Stage1TimelineCard> {
   Future<void> _share(String directory, String archivePath) async {
     if (_exportError != null) setState(() => _exportError = null);
     try {
-      await widget.controller.bridge.shareExport(archivePath);
+      await widget.exporter.shareExport(archivePath);
     } catch (error) {
       if (mounted && _timelineDirectory == directory) {
         setState(

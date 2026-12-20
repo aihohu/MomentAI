@@ -4,10 +4,11 @@ import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
 import 'package:momentai/l10n/app_localization.dart';
 
+import '../../domain/session/capture_snapshot.dart';
 import '../../domain/timeline/timeline_item.dart';
 import '../../domain/timeline/transcription_gap.dart';
 import '../../domain/transcript/transcript_segment.dart';
-import '../../poc/poc_bridge.dart';
+import '../session/recording_ports.dart';
 import 'bailian_recording.dart';
 import 'full_text_refinement_service.dart';
 import 'post_transcription.dart';
@@ -25,7 +26,7 @@ class Stage1TranscriptionController extends ChangeNotifier {
 
   final BailianRecording? bailian;
   final Future<bool> Function()? shouldWarmUpRealtime;
-  final PoCBridge bridge;
+  final TranscriptionRuntime bridge;
   final TranscriptionProvider provider;
   final FullTextRefinementService? fullTextRefinementService;
   final bool faultInjectionEnabled;
@@ -46,7 +47,7 @@ class Stage1TranscriptionController extends ChangeNotifier {
   String? fullTextRefinementStatus;
   Object? fullTextRefinementError;
 
-  StreamSubscription<PoCSnapshot>? _runtimeSubscription;
+  StreamSubscription<CaptureSnapshot>? _runtimeSubscription;
   StreamSubscription<TranscriptionWorkerState>? _stateSubscription;
   StreamSubscription<TranscriptPartial>? _partialSubscription;
   StreamSubscription<TranscriptSegment>? _segmentSubscription;
@@ -74,6 +75,14 @@ class Stage1TranscriptionController extends ChangeNotifier {
       _runningRefinementSession == sessionId;
 
   bool get hasPendingRefinements => _refiningSessions.isNotEmpty;
+
+  /// Model changes and speaker analysis must wait for these operations.
+  bool get hasActiveWork =>
+      activeSessionId != null ||
+      hasPendingRefinements ||
+      recoveryCatchUpInProgress ||
+      faultOperationInProgress;
+
   bool isSessionFinishing(String sessionId) =>
       activeSessionId == sessionId || _refiningSessions.contains(sessionId);
   Future<void> _diagnosticTail = Future<void>.value();
@@ -541,7 +550,7 @@ class Stage1TranscriptionController extends ChangeNotifier {
   }
 
   Future<void> _handleRuntime(
-    PoCSnapshot snapshot,
+    CaptureSnapshot snapshot,
     Future<void>? cloudWrites,
   ) async {
     if (_disposed || snapshot.sessionId.isEmpty || snapshot.directory.isEmpty) {
@@ -660,7 +669,7 @@ class Stage1TranscriptionController extends ChangeNotifier {
     }
   }
 
-  Future<void> _ensureSession(PoCSnapshot snapshot) async {
+  Future<void> _ensureSession(CaptureSnapshot snapshot) async {
     if (_localWorkerSession == snapshot.sessionId) return;
     final existing = _startingSession;
     if (existing != null) return existing;
@@ -710,7 +719,7 @@ class Stage1TranscriptionController extends ChangeNotifier {
     if (_localWorkerSession == null) _startingSession = null;
   }
 
-  Future<void> _runCatchUpIfNeeded(PoCSnapshot snapshot) async {
+  Future<void> _runCatchUpIfNeeded(CaptureSnapshot snapshot) async {
     final pendingSample = _catchUpFromSample;
     if (pendingSample == null) {
       catchUpRequired = false;

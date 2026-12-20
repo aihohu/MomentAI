@@ -8,12 +8,13 @@ import 'package:momentai/core/asr/bailian_recording.dart';
 import 'package:momentai/core/asr/bailian_settings.dart';
 import 'package:momentai/core/asr/bailian_task.dart';
 import 'package:momentai/core/asr/speech_usage.dart';
+import 'package:momentai/core/session/recording_ports.dart';
+import 'package:momentai/domain/session/capture_snapshot.dart';
 import 'package:momentai/domain/timeline/timeline_item.dart';
 import 'package:momentai/domain/timeline/transcription_gap.dart';
 import 'package:momentai/domain/transcript/transcript_segment.dart';
-import 'package:momentai/poc/poc_bridge.dart';
 
-class _Store extends Fake implements PoCBridge, RecordingCloudControl {
+class _Store implements CloudRecordingPort {
   final switches = <(String, bool)>[];
   @override
   Future<void> stopCloudAudio(
@@ -113,8 +114,8 @@ Future<void> until(bool Function() ready) async {
   }
 }
 
-PoCSnapshot snapshot(String state, int committed, {bool cloud = true}) =>
-    PoCSnapshot.fromMap({
+CaptureSnapshot snapshot(String state, int committed, {bool cloud = true}) =>
+    CaptureSnapshot.fromMap({
       'sessionId': 'record1',
       'directory': '/record1',
       'state': state,

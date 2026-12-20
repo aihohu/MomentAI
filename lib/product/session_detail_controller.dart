@@ -8,12 +8,12 @@ import 'package:momentai/l10n/app_localization.dart';
 import '../core/session/session_experience_gateway.dart';
 import '../core/session/session_transfer_gateway.dart';
 import '../domain/audio/playback_snapshot.dart';
+import '../domain/session/session_export_result.dart';
 import '../domain/session/session_summary.dart';
 import '../domain/speaker/speaker_diarization.dart';
 import '../domain/timeline/timeline_item.dart';
 import '../domain/timeline/transcription_gap.dart';
 import '../domain/transcript/refined_full_text.dart';
-import '../poc/poc_bridge.dart';
 import 'full_text_search.dart';
 import 'timeline_display_item.dart';
 
