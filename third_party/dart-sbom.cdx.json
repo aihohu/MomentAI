@@ -124,27 +124,13 @@
     {
       "type": "library",
       "name": "crypto",
-      "version": "3.0.7",
-      "purl": "pkg:pub/crypto@3.0.7",
+      "version": "3.0.8",
+      "purl": "pkg:pub/crypto@3.0.8",
       "licenses": [
         {
           "license": {
             "name": "See bundled dependency license",
             "url": "third_party/dart/crypto/LICENSE"
-          }
-        }
-      ]
-    },
-    {
-      "type": "library",
-      "name": "cupertino_icons",
-      "version": "1.0.9",
-      "purl": "pkg:pub/cupertino_icons@1.0.9",
-      "licenses": [
-        {
-          "license": {
-            "name": "See bundled dependency license",
-            "url": "third_party/dart/cupertino_icons/LICENSE"
           }
         }
       ]
@@ -250,8 +236,8 @@
     {
       "type": "library",
       "name": "flutter_secure_storage",
-      "version": "11.0.0",
-      "purl": "pkg:pub/flutter_secure_storage@11.0.0",
+      "version": "11.2.0",
+      "purl": "pkg:pub/flutter_secure_storage@11.2.0",
       "licenses": [
         {
           "license": {
@@ -292,8 +278,8 @@
     {
       "type": "library",
       "name": "flutter_secure_storage_platform_interface",
-      "version": "2.0.3",
-      "purl": "pkg:pub/flutter_secure_storage_platform_interface@2.0.3",
+      "version": "2.1.1",
+      "purl": "pkg:pub/flutter_secure_storage_platform_interface@2.1.1",
       "licenses": [
         {
           "license": {
@@ -971,20 +957,6 @@
           "license": {
             "name": "See bundled dependency license",
             "url": "third_party/dart/test_api/LICENSE"
-          }
-        }
-      ]
-    },
-    {
-      "type": "library",
-      "name": "typed_data",
-      "version": "1.4.0",
-      "purl": "pkg:pub/typed_data@1.4.0",
-      "licenses": [
-        {
-          "license": {
-            "name": "See bundled dependency license",
-            "url": "third_party/dart/typed_data/LICENSE"
           }
         }
       ]
