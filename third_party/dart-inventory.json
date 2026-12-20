@@ -85,21 +85,11 @@
   },
   {
     "name": "crypto",
-    "version": "3.0.7",
+    "version": "3.0.8",
     "notices": [
       {
         "path": "third_party/dart/crypto/LICENSE",
         "sha256": "ad6a71997da90924b2cfb1fb47ec46537f70faf469efe016168794ae45ed6888"
-      }
-    ]
-  },
-  {
-    "name": "cupertino_icons",
-    "version": "1.0.9",
-    "notices": [
-      {
-        "path": "third_party/dart/cupertino_icons/LICENSE",
-        "sha256": "310d6ab6483280280c9db122bded0a63c09558bc5743720f61dbcbb494db370a"
       }
     ]
   },
@@ -175,7 +165,7 @@
   },
   {
     "name": "flutter_secure_storage",
-    "version": "11.0.0",
+    "version": "11.2.0",
     "notices": [
       {
         "path": "third_party/dart/flutter_secure_storage/LICENSE",
@@ -205,7 +195,7 @@
   },
   {
     "name": "flutter_secure_storage_platform_interface",
-    "version": "2.0.3",
+    "version": "2.1.1",
     "notices": [
       {
         "path": "third_party/dart/flutter_secure_storage_platform_interface/LICENSE",
@@ -698,16 +688,6 @@
       {
         "path": "third_party/dart/test_api/LICENSE",
         "sha256": "ff1b9f0df9036c04be424b1e3ce12789bea880ad5ffc3a48e069ae2d40a087a4"
-      }
-    ]
-  },
-  {
-    "name": "typed_data",
-    "version": "1.4.0",
-    "notices": [
-      {
-        "path": "third_party/dart/typed_data/LICENSE",
-        "sha256": "ff15faa32a2e638107b7789592b14426162a75ba620044ee2340a20ec6ce5e73"
       }
     ]
   },
