@@ -1,7 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
-
-import 'package:crypto/crypto.dart';
 
 import 'package:momentai/l10n/app_localization.dart';
 
@@ -16,14 +13,14 @@ class AiSessionEngine {
   AiSessionEngine({
     required this.sessionId,
     required this.provider,
-    required this.credentialStore,
+    required this._credentialStore,
     required this.documentStore,
   }) : _workspace = false,
        document = AiDocument(sessionId, const []);
 
   AiSessionEngine.chat({
     required this.provider,
-    required this.credentialStore,
+    required this._credentialStore,
     required this.documentStore,
   }) : sessionId = chatWorkspaceId,
        _workspace = true,
@@ -44,13 +41,13 @@ class AiSessionEngine {
 
   final String sessionId;
   final AiProvider provider;
-  final AiCredentialStore credentialStore;
+  final AiCredentialStore _credentialStore;
   final AiDocumentStore documentStore;
   final _changes = StreamController<void>.broadcast();
   Stream<void> get changes => _changes.stream;
   AiDocument document;
   late AiDocument _lastStored;
-  AiCredentialCatalog catalog = AiCredentialCatalog.empty();
+  AiModelCatalog catalog = AiModelCatalog.empty();
   bool loaded = false;
   bool busy = false;
   bool dirty = false;
@@ -81,19 +78,16 @@ class AiSessionEngine {
     try {
       final values = await Future.wait<Object>([
         documentStore.read(sessionId),
-        credentialStore.read(),
+        _credentialStore.readModels(),
       ]);
       final value = values[0] as AiDocument;
-      catalog = values[1] as AiCredentialCatalog;
+      catalog = values[1] as AiModelCatalog;
       _adoptStoredDocument(value);
       if (!_workspace &&
           !catalog.hasRemoteProcessingConsent &&
           document.consentGrants.any((grant) => grant.scopeVersion == 1)) {
         try {
-          catalog = await updateAiCatalog(
-            credentialStore,
-            (latest) => latest.withRemoteProcessingConsent(granted: true),
-          );
+          catalog = await _grantConsent();
         } catch (_) {
           // Safe fallback: show the one-time sheet again rather than assuming consent.
         }
@@ -108,6 +102,7 @@ class AiSessionEngine {
   }
 
   void _adoptStoredDocument(AiDocument value) {
+    _preparedChat = null;
     _lastStored = value;
     document = AiDocument(
       sessionId,
@@ -144,8 +139,13 @@ class AiSessionEngine {
     _lastStored = next;
   }
 
+  Future<AiModelCatalog> _grantConsent() async => (await updateAiCatalog(
+    _credentialStore,
+    (latest) => latest.withRemoteProcessingConsent(granted: true),
+  )).models;
+
   Future<void> refreshCatalog() async {
-    catalog = await credentialStore.read();
+    catalog = await _credentialStore.readModels();
     _notify();
   }
 
@@ -165,15 +165,15 @@ class AiSessionEngine {
         source.sessionId != sessionId) {
       throw AiFailure(l10n.aiIsProcessingOrDataIsNot);
     }
-    catalog = await credentialStore.read();
-    final credentials = catalog.resolve(
+    catalog = await _credentialStore.readModels();
+    final configuration = catalog.resolve(
       kind,
       serviceId: serviceId,
       modelProfileId: modelProfileId,
     );
-    _checkDestination(credentials.configuration);
+    _checkDestination(configuration);
     final request = AiPreparedRequest.create(
-      credentials: credentials,
+      configuration: configuration,
       source: source,
       kind: kind,
       document: document,
@@ -185,6 +185,8 @@ class AiSessionEngine {
         request: request,
         followsDefault: serviceId == null && modelProfileId == null,
       );
+    } else {
+      _preparedChat = request;
     }
     return request;
   }
@@ -203,7 +205,7 @@ class AiSessionEngine {
     }
   }
 
-  AiCredentials _chatCredentials(AiConversation conversation) =>
+  AiConfiguration _chatConfiguration(AiConversation conversation) =>
       catalog.resolve(
         AiRunKind.chat,
         serviceId: conversation.serviceId,
@@ -215,30 +217,35 @@ class AiSessionEngine {
     required String question,
     AiSourceSnapshot? source,
     List<AiSourceSnapshot> sources = const [],
+    AiConfiguration? displayedTarget,
   }) async {
     await _pendingDraft;
     _checkChatReady();
     _preparedChat = null;
     final epoch = _chatRevision;
-    catalog = await credentialStore.read();
+    catalog = await _credentialStore.readModels();
     _checkChatReady();
     if (epoch != _chatRevision || source != null && sources.isNotEmpty) {
       throw AiFailure(l10n.chatScopeMismatch);
     }
     final conversation = _conversation(conversationId);
-    final credentials = _chatCredentials(conversation);
-    _checkDestination(credentials.configuration);
-    if (conversation.sentTarget != null &&
-        conversation.sentTarget != _destination(credentials.configuration)) {
-      throw AiFailure(l10n.chatStartNewForScope);
-    }
+    final configuration = _chatConfiguration(conversation);
+    _checkDestination(configuration);
     final request = AiPreparedRequest.chat(
-      credentials: credentials,
+      configuration: configuration,
       conversation: conversation,
       sources: source == null ? sources : [source],
       document: document,
       question: question,
     );
+    if (displayedTarget != null) {
+      if (!matchesChatTarget(request, displayedTarget)) {
+        throw AiFailure(l10n.chatTargetChanged);
+      }
+    } else if (request.forkedFrom != null) {
+      // A caller without a displayed destination cannot approve a changed route.
+      throw AiFailure(l10n.chatTargetChanged);
+    }
     _preparedChat = request;
     return request;
   }
@@ -256,30 +263,15 @@ class AiSessionEngine {
     _preparedChat = null;
   }
 
-  String _destination(AiConfiguration config) => sha256
-      .convert(
-        utf8.encode(
-          jsonEncode([
-            config.apiKind.name,
-            config.serviceId,
-            config.modelProfileId,
-            config.endpoint.toString(),
-            config.model,
-          ]),
-        ),
-      )
-      .toString();
-
   String _target(AiConfiguration config) =>
-      '${_destination(config)}/${config.serviceRevision}';
+      '${config.chatDestination}/${config.serviceRevision}';
 
   bool matchesChatTarget(
     AiPreparedRequest request,
     AiConfiguration displayed,
   ) =>
-      _workspace &&
       request.kind == AiRunKind.chat &&
-      _target(request.credentials.configuration) == _target(displayed);
+      _target(request.configuration) == _target(displayed);
 
   bool requiresConsent(AiPreparedRequest request) =>
       _workspace ||
@@ -293,23 +285,25 @@ class AiSessionEngine {
   ) =>
       request.kind == AiRunKind.summary &&
       request.sourceFingerprint == source.fingerprint &&
-      _target(request.credentials.configuration) == _target(destination);
+      _target(request.configuration) == _target(destination);
 
-  Future<AiCredentials> _currentTarget(
+  AiConfiguration _currentTarget(
     AiPreparedRequest request, {
-    bool followsDefault = false,
-  }) async {
-    catalog = await credentialStore.read();
-    final original = request.credentials.configuration;
-    final latest = _workspace
-        ? _chatCredentials(_conversation(request.conversationId!))
+    required bool followsDefault,
+    required AiConversation? origin,
+  }) {
+    final original = request.configuration;
+    // The running intent pins its target. Both checks must use the selection
+    // from before that write so a first turn still follows its default.
+    final latest = _workspace && origin != null
+        ? _chatConfiguration(origin)
         : catalog.resolve(
             request.kind,
             serviceId: followsDefault ? null : original.serviceId,
             modelProfileId: followsDefault ? null : original.modelProfileId,
           );
-    _checkDestination(latest.configuration);
-    if (_target(latest.configuration) != _target(original)) {
+    _checkDestination(latest);
+    if (_target(latest) != _target(original)) {
       throw AiFailure(
         request.kind == AiRunKind.summary
             ? l10n.summaryReviewChanged
@@ -324,9 +318,9 @@ class AiSessionEngine {
     if (_workspace) {
       await _pendingDraft;
       _checkChatReady();
-      if (!identical(request, _preparedChat)) {
-        throw AiFailure(l10n.chatTargetChanged);
-      }
+    }
+    if (request.kind == AiRunKind.chat && !identical(request, _preparedChat)) {
+      throw AiFailure(l10n.chatTargetChanged);
     }
     final needsConsent = requiresConsent(request);
     final legacyChat = !_workspace && request.kind == AiRunKind.chat;
@@ -341,6 +335,13 @@ class AiSessionEngine {
     if (document.runs.length >= 200) {
       throw AiFailure(l10n.aiHistoryHasReachedItsLimitDelete);
     }
+    final origin = request.kind == AiRunKind.chat
+        ? _conversation(request.forkedFrom ?? request.conversationId!)
+        : null;
+    if (request.forkedFrom != null &&
+        document.conversations.length >= aiMaximumConversations) {
+      throw AiFailure(l10n.theConversationLimitHasBeenReachedDelete);
+    }
     final followsDefault =
         request.kind == AiRunKind.summary &&
         _preparedSummary?.followsDefault == true;
@@ -354,17 +355,16 @@ class AiSessionEngine {
     saveError = null;
     final cancel = AiCancellation();
     _cancellation = cancel;
-    var credentials = request.credentials;
-    final config = credentials.configuration;
+    final config = request.configuration;
     try {
-      credentials = await _currentTarget(
-        request,
-        followsDefault: followsDefault,
-      );
-      if (_workspace && !identical(request, _preparedChat)) {
-        throw AiFailure(l10n.chatTargetChanged);
+      catalog = await _credentialStore.readModels();
+      _currentTarget(request, followsDefault: followsDefault, origin: origin);
+      if (request.kind == AiRunKind.chat) {
+        if (!identical(request, _preparedChat)) {
+          throw AiFailure(l10n.chatTargetChanged);
+        }
+        _preparedChat = null;
       }
-      if (_workspace) _preparedChat = null;
       if (legacyChat && !catalog.hasRemoteProcessingConsent && !consent) {
         busy = false;
         _cancellation = null;
@@ -379,10 +379,7 @@ class AiSessionEngine {
     }
     if (legacyChat && !catalog.hasRemoteProcessingConsent) {
       try {
-        catalog = await updateAiCatalog(
-          credentialStore,
-          (latest) => latest.withRemoteProcessingConsent(granted: true),
-        );
+        catalog = await _grantConsent();
       } catch (_) {
         saveError = l10n.couldNotSaveConsentToSendData;
         busy = false;
@@ -405,32 +402,16 @@ class AiSessionEngine {
       serviceId: config.serviceId,
       modelProfileId: config.modelProfileId,
       conversationId: request.conversationId,
+      chatDestination: request.kind == AiRunKind.chat
+          ? config.chatDestination
+          : null,
       createdAt: DateTime.now(),
     );
     final previous = document;
-    final now = DateTime.now();
-    final conversations = document.conversations.map((conversation) {
-      if (conversation.id != request.conversationId) return conversation;
-      final title =
-          conversation.title == l10n.newConversation &&
-              request.question.isNotEmpty
-          ? _conversationTitle(request.question)
-          : conversation.title;
-      return conversation.copyWith(
-        title: title,
-        updatedAt: now,
-        draft: _workspace && conversation.draft.trim() == request.question
-            ? ''
-            : null,
-        sentTarget: _workspace ? _destination(config) : null,
-        serviceId: _workspace ? config.serviceId : null,
-        modelProfileId: _workspace ? config.modelProfileId : null,
-      );
-    }).toList();
     document = AiDocument(
       sessionId,
       [...document.runs, run],
-      conversations: conversations,
+      conversations: _submittedChats(request, origin, run.createdAt),
       consentGrants: document.consentGrants,
     );
     _notify();
@@ -451,10 +432,19 @@ class AiSessionEngine {
       }
       // Saving the running intent may overlap a settings or network change. Check
       // again after that await, preserving unsent text if the approved target vanished.
+      final AiCredentials credentials;
       try {
-        credentials = await _currentTarget(
+        final current = await _credentialStore.read();
+        catalog = current.models;
+        final target = _currentTarget(
           request,
           followsDefault: followsDefault,
+          origin: origin,
+        );
+        credentials = current.resolve(
+          request.kind,
+          serviceId: target.serviceId,
+          modelProfileId: target.modelProfileId,
         );
         if (legacyChat && !catalog.hasRemoteProcessingConsent) {
           throw AiFailure(l10n.couldNotSaveConsentToSendData);
@@ -503,10 +493,6 @@ class AiSessionEngine {
           ),
         );
       } catch (error) {
-        final originalDraft = previous.conversations
-            .where((c) => c.id == run.conversationId)
-            .firstOrNull
-            ?.draft;
         _replace(
           run.withResult(
             status: cancel.isCancelled
@@ -518,9 +504,7 @@ class AiSessionEngine {
                 ? error.message
                 : l10n.generationFailedCheckTheNetworkOrService,
           ),
-          restoreDraft: _workspace && !cancel.isCancelled
-              ? originalDraft
-              : null,
+          restoreDraft: _workspace ? origin?.draft : null,
         );
       } finally {
         dirty = true;
@@ -533,6 +517,48 @@ class AiSessionEngine {
       _notify();
       _activity.add(null);
     }
+  }
+
+  // Persist a fork and its first running turn together. Cancelling the initial
+  // consent sheet or rolling back an unsent turn must leave the old chat intact.
+  List<AiConversation> _submittedChats(
+    AiPreparedRequest request,
+    AiConversation? origin,
+    DateTime now,
+  ) {
+    if (origin == null) return document.conversations;
+    final config = request.configuration;
+    final fork = request.forkedFrom != null;
+    final chat = fork
+        ? AiConversation(
+            id: request.conversationId!,
+            title: l10n.newConversation,
+            records: origin.records,
+            draft: _workspace ? origin.draft : '',
+            createdAt: now,
+            updatedAt: now,
+          )
+        : origin;
+    final submitted = chat.copyWith(
+      title: chat.title == l10n.newConversation
+          ? _conversationTitle(request.question)
+          : chat.title,
+      updatedAt: now,
+      draft: _workspace && chat.draft.trim() == request.question ? '' : null,
+      sentTarget: config.chatDestination,
+      serviceId: config.serviceId,
+      modelProfileId: config.modelProfileId,
+    );
+    return [
+      for (final entry in document.conversations)
+        if (entry.id == submitted.id)
+          submitted
+        else if (_workspace && entry.id == request.forkedFrom)
+          entry.copyWith(draft: '')
+        else
+          entry,
+      if (fork) submitted,
+    ];
   }
 
   String _conversationTitle(String question) {
@@ -588,18 +614,25 @@ class AiSessionEngine {
     return conversation.id;
   }
 
+  /// Only a picker can supply the destination the user chose. A refreshed
+  /// catalog or the model shown at send time cannot authorize a switch.
   Future<void> configureConversation(
     String id, {
     String? recordId,
     String? recordTitle,
-    Map<String, String> records = const {},
+    Map<String, String>? records,
     String? serviceId,
     String? modelProfileId,
+    AiConfiguration? selectedModel,
   }) async {
-    await _pendingDraft;
-    _checkChatReady();
+    if (_workspace) await _pendingDraft;
+    if (!loaded || busy || dirty || _disposed) {
+      throw AiFailure(l10n.aiIsProcessingOrDataIsNot);
+    }
     final old = _conversation(id);
-    final nextScope = _scope(recordId, recordTitle, records);
+    final nextScope = records == null && recordId == null && recordTitle == null
+        ? old.records
+        : _scope(recordId, recordTitle, records ?? const {});
     final sameScope =
         nextScope.length == old.records.length &&
         nextScope.keys.every(old.records.containsKey);
@@ -608,18 +641,37 @@ class AiSessionEngine {
         modelProfileId == old.modelProfileId) {
       return;
     }
-    if (document.runs.any((run) => run.conversationId == id)) {
+    final hasHistory =
+        old.sentTarget != null ||
+        document.runs.any((run) => run.conversationId == id);
+    if (!sameScope && (!_workspace || hasHistory)) {
       throw AiFailure(l10n.chatStartNewForScope);
+    }
+    if (selectedModel != null) {
+      final target = catalog.resolve(
+        AiRunKind.chat,
+        serviceId: serviceId,
+        modelProfileId: modelProfileId,
+      );
+      if (_target(target) != _target(selectedModel)) {
+        throw AiFailure(l10n.chatTargetChanged);
+      }
+    } else if (hasHistory) {
+      throw AiFailure(l10n.chatTargetChanged);
     }
     final next = AiConversation(
       id: id,
       title: old.title,
       createdAt: old.createdAt,
       updatedAt: DateTime.now(),
-      records: nextScope,
+      records: sameScope ? old.records : nextScope,
       draft: old.draft,
       serviceId: serviceId,
       modelProfileId: modelProfileId,
+      sentTarget: old.sentTarget,
+      continuationTarget: old.sentTarget == null
+          ? null
+          : selectedModel?.chatDestination,
     );
     await _commitConversation(next);
     invalidatePreparedChat();
@@ -685,7 +737,8 @@ class AiSessionEngine {
       consentGrants: document.consentGrants,
     );
     await _commitEdit(next);
-    if (_workspace && _preparedChat?.conversationId == id) {
+    if (_preparedChat?.conversationId == id ||
+        _preparedChat?.forkedFrom == id) {
       invalidatePreparedChat();
     }
   }
@@ -754,6 +807,7 @@ class AiSessionEngine {
     try {
       await _writeDocument(next);
       document = next;
+      if (kind == AiRunKind.chat) invalidatePreparedChat();
       dirty = false;
       saveError = null;
     } on AiDocumentChanged {

@@ -477,6 +477,10 @@ void main() {
         throwsA(isA<StateError>()),
       );
       expect(
+        manager.snapshot.stateFor(balancedRealtimeModelId)?.message,
+        l10n.modelOperationFailed,
+      );
+      expect(
         manager.snapshot.activeRealtimeModelId,
         lightweightRealtimeModelId,
       );
@@ -871,6 +875,10 @@ void main() {
             contains('SHA-256'),
           ),
         ),
+      );
+      expect(
+        manager.snapshot.stateFor(balancedRealtimeModelId)?.message,
+        l10n.modelIntegrityFailed,
       );
       expect(
         manager.snapshot.stateFor(balancedRealtimeModelId)?.phase,

@@ -484,12 +484,12 @@ Future<void> _extractTarBzip2Model(
         if (name != '$archiveRoot/${expected.key}') continue;
         if (!entry.isFile || entry.size != expected.value) {
           throw LocalModelIntegrityException(
-            l10n.unexpectedModelFileSize((expected.key).toString()),
+            l10n.unexpectedModelFileSize(expected.key),
           );
         }
         if (!extracted.add(expected.key)) {
           throw LocalModelIntegrityException(
-            l10n.duplicateFileInModelArchive((expected.key).toString()),
+            l10n.duplicateFileInModelArchive(expected.key),
           );
         }
         final output = OutputFileStream('$destinationPath/${expected.key}');
@@ -502,7 +502,7 @@ Future<void> _extractTarBzip2Model(
     );
     if (missing.isNotEmpty) {
       throw LocalModelIntegrityException(
-        l10n.missingFileInModelArchive((missing.join('、')).toString()),
+        l10n.missingFileInModelArchive(missing.join('、')),
       );
     }
   } finally {
@@ -671,7 +671,7 @@ class LocalModelManager extends ChangeNotifier
           _states[manifest.id] = LocalModelInstallState(
             manifest: manifest,
             phase: LocalModelInstallPhase.failed,
-            message: _message(error),
+            message: localModelFailureMessage(error),
           );
         }
       } else {
@@ -738,7 +738,7 @@ class LocalModelManager extends ChangeNotifier
         final assetPath = file.assetPath;
         if (assetPath == null) {
           throw LocalModelOperationException(
-            l10n.missingBundledModelAsset((file.archivePath).toString()),
+            l10n.missingBundledModelAsset(file.archivePath),
           );
         }
         await _assetSource.copyAsset(
@@ -797,7 +797,7 @@ class LocalModelManager extends ChangeNotifier
       _setState(
         modelId,
         LocalModelInstallPhase.failed,
-        message: _message(error),
+        message: localModelFailureMessage(error),
       );
       rethrow;
     }
@@ -907,8 +907,8 @@ class LocalModelManager extends ChangeNotifier
               if (sourceFailure) {
                 throw LocalModelDownloadSourceException(
                   l10n.downloadFromFailed(
-                    (source.name).toString(),
-                    (_message(error)).toString(),
+                    source.name,
+                    localModelFailureMessage(error),
                   ),
                 );
               }
@@ -923,13 +923,10 @@ class LocalModelManager extends ChangeNotifier
               completedBytes + retainedBytes,
               message: integrityFailure
                   ? l10n.verificationFailedForDownloadingAgainFrom(
-                      (source.name).toString(),
-                      (fallback.name).toString(),
+                      source.name,
+                      fallback.name,
                     )
-                  : l10n.isUnavailableSwitchingTo(
-                      (source.name).toString(),
-                      (fallback.name).toString(),
-                    ),
+                  : l10n.isUnavailableSwitchingTo(source.name, fallback.name),
             );
           }
         }
@@ -963,9 +960,7 @@ class LocalModelManager extends ChangeNotifier
         modelId,
         LocalModelInstallPhase.paused,
         downloadedBytes: bytes,
-        message: l10n.downloadPausedSavedYouCanResumeFrom(
-          (_formatBytes(bytes)).toString(),
-        ),
+        message: l10n.downloadPausedSavedYouCanResumeFrom(_formatBytes(bytes)),
       );
     } catch (error) {
       final bytes = await _downloadedBytes(_root!, manifest);
@@ -973,7 +968,7 @@ class LocalModelManager extends ChangeNotifier
         modelId,
         LocalModelInstallPhase.failed,
         downloadedBytes: bytes,
-        message: _message(error),
+        message: localModelFailureMessage(error),
       );
       rethrow;
     } finally {
@@ -1062,7 +1057,7 @@ class LocalModelManager extends ChangeNotifier
       _setState(
         modelId,
         LocalModelInstallPhase.failed,
-        message: _message(error),
+        message: localModelFailureMessage(error),
       );
       rethrow;
     }
@@ -1114,7 +1109,7 @@ class LocalModelManager extends ChangeNotifier
           _setState(
             previous,
             LocalModelInstallPhase.failed,
-            message: _message(error),
+            message: localModelFailureMessage(error),
           );
         }
       }
@@ -1127,7 +1122,7 @@ class LocalModelManager extends ChangeNotifier
       _states[modelId] = _states[modelId]!.copyWith(
         phase: LocalModelInstallPhase.installed,
       );
-      _globalMessage = l10n.switchedTo((manifest.name).toString());
+      _globalMessage = l10n.switchedTo(manifest.name);
       _refreshActivePhases();
       notifyListeners();
     } catch (error) {
@@ -1148,18 +1143,18 @@ class LocalModelManager extends ChangeNotifier
       _globalMessage = rollbackError != null
           ? l10n.theSwitchCouldNotBeSavedAnd
           : previousFiles == null
-          ? _message(error)
-          : l10n.switchFailedStillUsing((_manifest(previous).name).toString());
+          ? localModelFailureMessage(error)
+          : l10n.switchFailedStillUsing(_manifest(previous).name);
       _setState(
         modelId,
         candidateVerified
             ? LocalModelInstallPhase.installed
             : LocalModelInstallPhase.failed,
         message: rollbackError == null
-            ? _message(error)
+            ? localModelFailureMessage(error)
             : l10n.restoreFailed(
-                (_message(error)).toString(),
-                (_message(rollbackError)).toString(),
+                localModelFailureMessage(error),
+                localModelFailureMessage(rollbackError),
               ),
       );
       if (rollbackError != null) {
@@ -1203,7 +1198,9 @@ class LocalModelManager extends ChangeNotifier
       _setState(
         modelId,
         LocalModelInstallPhase.installed,
-        message: l10n.couldNotDeleteTheModelItIs((_message(error)).toString()),
+        message: l10n.couldNotDeleteTheModelItIs(
+          localModelFailureMessage(error),
+        ),
       );
       rethrow;
     }
@@ -1235,7 +1232,7 @@ class LocalModelManager extends ChangeNotifier
         _setState(
           manifest.id,
           LocalModelInstallPhase.failed,
-          message: _message(error),
+          message: localModelFailureMessage(error),
         );
       }
       return _states[manifest.id];
@@ -1281,7 +1278,7 @@ class LocalModelManager extends ChangeNotifier
       _setState(
         manifest.id,
         LocalModelInstallPhase.failed,
-        message: _message(error),
+        message: localModelFailureMessage(error),
       );
       return null;
     }
@@ -1303,7 +1300,7 @@ class LocalModelManager extends ChangeNotifier
       _setState(
         manifest.id,
         LocalModelInstallPhase.failed,
-        message: _message(error),
+        message: localModelFailureMessage(error),
       );
       return null;
     }
@@ -1536,7 +1533,7 @@ class LocalModelManager extends ChangeNotifier
     final directory = _installationDirectory(root, manifest);
     if (!await _verifyDirectoryMarker(directory, manifest)) {
       throw LocalModelOperationException(
-        l10n.isNotFullyInstalled((manifest.name).toString()),
+        l10n.isNotFullyInstalled(manifest.name),
       );
     }
     if (!fullHash) return; // The marker check also verifies all file sizes.
@@ -1568,14 +1565,12 @@ class LocalModelManager extends ChangeNotifier
       final file = File('${directory.path}/${expected.archivePath}');
       if (!await file.exists() || await file.length() != expected.byteCount) {
         throw LocalModelIntegrityException(
-          l10n.modelFileIsMissingOrHasAn((expected.archivePath).toString()),
+          l10n.modelFileIsMissingOrHasAn(expected.archivePath),
         );
       }
       if (fullHash && await _fileSha256(file) != expected.sha256) {
         throw LocalModelIntegrityException(
-          l10n.modelFileFailedShaVerification(
-            (expected.archivePath).toString(),
-          ),
+          l10n.modelFileFailedShaVerification(expected.archivePath),
         );
       }
     }
@@ -1600,7 +1595,7 @@ class LocalModelManager extends ChangeNotifier
     final required = remainingDownload + extractionReserve + safetyReserve;
     if (available < required) {
       throw LocalModelOperationException(
-        l10n.notEnoughStorageAtLeastOfFree((_formatBytes(required)).toString()),
+        l10n.notEnoughStorageAtLeastOfFree(_formatBytes(required)),
       );
     }
   }
@@ -1735,7 +1730,7 @@ class LocalModelManager extends ChangeNotifier
     for (final manifest in catalog) {
       if (manifest.id == modelId) return manifest;
     }
-    throw LocalModelOperationException(l10n.unknownModel((modelId).toString()));
+    throw LocalModelOperationException(l10n.unknownModel(modelId));
   }
 
   File _downloadFile(
@@ -1819,10 +1814,16 @@ Future<String> _fileSha256(File file) async =>
 
 bool _isIntegrityFailure(Object error) => error is LocalModelIntegrityException;
 
-String _message(Object error) => switch (error) {
-  LocalModelOperationException value => value.message,
-  _ => '$error',
-};
+String localModelFailureMessage(Object error, {String? fallback}) =>
+    switch (error) {
+      LocalModelIntegrityException() => l10n.modelIntegrityFailed,
+      LocalModelOperationException value => value.message,
+      SocketException() ||
+      TimeoutException() ||
+      HttpException() => l10n.theModelDownloadConnectionOrTransferWas,
+      FileSystemException() => l10n.modelStorageFailed,
+      _ => fallback ?? l10n.modelOperationFailed,
+    };
 
 String _formatBytes(int bytes) {
   if (bytes >= 1024 * 1024 * 1024) {

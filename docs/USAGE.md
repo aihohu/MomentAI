@@ -56,7 +56,8 @@ retry/reopen recovery; do not clear the app's data to recover a recording.
 
 Add a connection and model under **Settings → AI models and services**, then choose defaults for summaries and questions. You can use a provider preset, Ollama, LM Studio or a custom connection. Availability depends on your account, region and model access. Use local HTTP connections only on trusted networks. HTTP is unencrypted and the app blocks API keys over HTTP.
 
-- **Chat** sends your message and recent conversation to the selected service. Attaching recordings or opening **Ask AI** from a recording also includes the selected titles, transcripts and existing speaker labels. Check the model and selection before sending.
+- **Chat** sends your question and up to 6 recent exchanges from this conversation to the selected model. Attaching recordings or opening **Ask AI** from a recording also includes the selected titles, transcripts and existing speaker labels.
+- **Switching models** sends nothing. Your next message shares this context with the new model, even when you switch providers or move from a local model to a cloud service. Start a new conversation to leave out previous exchanges.
 - **AI summary** uses the current title, transcript and speaker labels. After saving a new recording, you can generate a title, introduction and summary. With **Settings → AI summary → Summarize after saving** enabled, eligible new recordings automatically use the current summary model. This setting remains active when you change models.
 - These text requests exclude audio, photos and notes. Deleting a recording leaves existing independent chats in place. Delete those conversations separately if needed.
 

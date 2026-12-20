@@ -767,7 +767,7 @@ void main() {
       );
       final snapshot = await service.snapshot(directory.path);
       expect(snapshot.status, SpeakerDiarizationStatus.failed);
-      expect(snapshot.message, contains('已中断'));
+      expect(snapshot.issue, SpeakerIssue.interrupted);
       expect(snapshot.document?.toMap(), old.toMap());
       expect(service.hasActiveJobs, isFalse);
       await service.analyze(_request(directory));
@@ -843,10 +843,13 @@ void main() {
       await started.future;
       await Future<void>.delayed(const Duration(milliseconds: 10));
       expect(
-        (await service.snapshot(directory.path)).message,
+        (await service.snapshot(directory.path)).progressMessage,
         contains('2/19'),
       );
-      expect((await service.snapshot(directory.path)).message, contains('25%'));
+      expect(
+        (await service.snapshot(directory.path)).progressMessage,
+        contains('25%'),
+      );
       gate.complete();
       await failed;
       final restarted = SherpaSpeakerDiarizationService(
@@ -854,7 +857,8 @@ void main() {
       );
       final snapshot = await restarted.snapshot(directory.path);
       expect(snapshot.status, SpeakerDiarizationStatus.failed);
-      expect(snapshot.message, contains('native failure'));
+      expect(snapshot.issue, SpeakerIssue.analysisFailed);
+      expect(snapshot.progressMessage, isNull);
       expect(snapshot.document, isNotNull);
     },
   );

@@ -44,7 +44,7 @@ class _DirectoryState extends State<_Directory> {
       _error = null;
     });
     try {
-      final catalog = await widget.services.credentials.read();
+      final catalog = await widget.services.readModels();
       await widget.speech?.initialize();
       if (!mounted) return;
       final allowText = _purpose != AiServicePurpose.realtime;
@@ -53,8 +53,7 @@ class _DirectoryState extends State<_Directory> {
           widget.speech != null &&
           _purpose != AiServicePurpose.text;
       final connected =
-          catalog.services.any((e) => e.service.presetId == p.id) &&
-              allowText ||
+          catalog.services.any((e) => e.presetId == p.id) && allowText ||
           allowSpeech && widget.speech?.connection != null;
       bool? saved;
       if (connected) {
@@ -362,7 +361,8 @@ enum _ModelFamily {
 }
 
 class _VendorState extends State<_VendorPage> {
-  AiCredentialCatalog? _catalog;
+  AiModelCatalog? _catalog;
+  int? _catalogRevision;
   String? _selected, _error;
   _ModelFamily _family = _ModelFamily.all;
   bool _busy = false;
@@ -380,10 +380,12 @@ class _VendorState extends State<_VendorPage> {
   Future<void> _load() async {
     try {
       await widget.speech?.initialize();
-      final value = await widget.services.credentials.read();
+      final revision = widget.services.revision;
+      final value = await widget.services.readModels();
       if (mounted) {
         setState(() {
           _catalog = value;
+          _catalogRevision = revision;
           _error = null;
         });
       }
@@ -412,7 +414,7 @@ class _VendorState extends State<_VendorPage> {
       await showAiAvailability(context, widget.preset, available);
       return;
     }
-    final priorIds = _catalog?.services.map((e) => e.service.id).toSet() ?? {};
+    final priorIds = _catalog?.services.map((e) => e.id).toSet() ?? {};
     final priorSpeech = widget.speech?.accounts.map((a) => a.id).toSet() ?? {};
     final saved = await _newConnection(
       context,
@@ -426,13 +428,11 @@ class _VendorState extends State<_VendorPage> {
     if (!mounted || saved != true || widget.returnOnSave) return;
     final added = _catalog?.services
         .where(
-          (e) =>
-              e.service.presetId == widget.preset.id &&
-              !priorIds.contains(e.service.id),
+          (e) => e.presetId == widget.preset.id && !priorIds.contains(e.id),
         )
         .firstOrNull;
     if (added != null) {
-      setState(() => _selected = 'text/${added.service.id}');
+      setState(() => _selected = 'text/${added.id}');
     } else {
       final addedSpeech = widget.speech?.accounts
           .where((a) => !priorSpeech.contains(a.id))
@@ -444,10 +444,27 @@ class _VendorState extends State<_VendorPage> {
   }
 
   Future<void> _edit(
-    AiServiceCredentials owner, {
+    AiServiceProfile profile, {
     AiModelProfile? model,
     bool modelOnly = false,
   }) async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    final AiServiceCredentials owner;
+    try {
+      owner = await widget.services.readForEditing(profile);
+    } catch (e) {
+      if (mounted) {
+        setState(
+          () =>
+              _error = _failure(e, l10n.couldNotReadSecureStorageUnlockYour265),
+        );
+      }
+      return;
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+    if (!mounted || ModalRoute.of(context)?.isCurrent == false) return;
     final saved = await Navigator.of(context).push<bool>(
       MaterialPageRoute(
         builder: (_) => AiServiceEditorPage(
@@ -456,7 +473,7 @@ class _VendorState extends State<_VendorPage> {
           existing: owner,
           modelOnly: modelOnly,
           model: model,
-          onDelete: model == null ? null : () => _remove(owner, model),
+          onDelete: model == null ? null : () => _remove(profile, model, owner),
         ),
       ),
     );
@@ -464,17 +481,19 @@ class _VendorState extends State<_VendorPage> {
   }
 
   Future<bool> _remove(
-    AiServiceCredentials owner, [
+    AiServiceProfile owner, [
     AiModelProfile? model,
+    AiServiceCredentials? previous,
   ]) async {
     if (_busy) return false;
     final s = context.strings, catalog = _catalog!;
-    final entire = model == null || owner.service.models.length == 1;
+    final revision = _catalogRevision;
+    final entire = model == null || owner.models.length == 1;
     final defaults = [
-      if (catalog.defaultSummaryServiceId == owner.service.id &&
+      if (catalog.defaultSummaryServiceId == owner.id &&
           (entire || catalog.defaultSummaryModelId == model.id))
         s.aiSummary,
-      if (catalog.defaultChatServiceId == owner.service.id &&
+      if (catalog.defaultChatServiceId == owner.id &&
           (entire || catalog.defaultChatModelId == model.id))
         s.aiChat,
     ];
@@ -482,7 +501,7 @@ class _VendorState extends State<_VendorPage> {
       context: context,
       builder: (ctx) => AlertDialog(
         scrollable: true,
-        title: Text(s.delete(model?.name ?? owner.service.name)),
+        title: Text(s.delete(model?.name ?? owner.name)),
         content: Text(
           [
             model == null
@@ -512,11 +531,13 @@ class _VendorState extends State<_VendorPage> {
     try {
       if (entire) {
         await widget.services.removeConnection(
-          owner.service.id,
-          previous: owner,
+          owner.id,
+          expected: owner,
+          expectedRevision: previous == null ? revision : null,
+          previous: previous,
         );
       } else {
-        final entry = owner.service;
+        final entry = owner;
         final profile = AiServiceProfile(
           id: entry.id,
           name: entry.name,
@@ -527,13 +548,14 @@ class _VendorState extends State<_VendorPage> {
           models: entry.models.where((m) => m.id != model.id),
         );
         await widget.services.saveConnection(
-          widget.services.connectionCredential(profile, previous: owner),
-          previous: owner,
+          widget.services.connectionCredential(profile, previous: previous),
+          previous: previous,
         );
       }
       if (mounted) await _load();
       return true;
     } catch (e) {
+      if (previous != null) rethrow; // The editor is still the visible route.
       if (mounted) setState(() => _error = _failure(e, s.couldNotSaveTryAgain));
       return false;
     } finally {
@@ -631,24 +653,19 @@ class _VendorState extends State<_VendorPage> {
     final s = context.strings;
     final entries =
         _catalog?.services
-            .where((e) => _allowText && e.service.presetId == widget.preset.id)
+            .where((e) => _allowText && e.presetId == widget.preset.id)
             .toList() ??
         [];
     final labels = <String, String>{};
     for (final item in entries) {
-      final peers = entries
-          .where((other) => other.service.name == item.service.name)
-          .toList();
-      final host =
-          Uri.tryParse(item.service.baseUrl)?.authority ?? item.service.baseUrl;
+      final peers = entries.where((other) => other.name == item.name).toList();
+      final host = Uri.tryParse(item.baseUrl)?.authority ?? item.baseUrl;
       final sameHost = peers
-          .where(
-            (other) => Uri.tryParse(other.service.baseUrl)?.authority == host,
-          )
+          .where((other) => Uri.tryParse(other.baseUrl)?.authority == host)
           .toList();
-      labels[item.service.id] = [
+      labels[item.id] = [
         s.svcModelGroup,
-        item.service.name,
+        item.name,
         if (peers.length > 1) host,
         if (sameHost.length > 1) '${sameHost.indexOf(item) + 1}',
       ].join(' · ');
@@ -657,26 +674,24 @@ class _VendorState extends State<_VendorPage> {
         ? widget.speech?.accounts ?? const <BailianAccount>[]
         : const <BailianAccount>[];
     final ids = [
-      for (final entry in entries) 'text/${entry.service.id}',
+      for (final entry in entries) 'text/${entry.id}',
       for (final a in accounts) 'speech/${a.id}',
     ];
     final current = ids.contains(_selected) ? _selected : ids.firstOrNull;
     final speech = accounts
         .where((a) => 'speech/${a.id}' == current)
         .firstOrNull;
-    final entry = entries
-        .where((e) => 'text/${e.service.id}' == current)
-        .firstOrNull;
+    final entry = entries.where((e) => 'text/${e.id}' == current).firstOrNull;
     final members = entry == null
         ? const <AiModelProfile>[]
         : (widget.purpose == AiServicePurpose.text
-                  ? entry.service.textModels
-                  : entry.service.models)
+                  ? entry.textModels
+                  : entry.models)
               .toList();
     final groups = _ModelFamily.values
         .where(
           (family) => members.any(
-            (model) => family.includes(entry!.service.capabilitiesFor(model)),
+            (model) => family.includes(entry!.capabilitiesFor(model)),
           ),
         )
         .toList();
@@ -727,9 +742,9 @@ class _VendorState extends State<_VendorPage> {
                         items: [
                           for (final item in entries)
                             DropdownMenuItem(
-                              value: 'text/${item.service.id}',
+                              value: 'text/${item.id}',
                               child: Text(
-                                labels[item.service.id]!,
+                                labels[item.id]!,
                                 overflow: TextOverflow.ellipsis,
                               ),
                             ),
@@ -759,8 +774,8 @@ class _VendorState extends State<_VendorPage> {
                       children: [
                         ListTile(
                           key: const Key('ai-edit-connection'),
-                          title: Text(entry.service.name),
-                          subtitle: Text(entry.service.baseUrl),
+                          title: Text(entry.name),
+                          subtitle: Text(entry.baseUrl),
                           trailing: const Icon(Icons.edit_outlined, size: 20),
                           onTap: () => _edit(entry),
                         ),
@@ -804,8 +819,7 @@ class _VendorState extends State<_VendorPage> {
                     SettingsGroup(
                       children: [
                         for (final model in members.where(
-                          (m) =>
-                              filter.includes(entry.service.capabilitiesFor(m)),
+                          (m) => filter.includes(entry.capabilitiesFor(m)),
                         ))
                           ListTile(
                             key: Key('ai-model-${model.id}'),
@@ -814,7 +828,7 @@ class _VendorState extends State<_VendorPage> {
                               [
                                 if (model.name != model.modelId) model.modelId,
                                 capabilityLabel(
-                                  entry.service.capabilitiesFor(model),
+                                  entry.capabilitiesFor(model),
                                   s,
                                 ),
                               ].join(' · '),

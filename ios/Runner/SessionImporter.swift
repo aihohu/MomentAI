@@ -42,17 +42,20 @@ final class SessionImporter {
   func prepare(archive: URL) throws -> [String: Any] {
     cancel()
     guard archive.pathExtension.lowercased() == "momentai" else {
-      throw SessionImportError(NativeStrings.text("native_select_a_complete_momentai_recording_71"))
+      throw SessionImportError(
+        NativeStrings.text("native_select_a_complete_momentai_recording_71"), kind: .unsupported)
     }
     let values = try archive.resourceValues(forKeys: [
       .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey,
     ])
     let bytes = Int64(values.fileSize ?? 0)
-    guard values.isRegularFile == true, values.isSymbolicLink != true,
-      bytes > 0, bytes <= StoredZIPReader.maximumArchiveBytes
-    else {
+    guard bytes <= StoredZIPReader.maximumArchiveBytes else {
+      throw SessionTransferFailure.tooLarge
+    }
+    guard values.isRegularFile == true, values.isSymbolicLink != true, bytes > 0 else {
       throw SessionImportError(
-        NativeStrings.text("native_unsupported_file_type_or_size_maximum_2_gib_139"))
+        NativeStrings.text("native_unsupported_file_type_or_size_maximum_2_gib_139"),
+        kind: .unsupported)
     }
     // Snapshot + extracted payload + rebuilt session, plus metadata/SQLite headroom.
     try checkSpace(bytes * 3 + 64 * 1_048_576)
@@ -65,9 +68,7 @@ final class SessionImporter {
       let local = job.appendingPathComponent("source.momentai")
       try boundedCopy(archive, to: local, bytes: bytes)
       let reader = try StoredZIPReader(url: local)
-      guard let manifestEntry = reader.entries.first(where: { $0.path == "manifest.json" }),
-        manifestEntry.size <= 2 * 1_024 * 1_024
-      else {
+      guard let manifestEntry = reader.entries.first(where: { $0.path == "manifest.json" }) else {
         throw SessionImportError(NativeStrings.text("native_a_valid_manifest_is_missing_140"))
       }
       let manifest = try object(reader.data(manifestEntry))
@@ -75,9 +76,12 @@ final class SessionImporter {
         manifest["format"] as? String == "org.hohu.momentai.archive",
         manifest["archiveFormat"] as? String == "zip-store",
         let files = manifest["files"] as? [[String: Any]]
-      else { throw SessionImportError(NativeStrings.text("native_unsupported_archive_version_72")) }
+      else {
+        throw SessionImportError(
+          NativeStrings.text("native_unsupported_archive_version_72"), kind: .unsupported)
+      }
       let payload = job.appendingPathComponent("payload", isDirectory: true)
-      let artifacts = try reader.extract(to: payload)
+      let artifacts = try reader.verifiedArtifacts(extractingTo: payload)
       var declared = Set<String>()
       for file in files {
         let path = try string(file, "path")
@@ -118,7 +122,8 @@ final class SessionImporter {
   func commit(token: String, asCopy: Bool) throws -> [String: Any] {
     guard let job = pending, job.token == token else {
       throw SessionImportError(
-        NativeStrings.text("native_the_import_preview_has_expired_select_the_file_again_76"))
+        NativeStrings.text("native_the_import_preview_has_expired_select_the_file_again_76"),
+        kind: .expired)
     }
     let source = job.document["session"] as! [String: Any]
     let sourceID = source["sessionId"] as! String
@@ -129,7 +134,8 @@ final class SessionImporter {
     guard !fm.fileExists(atPath: destination.path) else {
       throw SessionImportError(
         NativeStrings.text(
-          "native_a_recording_with_this_id_already_exists_import_a_copy_to_preserve_77"))
+          "native_a_recording_with_this_id_already_exists_import_a_copy_to_preserve_77"),
+        kind: .conflict)
     }
     do {
       try checkSpace(job.archiveBytes + 64 * 1_048_576)
@@ -145,7 +151,8 @@ final class SessionImporter {
       try checkSpace(0)
       guard !fm.fileExists(atPath: destination.path) else {
         throw SessionImportError(
-          NativeStrings.text("native_recording_id_conflict_import_it_again_as_a_copy_142"))
+          NativeStrings.text("native_recording_id_conflict_import_it_again_as_a_copy_142"),
+          kind: .conflict)
       }
       // Same-volume directory rename is the visibility/commit point. Never overwrite.
       try fm.moveItem(at: stagedSession, to: destination)
@@ -163,7 +170,8 @@ final class SessionImporter {
     guard try freeBytes() >= required + Self.reserveBytes else {
       throw SessionImportError(
         NativeStrings.text(
-          "native_not_enough_storage_for_import_staging_and_reconstruction_plus_512_143"))
+          "native_not_enough_storage_for_import_staging_and_reconstruction_plus_512_143"),
+        kind: .space)
     }
   }
 
@@ -172,7 +180,7 @@ final class SessionImporter {
     defer { try? input.close() }
     guard fm.createFile(atPath: destination.path, contents: nil) else {
       throw SessionImportError(
-        NativeStrings.text("native_could_not_create_the_import_snapshot_144"))
+        NativeStrings.text("native_could_not_create_the_import_snapshot_144"), kind: .failed)
     }
     let output = try FileHandle(forWritingTo: destination)
     defer { try? output.close() }
@@ -197,17 +205,16 @@ final class SessionImporter {
     artifacts: [String: (bytes: Int, sha256: String)], payload: URL
   ) throws {
     guard try number(doc, "schemaVersion") == 1,
-      doc["format"] as? String == "org.hohu.momentai.session-export",
-      let session = doc["session"] as? [String: Any], let audio = doc["audio"] as? [String: Any],
+      doc["format"] as? String == "org.hohu.momentai.session-export"
+    else { throw SessionTransferFailure.unsupported }
+    guard let session = doc["session"] as? [String: Any],
+      let audio = doc["audio"] as? [String: Any],
       let timeline = doc["timeline"] as? [[String: Any]], timeline.count <= 100_000,
       let images = doc["images"] as? [[String: Any]]
     else {
       throw SessionImportError(NativeStrings.text("native_invalid_recording_data_structure_147"))
     }
-    guard
-      Set(["manifest.json", "session.json", "session.md", "timeline.jsonl", "audio/session.wav"])
-        .isSubset(of: Set(artifacts.keys))
-    else {
+    guard StoredZIPReader.requiredPaths.isSubset(of: Set(artifacts.keys)) else {
       throw SessionImportError(NativeStrings.text("native_required_archive_files_are_missing_148"))
     }
     let id = try string(session, "sessionId")
@@ -316,7 +323,9 @@ final class SessionImporter {
             NativeStrings.text("native_duplicate_or_invalid_historical_events_157"))
         }
         _ = try string(item, "type")
-      default: throw SessionImportError(NativeStrings.text("native_unsupported_timeline_type_81"))
+      default:
+        throw SessionImportError(
+          NativeStrings.text("native_unsupported_timeline_type_81"), kind: .unsupported)
       }
     }
     let transcriptRanges = timeline.filter { $0["kind"] as? String == "transcript" }
@@ -399,7 +408,8 @@ final class SessionImporter {
       else {
         throw SessionImportError(
           NativeStrings.text(
-            "native_the_archive_contains_unsupported_extensions_update_the_app_before_164"))
+            "native_the_archive_contains_unsupported_extensions_update_the_app_before_164"),
+          kind: .unsupported)
       }
     }
     let capabilities = doc["capabilities"] as? [String] ?? []
@@ -410,7 +420,8 @@ final class SessionImporter {
     else {
       throw SessionImportError(
         NativeStrings.text(
-          "native_the_archive_requires_capabilities_unsupported_by_this_version_165"))
+          "native_the_archive_requires_capabilities_unsupported_by_this_version_165"),
+        kind: .unsupported)
     }
     let extensionValue = (doc["extensions"] as? [String: Any])?[SpeakerTextContract.capability]
     guard (extensionValue != nil) == capabilities.contains(SpeakerTextContract.capability) else {
@@ -464,7 +475,8 @@ final class SessionImporter {
     }
     let status = try string(canonical, "status")
     guard ["ready", "partial", "live", "stale", "failed"].contains(status) else {
-      throw SessionImportError(NativeStrings.text("native_unsupported_text_layer_state_171"))
+      throw SessionImportError(
+        NativeStrings.text("native_unsupported_text_layer_state_171"), kind: .unsupported)
     }
     let refined = status == "ready" || status == "partial"
     if let raw = canonical["postTranscriptionSegments"] {
@@ -477,7 +489,8 @@ final class SessionImporter {
     guard canonical["defaultTextLayer"] as? String == (refined ? "refined" : "live"),
       try !refined || (number(canonical, "composerVersion") == 4)
     else {
-      throw SessionImportError(NativeStrings.text("native_unsupported_refinement_composer_172"))
+      throw SessionImportError(
+        NativeStrings.text("native_unsupported_refinement_composer_172"), kind: .unsupported)
     }
     var refinedCount = 0
     var fallbackCount = 0
@@ -710,14 +723,16 @@ private final class ImportDatabase {
   private var db: OpaquePointer?
   init(_ url: URL) throws {
     guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK else {
-      throw SessionImportError(NativeStrings.text("native_could_not_open_the_staging_database_181"))
+      throw SessionImportError(
+        NativeStrings.text("native_could_not_open_the_staging_database_181"), kind: .failed)
     }
   }
   deinit { sqlite3_close(db) }
   func run(_ sql: String, _ values: [Any] = []) throws {
     var stmt: OpaquePointer?
     guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-      throw SessionImportError(NativeStrings.text("native_could_not_prepare_the_import_sql_182"))
+      throw SessionImportError(
+        NativeStrings.text("native_could_not_prepare_the_import_sql_182"), kind: .failed)
     }
     defer { sqlite3_finalize(stmt) }
     for (offset, value) in values.enumerated() {
@@ -735,19 +750,25 @@ private final class ImportDatabase {
         throw SessionImportError(NativeStrings.text("native_invalid_import_field_type_183"))
       }
       guard result == SQLITE_OK else {
-        throw SessionImportError(NativeStrings.text("native_could_not_bind_import_fields_184"))
+        throw SessionImportError(
+          NativeStrings.text("native_could_not_bind_import_fields_184"), kind: .failed)
       }
     }
-    guard sqlite3_step(stmt) == SQLITE_DONE else {
+    let step = sqlite3_step(stmt)
+    guard step == SQLITE_DONE else {
+      if step == SQLITE_FULL { throw SessionTransferFailure.space }
+      if step == SQLITE_BUSY || step == SQLITE_LOCKED { throw SessionTransferFailure.busy }
       throw SessionImportError(
-        NativeStrings.text("native_imported_data_violates_database_constraints_185"))
+        NativeStrings.text("native_imported_data_violates_database_constraints_185"),
+        kind: step == SQLITE_CONSTRAINT ? .invalid : .failed)
     }
   }
   func checkIntegrity() throws {
     for sql in ["PRAGMA integrity_check;", "PRAGMA foreign_key_check;"] {
       var stmt: OpaquePointer?
       guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-        throw SessionImportError(NativeStrings.text("native_could_not_run_database_validation_186"))
+        throw SessionImportError(
+          NativeStrings.text("native_could_not_run_database_validation_186"), kind: .failed)
       }
       defer { sqlite3_finalize(stmt) }
       let result = sqlite3_step(stmt)
@@ -769,7 +790,8 @@ private final class ImportDatabase {
       sqlite3_close(db) == SQLITE_OK
     else {
       throw SessionImportError(
-        NativeStrings.text("native_the_staging_database_could_not_be_safely_closed_189"))
+        NativeStrings.text("native_the_staging_database_could_not_be_safely_closed_189"),
+        kind: .failed)
     }
     db = nil
   }

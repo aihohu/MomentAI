@@ -78,9 +78,8 @@ class Stage1TranscriptionController extends ChangeNotifier {
       activeSessionId == sessionId || _refiningSessions.contains(sessionId);
   Future<void> _diagnosticTail = Future<void>.value();
   Future<void>? _initializationFuture;
-  final Set<Future<void>> _pendingCommits = {};
-  Future<void> _recoveryWrites = Future.value();
-  Object? _recoveryWriteError;
+  Future<void> _segmentWrites = Future.value();
+  Object? _segmentWriteError;
   int? _catchUpFromSample;
   String? _localWorkerSession;
   int _localBoundary = 0;
@@ -90,7 +89,8 @@ class Stage1TranscriptionController extends ChangeNotifier {
 
   bool _disposed = false;
 
-  static final _timelineReadErrorPrefix = l10n.couldNotReadTheOriginalTimeline;
+  int _timelineReadGeneration = 0;
+  String? _timelineReadError;
   static const _timelineReadAttempts = 3;
 
   TranscriptionResilienceControl? get _resilienceControl =>
@@ -149,6 +149,7 @@ class Stage1TranscriptionController extends ChangeNotifier {
       notifyListeners();
     });
     _partialSubscription = provider.partials.listen((value) {
+      if (value.sessionId != activeSessionId) return;
       partial = value;
       notifyListeners();
     });
@@ -196,16 +197,15 @@ class Stage1TranscriptionController extends ChangeNotifier {
     }
 
     recoveryCatchUpInProgress = true;
-    _recoveryWriteError = null;
     recoveryStatus = l10n.checkingTranscriptionProgressForTheRecoveredRecording;
     activeSessionId = sessionId;
-    activeDirectory = directory;
-    error = null;
-    partial = null;
+    _beginTimeline(directory);
     notifyListeners();
 
     try {
-      final before = await _readTimeline(directory);
+      final before = List<TimelineItem>.unmodifiable(
+        await _readTimeline(directory),
+      );
       timeline = before;
       if (before.any(
         (item) =>
@@ -275,18 +275,12 @@ class Stage1TranscriptionController extends ChangeNotifier {
               'reusedExistingTranscripts': true,
             },
           );
-          await refreshTimeline(directory);
-          await _runFullTextRefinement(
-            sessionId: sessionId,
-            directory: directory,
-          );
         }
-        if (!needsDurableReconciliation) {
-          await _runFullTextRefinement(
-            sessionId: sessionId,
-            directory: directory,
-          );
-        }
+        await _finalizeTimeline(
+          sessionId: sessionId,
+          directory: directory,
+          savedTimeline: needsDurableReconciliation ? null : before,
+        );
         recoveryStatus = l10n.recoveredTranscriptionIsUpToDateThe;
         return RecoveryTranscriptionResult(
           didCatchUp: false,
@@ -328,7 +322,6 @@ class Stage1TranscriptionController extends ChangeNotifier {
       } finally {
         await _drainSegmentCommits();
       }
-      if (_recoveryWriteError case final failure?) throw failure;
       await _diagnosticTail;
       await bridge.commitStage1Event(
         directory,
@@ -340,8 +333,7 @@ class Stage1TranscriptionController extends ChangeNotifier {
           'committedHighWater': committedHighWater,
         },
       );
-      await refreshTimeline(directory);
-      await _runFullTextRefinement(sessionId: sessionId, directory: directory);
+      await _finalizeTimeline(sessionId: sessionId, directory: directory);
       recoveryStatus = l10n.recoveredTranscriptionIsCompleteTheOriginalTimeline;
       return RecoveryTranscriptionResult(
         didCatchUp: true,
@@ -361,7 +353,7 @@ class Stage1TranscriptionController extends ChangeNotifier {
       activeSessionId = null;
       _startingSession = null;
       _catchUpFromSample = null;
-      catchUpRequired = false;
+      catchUpRequired = _segmentWriteError != null;
       recoveryCatchUpInProgress = false;
       partial = null;
       if (!_disposed) notifyListeners();
@@ -379,13 +371,15 @@ class Stage1TranscriptionController extends ChangeNotifier {
         service == null ||
         sessionId.isEmpty ||
         directory.isEmpty) {
-      return Future.error(StateError(l10n.manualRefinementUnavailable));
+      return Future.error(
+        PostTranscriptionError(PostTranscriptionIssue.unavailable),
+      );
     }
     if (activeSessionId != null ||
         recoveryCatchUpInProgress ||
         faultOperationInProgress ||
         _refiningSessions.contains(sessionId)) {
-      return Future.error(StateError(l10n.manualRefinementBusy));
+      return Future.error(PostTranscriptionError(PostTranscriptionIssue.busy));
     }
     if (run != null) _postRuns[sessionId] = run;
     _refiningSessions.add(sessionId);
@@ -393,7 +387,9 @@ class Stage1TranscriptionController extends ChangeNotifier {
     final completion = Completer<void>();
     _refinementTail = _refinementTail.then((_) async {
       try {
-        if (_disposed) throw StateError(l10n.manualRefinementUnavailable);
+        if (_disposed) {
+          throw PostTranscriptionError(PostTranscriptionIssue.unavailable);
+        }
         _runningRefinementSession = sessionId;
         fullTextRefinementError = null;
         notifyListeners();
@@ -421,7 +417,7 @@ class Stage1TranscriptionController extends ChangeNotifier {
           final current = await _readTimeline(directory);
           final gaps = TranscriptionGapIndex(current);
           if (!gaps.originals.containsKey(gap)) {
-            throw StateError(l10n.gapSourceChanged);
+            throw PostTranscriptionError(PostTranscriptionIssue.gapChanged);
           }
           if (!gaps.fills.containsKey(gap)) {
             final available = gaps.uncovered(gap, current);
@@ -432,7 +428,7 @@ class Stage1TranscriptionController extends ChangeNotifier {
                 chunks.any(
                   (c) => c.sessionId != sessionId || c.directory != directory,
                 )) {
-              throw StateError(l10n.gapSourceChanged);
+              throw PostTranscriptionError(PostTranscriptionIssue.gapChanged);
             }
             for (final part in segments) {
               if (part.startSample < cursor ||
@@ -442,7 +438,7 @@ class Stage1TranscriptionController extends ChangeNotifier {
                     (r) =>
                         r.start <= part.startSample && part.endSample <= r.end,
                   )) {
-                throw StateError(l10n.gapSourceChanged);
+                throw PostTranscriptionError(PostTranscriptionIssue.gapChanged);
               }
               cursor = part.endSample;
             }
@@ -482,17 +478,42 @@ class Stage1TranscriptionController extends ChangeNotifier {
     return completion.future;
   }
 
+  void _beginTimeline(String directory) {
+    _timelineReadGeneration++;
+    _segmentWriteError = null;
+    catchUpRequired = false;
+    _catchUpFromSample = null;
+    activeDirectory = directory;
+    timeline = const [];
+    partial = null;
+    error = null;
+    _timelineReadError = null;
+  }
+
   Future<void> refreshTimeline([String? directory]) async {
     final path = directory ?? activeDirectory;
     if (path == null || path.isEmpty) return;
+    if (activeDirectory != null && path != activeDirectory) return;
+    await _refreshTimeline(path);
+  }
+
+  Future<List<TimelineItem>?> _refreshTimeline(String path) async {
+    final generation = ++_timelineReadGeneration;
     try {
-      timeline = await _readTimeline(path);
-      if (error?.startsWith(_timelineReadErrorPrefix) == true) {
-        error = null;
-      }
+      final items = List<TimelineItem>.unmodifiable(await _readTimeline(path));
+      if (_disposed || generation != _timelineReadGeneration) return null;
+      timeline = items;
+      if (identical(error, _timelineReadError)) error = null;
+      _timelineReadError = null;
       notifyListeners();
+      return items;
     } catch (value) {
-      _setError('$_timelineReadErrorPrefix$value');
+      if (!_disposed && generation == _timelineReadGeneration) {
+        final message = '${l10n.couldNotReadTheOriginalTimeline}$value';
+        _timelineReadError = message;
+        _setError(message);
+      }
+      return null;
     }
   }
 
@@ -523,9 +544,21 @@ class Stage1TranscriptionController extends ChangeNotifier {
     PoCSnapshot snapshot,
     Future<void>? cloudWrites,
   ) async {
-    if (_disposed) return;
-    if (snapshot.sessionId.isNotEmpty && snapshot.directory.isNotEmpty) {
-      activeDirectory = snapshot.directory;
+    if (_disposed || snapshot.sessionId.isEmpty || snapshot.directory.isEmpty) {
+      return;
+    }
+    // A late stop or chunk must not finish another recorder or recovery.
+    if (recoveryCatchUpInProgress ||
+        (activeSessionId != null &&
+            (activeSessionId != snapshot.sessionId ||
+                activeDirectory != snapshot.directory))) {
+      return;
+    }
+    if (activeSessionId == null) {
+      if (!snapshot.isActiveCapture && snapshot.committedChunk == null) return;
+      if (activeDirectory != snapshot.directory) {
+        _beginTimeline(snapshot.directory);
+      }
     }
 
     if (snapshot.recordingOnly) {
@@ -544,8 +577,7 @@ class Stage1TranscriptionController extends ChangeNotifier {
       } else if (activeSessionId == snapshot.sessionId) {
         try {
           await cloudWrites;
-          await refreshTimeline(snapshot.directory);
-          await _runFullTextRefinement(
+          await _finalizeTimeline(
             sessionId: snapshot.sessionId,
             directory: snapshot.directory,
             preferCloudFinals:
@@ -597,14 +629,16 @@ class Stage1TranscriptionController extends ChangeNotifier {
         snapshot.state == 'completed_with_gaps';
     if (reachedTerminalState && activeSessionId != null) {
       try {
-        await cloudWrites;
-        await _normalizeInjectedFaultsBeforeStop();
-        await provider.endSession();
+        try {
+          await cloudWrites;
+          await _normalizeInjectedFaultsBeforeStop();
+          await provider.endSession();
+        } finally {
+          await _drainSegmentCommits();
+        }
         await _runCatchUpIfNeeded(snapshot);
-        await _drainSegmentCommits();
         await _diagnosticTail;
-        await refreshTimeline(snapshot.directory);
-        await _runFullTextRefinement(
+        await _finalizeTimeline(
           sessionId: snapshot.sessionId,
           directory: snapshot.directory,
           preferCloudFinals: false,
@@ -710,9 +744,12 @@ class Stage1TranscriptionController extends ChangeNotifier {
         directory: snapshot.directory,
       ),
     );
-    await provider.transcribeCommittedChunks(chunks);
-    await provider.endSession();
-    await _drainSegmentCommits();
+    try {
+      await provider.transcribeCommittedChunks(chunks);
+      await provider.endSession();
+    } finally {
+      await _drainSegmentCommits();
+    }
     await bridge.commitStage1Event(
       snapshot.directory,
       type: 'asr_catchup_completed',
@@ -823,28 +860,38 @@ class Stage1TranscriptionController extends ChangeNotifier {
     }
   }
 
-  Future<void> _runFullTextRefinement({
+  Future<void> _finalizeTimeline({
     required String sessionId,
     required String directory,
+    List<TimelineItem>? savedTimeline,
     bool preferCloudFinals = true,
   }) async {
+    // Only a successful read for this session may seed an automatic job.
+    // A locked database leaves the original audio available for a later retry.
+    final sourceTimeline = savedTimeline ?? await _refreshTimeline(directory);
+    if (_disposed ||
+        sourceTimeline == null ||
+        activeSessionId != sessionId ||
+        activeDirectory != directory) {
+      return;
+    }
     final service = fullTextRefinementService;
     if (service == null ||
         directory.isEmpty ||
         _refiningSessions.contains(sessionId)) {
       return;
     }
-    // Capture this recording's sources before the runtime queue accepts the
-    // next recording. Model inference must never hold up recording events.
-    final sourceTimeline = List<TimelineItem>.unmodifiable(timeline);
-    if (preferCloudFinals &&
-        error?.startsWith(_timelineReadErrorPrefix) != true &&
-        hasCompleteCloudTranscript(sourceTimeline)) {
+    if (preferCloudFinals && hasCompleteCloudTranscript(sourceTimeline)) {
       return;
     }
     try {
       final chunks = await bridge.committedChunks(directory);
       if (chunks.isEmpty) return;
+      if (chunks.any(
+        (c) => c.sessionId != sessionId || c.directory != directory,
+      )) {
+        throw PostTranscriptionError(PostTranscriptionIssue.incompleteAudio);
+      }
       final idleControl = provider is TranscriptionIdleResourceControl
           ? provider as TranscriptionIdleResourceControl
           : null;
@@ -902,50 +949,43 @@ class Stage1TranscriptionController extends ChangeNotifier {
   }
 
   void _commitSegment(TranscriptSegment segment) {
-    if (recoveryCatchUpInProgress && segment.sessionId == activeSessionId) {
-      // Recovery resumes at the last persisted end sample, including after a
-      // restart. Never let a later segment advance it past a failed write.
-      _recoveryWrites = _recoveryWrites.then((_) async {
-        if (_recoveryWriteError != null) return;
-        try {
-          await bridge.commitTranscriptSegment(segment);
-        } catch (error) {
-          _recoveryWriteError = error;
-        }
-      });
+    if (segment.sessionId != activeSessionId ||
+        segment.directory != activeDirectory ||
+        _segmentWriteError != null) {
       return;
     }
-    final future = bridge
-        .commitTranscriptSegment(segment)
-        .then((_) {
-          if (activeDirectory == segment.directory) {
-            return refreshTimeline(segment.directory);
-          }
-        })
-        .catchError((Object value) {
-          _setError(
-            l10n.couldNotSaveATranscriptSegmentAudio((value).toString()),
-          );
-        });
-    _pendingCommits.add(future);
-    future.whenComplete(() => _pendingCommits.remove(future));
-  }
-
-  Future<void> _waitForSegmentCommits() async {
-    while (_pendingCommits.isNotEmpty) {
-      await Future.wait(_pendingCommits.toList(growable: false));
-    }
+    // Live, stop-time and recovery writes all feed the same durable cursor.
+    // Never persist a later final beyond a failed one, even if already queued.
+    _segmentWrites = _segmentWrites.then((_) async {
+      if (_segmentWriteError != null) return;
+      try {
+        await bridge.commitTranscriptSegment(segment);
+      } catch (error) {
+        _segmentWriteError = error;
+        _catchUpFromSample = math.min(
+          _catchUpFromSample ?? segment.startSample,
+          segment.startSample,
+        );
+        catchUpRequired = true;
+        _setError(l10n.couldNotSaveATranscriptSegmentAudio(error.toString()));
+        return;
+      }
+      if (!recoveryCatchUpInProgress && !catchUpRequired && !_disposed) {
+        unawaited(refreshTimeline(segment.directory));
+      }
+    });
   }
 
   Future<void> _drainSegmentCommits() async {
-    // Segment streams are asynchronous. Give the segment notification queued
-    // immediately before the Worker's `ended` message a chance to create its
-    // persistence Future before checking the set.
-    await Future<void>.delayed(Duration.zero);
-    await _waitForSegmentCommits();
-    await Future<void>.delayed(Duration.zero);
-    await _waitForSegmentCommits();
-    await _recoveryWrites;
+    // The final stream notification can still be queued when the worker ends.
+    // A silent suffix has no writes and can advance after a successful decode.
+    Future<void> tail;
+    do {
+      await Future<void>.delayed(Duration.zero);
+      tail = _segmentWrites;
+      await tail;
+    } while (!identical(tail, _segmentWrites));
+    if (_segmentWriteError case final failure?) throw failure;
   }
 
   int _lastFinalTranscriptSample(List<TimelineItem> items) {

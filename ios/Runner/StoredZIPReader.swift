@@ -1,10 +1,29 @@
 import CryptoKit
 import Foundation
 
+// Keep the channel contract independent of native diagnostics and file names.
+enum SessionTransferFailure: String, Error {
+  case busy = "transfer_busy"
+  case recording = "recording_active"
+  case cancelled = "transfer_cancelled"
+  case space = "transfer_space"
+  case invalid = "transfer_invalid"
+  case unsupported = "transfer_unsupported"
+  case tooLarge = "transfer_too_large"
+  case expired = "transfer_expired"
+  case conflict = "transfer_conflict"
+  case unavailable = "transfer_unavailable"
+  case failed = "transfer_failed"
+}
+
 struct SessionImportError: LocalizedError {
+  let kind: SessionTransferFailure
   let message: String
   var errorDescription: String? { message }
-  init(_ message: String) { self.message = message }
+  init(_ message: String, kind: SessionTransferFailure = .invalid) {
+    self.message = message
+    self.kind = kind
+  }
 }
 
 // Deliberately implements only the ZIP32 STORE dialect produced by our exporter.
@@ -12,6 +31,58 @@ struct SessionImportError: LocalizedError {
 final class StoredZIPReader {
   static let maximumArchiveBytes: Int64 = 2 * 1_024 * 1_024 * 1_024
   static let maximumMetadataBytes = 20 * 1_024 * 1_024
+  static let maximumManifestBytes = 2 * 1_024 * 1_024
+  static let maximumEntries = 10_000
+  static let maximumCentralBytes = 4 * 1_024 * 1_024
+  static let maximumPathBytes = 240
+  static let requiredPaths: Set<String> = [
+    "manifest.json", "session.json", "session.md", "timeline.jsonl", "audio/session.wav",
+  ]
+
+  static func validateDirectory(count: Int, centralBytes: Int) throws {
+    guard count <= maximumEntries, centralBytes <= maximumCentralBytes else {
+      throw SessionTransferFailure.tooLarge
+    }
+    guard count >= requiredPaths.count, centralBytes >= 0 else {
+      throw SessionTransferFailure.invalid
+    }
+  }
+
+  private static func validateEntry(path: String, bytes: Int64) throws {
+    let limit: Int64
+    switch path {
+    case "audio/session.wav": limit = maximumArchiveBytes
+    case "manifest.json": limit = Int64(maximumManifestBytes)
+    default: limit = Int64(maximumMetadataBytes)
+    }
+    guard bytes <= limit, path.utf8.count <= maximumPathBytes else {
+      throw SessionTransferFailure.tooLarge
+    }
+    guard bytes >= 0, isAllowedPath(path) else { throw SessionTransferFailure.invalid }
+  }
+
+  // STORE has no compression, extras, comments or descriptors. Each UTF-8 path
+  // occurs once in the local header and once in the central directory.
+  static func archiveByteCount(_ files: [(path: String, bytes: Int64)]) throws -> Int64 {
+    try validateDirectory(count: files.count, centralBytes: 0)
+    var names = Set<String>()
+    var central = 0
+    var total: Int64 = 22
+    for (path, bytes) in files {
+      try validateEntry(path: path, bytes: bytes)
+      guard names.insert(path.precomposedStringWithCanonicalMapping.lowercased()).inserted else {
+        throw SessionTransferFailure.invalid
+      }
+      let length = path.utf8.count
+      central += 46 + length
+      total += bytes + Int64(30 + 46 + length * 2)
+      guard total <= maximumArchiveBytes else { throw SessionTransferFailure.tooLarge }
+    }
+    try validateDirectory(count: files.count, centralBytes: central)
+    guard requiredPaths.isSubset(of: names) else { throw SessionTransferFailure.invalid }
+    return total
+  }
+
   struct Entry {
     let path: String
     let offset: UInt64
@@ -25,7 +96,8 @@ final class StoredZIPReader {
   init(url: URL) throws {
     input = try FileHandle(forReadingFrom: url)
     size = try input.importSeekToEnd()
-    guard size >= 22, size <= UInt64(Self.maximumArchiveBytes) else {
+    guard size <= UInt64(Self.maximumArchiveBytes) else { throw SessionTransferFailure.tooLarge }
+    guard size >= 22 else {
       try? input.close()
       throw SessionImportError(
         NativeStrings.text(
@@ -44,9 +116,8 @@ final class StoredZIPReader {
     let count = Int(end.zipUInt16(10))
     let centralSize = UInt64(end.zipUInt32(12))
     let centralOffset = UInt64(end.zipUInt32(16))
-    guard count >= 5, count <= 10_000, centralSize <= 4 * 1_024 * 1_024,
-      centralOffset + centralSize == size - 22
-    else {
+    try Self.validateDirectory(count: count, centralBytes: Int(centralSize))
+    guard centralOffset + centralSize == size - 22 else {
       throw SessionImportError(
         NativeStrings.text("native_invalid_archive_directory_size_or_file_count_107"))
     }
@@ -63,12 +134,13 @@ final class StoredZIPReader {
       }
       let h = central.subdata(in: cursor..<(cursor + 46))
       let length = Int(h.zipUInt16(28))
+      guard length <= Self.maximumPathBytes else { throw SessionTransferFailure.tooLarge }
       let fileSize = h.zipUInt32(24)
       let offset = UInt64(h.zipUInt32(42))
       guard h.zipUInt16(6) <= 20, h.zipUInt16(8) == 0x0800, h.zipUInt16(10) == 0,
         h.zipUInt32(20) == fileSize, h.zipUInt16(30) == 0, h.zipUInt16(32) == 0,
         h.zipUInt16(34) == 0, h.zipUInt16(36) == 0, h.zipUInt32(38) == 0,
-        length > 0, length <= 240, cursor + 46 + length <= central.count,
+        length > 0, cursor + 46 + length <= central.count,
         offset == expectedOffset
       else {
         throw SessionImportError(
@@ -76,17 +148,15 @@ final class StoredZIPReader {
             "native_only_uncompressed_unencrypted_link_free_contiguous_momentai_arch_109"))
       }
       let nameData = central.subdata(in: (cursor + 46)..<(cursor + 46 + length))
-      guard let name = String(data: nameData, encoding: .utf8), Self.isAllowedPath(name),
+      guard let name = String(data: nameData, encoding: .utf8),
         names.insert(name.precomposedStringWithCanonicalMapping.lowercased()).inserted
       else {
         throw SessionImportError(
           NativeStrings.text(
             "native_the_archive_contains_unsafe_paths_duplicate_names_or_unsupported_110"))
       }
-      let limit =
-        name == "audio/session.wav" ? Int(Self.maximumArchiveBytes) : Self.maximumMetadataBytes
-      guard fileSize <= limit, offset + 30 + UInt64(length) + UInt64(fileSize) <= centralOffset
-      else {
+      try Self.validateEntry(path: name, bytes: Int64(fileSize))
+      guard offset + 30 + UInt64(length) + UInt64(fileSize) <= centralOffset else {
         throw SessionImportError(
           NativeStrings.text("native_archive_entries_exceed_limits_or_overlap_5"))
       }
@@ -117,11 +187,7 @@ final class StoredZIPReader {
   deinit { try? input.close() }
 
   static func isAllowedPath(_ name: String) -> Bool {
-    if ["manifest.json", "session.json", "session.md", "timeline.jsonl", "audio/session.wav"]
-      .contains(name)
-    {
-      return true
-    }
+    if requiredPaths.contains(name) { return true }
     guard name.hasPrefix("images/"), name.hasSuffix(".jpg") else { return false }
     let component = String(name.dropFirst(7).dropLast(4))
     let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
@@ -142,18 +208,24 @@ final class StoredZIPReader {
     return data
   }
 
-  func extract(to destination: URL) throws -> [String: (bytes: Int, sha256: String)] {
+  // The exporter verifies the staged archive without writing a second copy.
+  func verifiedArtifacts(extractingTo destination: URL? = nil) throws -> [String: (
+    bytes: Int, sha256: String
+  )] {
     var results: [String: (Int, String)] = [:]
     for entry in entries {
-      let url = destination.appendingPathComponent(entry.path)
-      try FileManager.default.createDirectory(
-        at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-      guard FileManager.default.createFile(atPath: url.path, contents: nil) else {
-        throw SessionImportError(
-          NativeStrings.text("native_could_not_create_the_import_staging_file_115"))
+      let output = try destination.map { directory in
+        let url = directory.appendingPathComponent(entry.path)
+        try FileManager.default.createDirectory(
+          at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        guard FileManager.default.createFile(atPath: url.path, contents: nil) else {
+          throw SessionImportError(
+            NativeStrings.text("native_could_not_create_the_import_staging_file_115"), kind: .failed
+          )
+        }
+        return try FileHandle(forWritingTo: url)
       }
-      let output = try FileHandle(forWritingTo: url)
-      defer { try? output.close() }
+      defer { try? output?.close() }
       try input.seek(toOffset: entry.offset)
       var remaining = entry.size
       var hasher = SHA256()
@@ -162,10 +234,10 @@ final class StoredZIPReader {
         let data = try Self.read(input, count: min(256 * 1_024, remaining))
         hasher.update(data: data)
         crc = Self.updateCRC(crc, data)
-        try output.importWrite(data)
+        try output?.importWrite(data)
         remaining -= data.count
       }
-      try output.synchronize()
+      try output?.synchronize()
       guard crc ^ UInt32.max == entry.crc else {
         throw SessionImportError(
           NativeStrings.text(

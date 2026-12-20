@@ -145,7 +145,11 @@ class _ProductRecoveryPageState extends State<ProductRecoveryPage> {
                       const Divider(height: 24),
                       _RecoveryFact(
                         label: l10n.maximumPossibleGap,
-                        value: !candidate.rpoKnown
+                        value:
+                            candidate.rpoHasGap &&
+                                (!candidate.rpoKnown || candidate.rpoMs == 0)
+                            ? l10n.recoveryConfirmedGapUnknown
+                            : !candidate.rpoKnown
                             ? l10n.unknownCheckAfterRecovery
                             : candidate.rpoMs <= 0
                             ? l10n.noneFoundYet

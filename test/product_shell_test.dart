@@ -1655,7 +1655,49 @@ void main() {
     expect(summary.anchorCount, 6);
     expect(summary.hasConfirmedGaps, isTrue);
     expect(summary.exportAvailable, isTrue);
+    expect(summary.showAudioGapWarning, isTrue);
   });
+
+  testWidgets(
+    'an interrupted recording stays distinct from confirmed damage on reopen',
+    (tester) async {
+      final recovered = SessionSummary.fromMap({
+        'sessionId': 'interrupted-tail',
+        'directory': '/tmp/interrupted-tail',
+        'state': 'completed_with_gaps',
+        'title': '待核对的录音',
+        'startedAtWall': '2026-08-17T12:00:00Z',
+        'durationMs': 12000,
+        'durationSamples': 192000,
+        'hasConfirmedGaps': true,
+        'recoveryCount': 1,
+        'recoveryGapUnconfirmed': true,
+        'exportAvailable': true,
+      });
+      expect(recovered.showAudioGapWarning, isFalse);
+      expect(recovered.status, SessionStatus.completedWithGaps);
+      await tester.pumpWidget(
+        _testApp(
+          _FakeSessionRepository(initialItems: [recovered]),
+          _FakeCaptureGateway(),
+          experience: _FakeSessionExperienceGateway(),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining(l10n.recoveryInterrupted), findsOneWidget);
+      expect(find.textContaining(l10n.homeOriginalAudioGap), findsNothing);
+      await tester.tap(
+        find.byKey(const ValueKey('product-session-interrupted-tail')),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text(l10n.recoveryInterrupted), findsOneWidget);
+      expect(find.text(l10n.hasGaps), findsNothing);
+      expect(
+        find.text(l10n.thisRecordingHasConfirmedGapsTheTimeline),
+        findsNothing,
+      );
+    },
+  );
 
   testWidgets(
     'renaming invalidates previous archive and refreshes standalone share title',
@@ -5092,6 +5134,8 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('说话人分析 · 2 人'), findsOneWidget);
       expect(find.byKey(const Key('speaker-rebuild-error')), findsOneWidget);
+      expect(find.textContaining('model unavailable'), findsNothing);
+      expect(find.textContaining(l10n.speakerAnalysisFailed), findsOneWidget);
       expect(
         tester
             .widget<TextButton>(find.byKey(const Key('correct-speaker-count')))
@@ -5459,7 +5503,7 @@ void main() {
     expect(find.text('正在按 2 人分析，离开页面后仍会继续。'), findsOneWidget);
     experience.speakerSnapshot = const SpeakerDiarizationSnapshot.processing(
       requestedSpeakerCount: 2,
-      message: '正在处理第 2/19 段 · 25% · 已用时 2:30',
+      progressMessage: '正在处理第 2/19 段 · 25% · 已用时 2:30',
     );
     await tester.pump(const Duration(seconds: 1));
     await tester.pump();
@@ -6485,7 +6529,10 @@ void main() {
     tester,
   ) async {
     final transfer = _FakeTransferGateway()
-      ..readTextError = PlatformException(code: 'text', message: '文字读取失败');
+      ..readTextError = PlatformException(
+        code: 'text',
+        message: 'raw text failure',
+      );
     var failClipboard = true;
     final clipboardWrites = <String>[];
     tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
@@ -6493,7 +6540,10 @@ void main() {
       (call) async {
         if (call.method == 'Clipboard.setData') {
           if (failClipboard) {
-            throw PlatformException(code: 'clipboard', message: '复制失败');
+            throw PlatformException(
+              code: 'clipboard',
+              message: 'raw clipboard failure',
+            );
           }
           clipboardWrites.add((call.arguments as Map)['text'] as String);
         }
@@ -6514,14 +6564,16 @@ void main() {
     final copy = find.byKey(const Key('copy-session-text'));
     await tester.tap(copy);
     await tester.pumpAndSettle();
-    expect(find.text('文字读取失败'), findsOneWidget);
+    expect(find.text(l10n.transferReadFailed), findsOneWidget);
+    expect(find.textContaining('raw text failure'), findsNothing);
     expect(find.byKey(const Key('session-copy-notice')), findsNothing);
     expect(clipboardWrites, isEmpty);
 
     transfer.readTextError = null;
     await tester.tap(copy);
     await tester.pumpAndSettle();
-    expect(find.text('复制失败'), findsOneWidget);
+    expect(find.text(l10n.transferCopyFailed), findsOneWidget);
+    expect(find.textContaining('raw clipboard failure'), findsNothing);
     expect(find.byKey(const Key('session-copy-notice')), findsNothing);
     expect(clipboardWrites, isEmpty);
 
@@ -6530,7 +6582,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(clipboardWrites, [transfer.shareText]);
     expect(transfer.readTextCount, 3);
-    expect(find.text('复制失败'), findsNothing);
+    expect(find.text(l10n.transferCopyFailed), findsNothing);
     expect(find.text('全文已复制。'), findsOneWidget);
   });
 
@@ -6760,36 +6812,101 @@ void main() {
     expect(repository.items, hasLength(2));
   });
 
-  testWidgets('shows import validation failure and allows a clean retry', (
-    tester,
-  ) async {
-    final transfer = _FakeTransferGateway()
-      ..pickError = PlatformException(
-        code: 'SessionTransferError',
-        message: 'manifest 文件大小或 SHA-256 校验失败。',
-      );
-    await tester.pumpWidget(
-      _testApp(
-        _FakeSessionRepository(),
-        _FakeCaptureGateway(),
-        transfer: transfer,
-      ),
+  for (final language in ['zh', 'en']) {
+    testWidgets(
+      'shows import validation failure and allows a clean retry in $language',
+      (tester) async {
+        setApplicationLanguage(language);
+        addTearDown(() => setApplicationLanguage('zh'));
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = language == 'zh'
+            ? const Size(402, 874)
+            : const Size(320, 720);
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        final transfer = _FakeTransferGateway()
+          ..pickError = PlatformException(
+            code: 'transfer_invalid',
+            message: 'manifest 文件大小或 SHA-256 校验失败。',
+          );
+        await tester.pumpWidget(
+          _testApp(
+            _FakeSessionRepository(),
+            _FakeCaptureGateway(),
+            transfer: transfer,
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('home-import')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('choose-session-import')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('choose-session-import')));
+        await tester.pumpAndSettle();
+        expect(find.text(l10n.transferInvalidArchive), findsOneWidget);
+        expect(find.textContaining('SHA-256'), findsNothing);
+        expect(find.byKey(const Key('confirm-session-import')), findsNothing);
+        transfer.pickError = null;
+        await tester.tap(find.byKey(const Key('choose-session-import')));
+        await tester.pumpAndSettle();
+        final confirm = find.byKey(const Key('confirm-session-import'));
+        await tester.scrollUntilVisible(
+          confirm,
+          240,
+          scrollable: find
+              .descendant(
+                of: find.byKey(const Key('session-import-scroll')),
+                matching: find.byType(Scrollable),
+              )
+              .first,
+        );
+        await tester.pumpAndSettle();
+        expect(confirm.hitTestable(), findsOneWidget);
+        expect(find.text(l10n.transferInvalidArchive), findsNothing);
+        expect(transfer.commitCount, 0);
+      },
     );
-    await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const Key('home-import')));
-    await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const Key('choose-session-import')));
-    await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const Key('choose-session-import')));
-    await tester.pumpAndSettle();
-    expect(find.textContaining('SHA-256 校验失败'), findsOneWidget);
-    expect(find.byKey(const Key('confirm-session-import')), findsNothing);
-    transfer.pickError = null;
-    await tester.tap(find.byKey(const Key('choose-session-import')));
-    await tester.pumpAndSettle();
-    expect(find.byKey(const Key('confirm-session-import')), findsOneWidget);
-    expect(transfer.commitCount, 0);
-  });
+
+    testWidgets(
+      'post-transcription hides native details and stays retryable in $language',
+      (tester) async {
+        setApplicationLanguage(language);
+        addTearDown(() => setApplicationLanguage('zh'));
+        final experience = _FakeSessionExperienceGateway()
+          ..manualRefinementGate = Completer<void>();
+        await tester.pumpWidget(
+          _testApp(
+            _FakeSessionRepository(),
+            _FakeCaptureGateway(),
+            experience: experience,
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey('product-session-session_2')),
+        );
+        await tester.pumpAndSettle();
+        await _tapDetailMenuAction(tester, const Key('detail-refine-fulltext'));
+        await tester.tap(find.byKey(const Key('confirm-fulltext-refinement')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        experience.manualRefinementGate!.completeError(
+          StateError('decoder exception 1729'),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 500));
+        expect(find.text(l10n.postRunFailed), findsOneWidget);
+        expect(find.textContaining('1729'), findsNothing);
+        await tester.pump(const Duration(seconds: 5));
+        await tester.pumpAndSettle();
+        await _tapDetailMenuAction(tester, const Key('detail-refine-fulltext'));
+        expect(
+          find.byKey(const Key('confirm-fulltext-refinement')),
+          findsOneWidget,
+        );
+      },
+    );
+  }
 
   testWidgets('import confirmation stays usable at 390pt and 2x text', (
     tester,
@@ -7935,10 +8052,12 @@ void main() {
     expect(brightness(), Brightness.light);
   });
 
-  for (final width in [390, 320]) {
+  for (final (width, language) in [(390, 'zh'), (320, 'zh'), (402, 'en')]) {
     testWidgets(
       'privacy page shows both device states without prompting at ${width}px',
       (tester) async {
+        setApplicationLanguage(language);
+        addTearDown(() => setApplicationLanguage('zh'));
         tester.view.physicalSize = Size(
           width.toDouble(),
           width == 320 ? 640 : 844,
@@ -8014,7 +8133,26 @@ void main() {
         await tester.ensureVisible(
           find.text(l10n.informParticipantsAndObtainConsentBeforeRecording),
         );
+        final context = find.text(l10n.privacyAiContext);
+        await tester.ensureVisible(context);
         await tester.pumpAndSettle();
+        expect(context.hitTestable(), findsOneWidget);
+        expect(
+          l10n.privacyAiContext,
+          contains(language == 'zh' ? '6 轮' : '6 recent exchanges'),
+        );
+        final switching = find.text(l10n.privacyModelSwitch);
+        await tester.ensureVisible(switching);
+        await tester.pumpAndSettle();
+        expect(switching.hitTestable(), findsOneWidget);
+        expect(
+          l10n.privacyModelSwitch,
+          contains(language == 'zh' ? '云端' : 'cloud'),
+        );
+        expect(
+          l10n.privacyModelSwitch,
+          contains(language == 'zh' ? '新建对话' : 'new conversation'),
+        );
         if (privacyOutput != null) {
           await saveAcceptanceFrame(tester, privacyOutput, width, 'data');
         }
@@ -8675,17 +8813,24 @@ void main() {
     expect(capture.recoverCount, 0);
   });
 
-  for (final damaged in [false, true]) {
+  for (final (damaged, known, partial) in [
+    (false, true, false),
+    (true, false, false),
+    (false, false, false),
+    (false, false, true),
+  ]) {
     testWidgets(
-      'recovery opens details and only transcribes readable audio (damaged=$damaged)',
+      'recovery opens details and only transcribes readable audio (damaged=$damaged, known=$known, partial=$partial)',
       (tester) async {
-        const candidate = RecoveryCandidate(
+        final candidate = RecoveryCandidate(
           sessionId: 'session_recovered',
           directory: '/tmp/session_recovered',
           state: 'recording',
           committedMs: 12000,
-          rpoMs: 1200,
-          rpoPass: true,
+          rpoMs: known ? 1200 : 0,
+          rpoKnown: known,
+          rpoHasGap: partial,
+          rpoPass: known,
           title: '待恢复访谈',
           imageCommittedCount: 2,
           imagePendingCount: 1,
@@ -8702,7 +8847,7 @@ void main() {
         );
         final repository = _FakeSessionRepository(initialItems: [recovered]);
         final capture = _FakeCaptureGateway(
-          recoveryScans: const [
+          recoveryScans: [
             [candidate],
             [candidate],
             [],
@@ -8710,11 +8855,13 @@ void main() {
           recoveryOutcome: RecoveryOutcome(
             sessionId: 'session_recovered',
             directory: '/tmp/session_recovered',
-            state: damaged ? 'completed_with_gaps' : 'completed',
+            state: damaged || partial ? 'completed_with_gaps' : 'completed',
             committedMs: damaged ? 0 : 12000,
             observedMs: 12000,
             rpoMs: 0,
-            rpoPass: true,
+            rpoPass: known,
+            rpoKnown: known,
+            rpoHasGap: partial,
             quarantinedFiles: 0,
             corruptChunks: damaged ? 2 : 0,
             discardedSamples: 0,
@@ -8733,7 +8880,16 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.byKey(const Key('product-recovery-page')), findsOneWidget);
         expect(find.text('最大可能缺口'), findsOneWidget);
-        expect(find.text(l10n.aboutSec('1.2')), findsOneWidget);
+        expect(
+          find.text(
+            known
+                ? l10n.aboutSec('1.2')
+                : partial
+                ? l10n.recoveryConfirmedGapUnknown
+                : l10n.unknownCheckAfterRecovery,
+          ),
+          findsOneWidget,
+        );
         expect(find.text('1 张'), findsOneWidget);
         await tester.tap(find.byKey(const Key('recover-product-session')));
         await tester.pumpAndSettle();
@@ -8743,10 +8899,33 @@ void main() {
         expect(find.byKey(const Key('product-session-detail')), findsOneWidget);
         expect(
           find.textContaining(
-            damaged ? l10n.recoveryNoPlayableAudio : '恢复完成，录音连续',
+            damaged
+                ? l10n.recoveryNoPlayableAudio
+                : partial
+                ? l10n.recoveryCompleteGapsConfirmed
+                : known
+                ? l10n.recoveryCompleteOriginalContentIsContinuous
+                : l10n.recoveryCompleteRecordingEndedUnexpectedly,
           ),
           findsOneWidget,
         );
+        if (!known && !damaged) {
+          expect(
+            find.textContaining(
+              partial
+                  ? l10n.theLengthOfTheUnsavedEndingIs
+                  : l10n.recoveryEndingUnverified,
+            ),
+            findsOneWidget,
+          );
+          expect(find.textContaining(l10n.finalGapMs('0')), findsNothing);
+          expect(
+            find.textContaining(
+              l10n.recoveryCompleteOriginalContentIsContinuous,
+            ),
+            findsNothing,
+          );
+        }
       },
     );
   }
@@ -9154,7 +9333,7 @@ class _StorageTestRepository extends _FakeSessionRepository {
         ],
       );
 
-  // Same records and local sizes used in the D2.12 storage review.
+  // Vary duration and attachment counts to exercise the storage breakdown.
   static const _samples = [
     ('周五产品访谈', 136, false, 4),
     ('用户访谈 · 第二轮', 1122, true, 23),

@@ -24,13 +24,18 @@ String transcriptionGapLabel(int startSample, int endSample) {
   return l10n.speechGap(timestamp(startMs), timestamp(endMs));
 }
 
-String formatSessionDate(DateTime date, {bool includeYear = false}) {
-  initializeDateFormatting(l10n.localeName);
+String formatSessionDate(
+  DateTime date, {
+  bool includeYear = false,
+  AppLocalizations? strings,
+}) {
+  final locale = (strings ?? l10n).localeName;
+  initializeDateFormatting(locale);
   if (includeYear) {
-    return DateFormat.yMd(l10n.localeName).add_Hm().format(date.toLocal());
+    return DateFormat.yMd(locale).add_Hm().format(date.toLocal());
   }
-  final pattern = l10n.localeName == 'zh' ? 'M月d日 HH:mm' : 'MMM d, HH:mm';
-  return DateFormat(pattern, l10n.localeName).format(date.toLocal());
+  final pattern = locale == 'zh' ? 'M月d日 HH:mm' : 'MMM d, HH:mm';
+  return DateFormat(pattern, locale).format(date.toLocal());
 }
 
 String homeDayLabel(DateTime day, DateTime now) {
@@ -62,8 +67,10 @@ String sessionDateLabel(SessionSummary session) =>
     ? l10n.audioImportDate(formatSessionDate(session.startedAt))
     : formatSessionDate(session.startedAt);
 
-String defaultSessionTitle(DateTime date) =>
-    l10n.recordingAtDate(formatSessionDate(date));
+String defaultSessionTitle(DateTime date, {AppLocalizations? strings}) =>
+    (strings ?? l10n).recordingAtDate(
+      formatSessionDate(date, strings: strings),
+    );
 
 String formatBytes(int bytes) {
   if (bytes <= 0) return '0 B';

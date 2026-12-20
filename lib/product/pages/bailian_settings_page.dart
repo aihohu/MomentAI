@@ -9,6 +9,8 @@ import '../widgets/dialog_destructive_action.dart';
 import '../widgets/model_capability_panel.dart';
 import '../widgets/settings_navigation_row.dart';
 
+enum _AccountIssue implements Exception { duplicateModel, incompatibleRegion }
+
 class BailianSettingsPage extends StatefulWidget {
   const BailianSettingsPage({
     super.key,
@@ -156,7 +158,7 @@ class _BailianSettingsPageState extends State<BailianSettingsPage> {
                 m.modelId == updated.modelId &&
                 m.displayName == updated.displayName,
           )) {
-            throw FormatException(l10n.svcDuplicateModel);
+            throw _AccountIssue.duplicateModel;
           }
           final index = members.indexWhere((m) => m.id == memberId);
           if (index < 0) {
@@ -167,7 +169,7 @@ class _BailianSettingsPageState extends State<BailianSettingsPage> {
         }
         final info = BailianEndpointInfo.parse(address.text)!;
         if (members.any((m) => !info.supportedModelIds.contains(m.modelId))) {
-          throw FormatException(l10n.bailianRegionModelConflict);
+          throw _AccountIssue.incompatibleRegion;
         }
         final credential =
             keyField.text.trim().isEmpty && owner?.endpoint == endpoint
@@ -191,11 +193,12 @@ class _BailianSettingsPageState extends State<BailianSettingsPage> {
       if (mounted) {
         setState(() {
           saving = false;
-          error = e is BailianConfirmationChanged
-              ? l10n.aiConnectionChanged
-              : e is FormatException && e.message.isNotEmpty
-              ? e.message
-              : l10n.speechStorageError;
+          error = switch (e) {
+            BailianConfirmationChanged() => l10n.aiConnectionChanged,
+            _AccountIssue.duplicateModel => l10n.svcDuplicateModel,
+            _AccountIssue.incompatibleRegion => l10n.bailianRegionModelConflict,
+            _ => l10n.speechStorageError,
+          };
         });
       }
     }

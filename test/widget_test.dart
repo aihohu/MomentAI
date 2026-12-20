@@ -1,4 +1,7 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:momentai/core/asr/stage1_transcription_controller.dart';
 import 'package:momentai/core/asr/transcription_provider.dart';
@@ -8,6 +11,7 @@ import 'package:momentai/domain/audio/playback_snapshot.dart';
 import 'package:momentai/domain/timeline/timeline_item.dart';
 import 'package:momentai/domain/transcript/transcript_segment.dart';
 import 'package:momentai/features/timeline/stage1_timeline_card.dart';
+import 'package:momentai/l10n/app_localization.dart';
 import 'package:momentai/main.dart';
 import 'package:momentai/poc/poc_bridge.dart';
 
@@ -38,16 +42,16 @@ void main() {
     expect(snapshot.currentUserPauseMs, 700);
   });
 
-  testWidgets('renders the Stage 0 acceptance console', (tester) async {
+  testWidgets('renders the capture acceptance console', (tester) async {
     final bridge = FakePoCBridge();
     await tester.pumpWidget(MomentAIApp(bridge: bridge));
     await tester.pumpAndSettle();
 
     expect(find.text('Stage 1 Capture Alpha'), findsOneWidget);
-    expect(find.text('开始 Capture Alpha 录音'), findsOneWidget);
+    expect(find.text(l10n.startRecording), findsOneWidget);
     await tester.tap(find.byKey(const Key('record-toggle')));
     await tester.pumpAndSettle();
-    expect(find.text('正常停止并冲刷尾帧'), findsOneWidget);
+    expect(find.text(l10n.captureEndLabel), findsOneWidget);
     expect(find.text('RPO PASS'), findsOneWidget);
   });
 
@@ -75,10 +79,10 @@ void main() {
     await tester.scrollUntilVisible(recoveredCard, 300);
     expect(recoveredCard, findsOneWidget);
     expect(
-      find.descendant(of: recoveredCard, matching: find.text('恢复成功')),
+      find.descendant(of: recoveredCard, matching: find.text('Recovered')),
       findsOneWidget,
     );
-    expect(find.textContaining('幂等验证 1/3'), findsOneWidget);
+    expect(find.textContaining('Idempotence check 1/3'), findsOneWidget);
 
     for (var attempt = 2; attempt <= 3; attempt++) {
       await tester.pump(const Duration(seconds: 6));
@@ -92,7 +96,7 @@ void main() {
       expect(
         find.descendant(
           of: recoveredCard,
-          matching: find.textContaining('幂等验证 $attempt/3'),
+          matching: find.textContaining('Idempotence check $attempt/3'),
         ),
         findsOneWidget,
       );
@@ -131,7 +135,7 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 50));
 
-    expect(find.text('正在冲刷尾帧，请稍候…'), findsOneWidget);
+    expect(find.text(l10n.finishingSafely464), findsOneWidget);
     final button = tester.widget<FilledButton>(
       find.byKey(const Key('record-toggle')),
     );
@@ -157,12 +161,10 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(bridge.interruptionInjectionCount, 1);
-    expect(find.textContaining('测试注入：暂停音频 3 秒'), findsOneWidget);
+    expect(find.textContaining('Interrupt audio for 3 s'), findsOneWidget);
   });
 
-  testWidgets('runs the native S1.5 interruption stress control', (
-    tester,
-  ) async {
+  testWidgets('runs the native interruption stress control', (tester) async {
     final bridge = FakePoCBridge();
     await tester.pumpWidget(MomentAIApp(bridge: bridge));
     await tester.pumpAndSettle();
@@ -170,7 +172,8 @@ void main() {
     await tester.pumpAndSettle();
 
     final stress = find.byKey(const Key('s1-5-run-100-interruptions'));
-    await tester.scrollUntilVisible(stress, 350);
+    await tester.scrollUntilVisible(stress.hitTestable(), 250);
+    await tester.pumpAndSettle();
     await tester.tap(stress);
     await tester.pumpAndSettle();
 
@@ -196,14 +199,14 @@ void main() {
     await tester.pumpWidget(MomentAIApp(bridge: bridge));
     await tester.pumpAndSettle();
 
-    expect(find.text('结束中断中的录音并冲刷尾帧'), findsOneWidget);
+    expect(find.text(l10n.finishAndSave), findsOneWidget);
     await tester.tap(find.byKey(const Key('record-toggle')));
     await tester.pumpAndSettle();
     expect(bridge.stopCount, 1);
     expect(bridge.startCount, 0);
   });
 
-  testWidgets('exposes S1.2A image and Bookmark controls while recording', (
+  testWidgets('exposes camera and bookmark controls while recording', (
     tester,
   ) async {
     final bridge = FakePoCBridge();
@@ -238,11 +241,15 @@ void main() {
       MomentAIApp(bridge: bridge, transcriptionController: controller),
     );
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const Key('record-toggle')));
+    final record = find.byKey(const Key('record-toggle'));
+    await tester.scrollUntilVisible(record.hitTestable(), 250);
+    await tester.pumpAndSettle();
+    await tester.tap(record);
     await tester.pumpAndSettle();
 
     final thought = find.byKey(const Key('capture-thought'));
-    await tester.scrollUntilVisible(thought, 350);
+    await tester.scrollUntilVisible(thought.hitTestable(), 250);
+    await tester.pumpAndSettle();
     await tester.tap(thought);
     await tester.pumpAndSettle();
 
@@ -267,9 +274,9 @@ void main() {
       find.byKey(const Key('stage1-transcription-card')),
       -350,
     );
-    expect(find.text('我的随想 · 用户原文'), findsOneWidget);
+    expect(find.text(l10n.textNote), findsOneWidget);
     expect(find.text('这是我的现场判断。'), findsOneWidget);
-    expect(find.text('文字与锚点已原子提交'), findsOneWidget);
+    expect(find.text('Text and anchor committed together'), findsOneWidget);
 
     controller.dispose();
   });
@@ -326,14 +333,14 @@ void main() {
     expect(bridge.lastPlaybackSample, 32000);
     expect(bridge.lastPlaybackAnchorId, 'segment_1');
     expect(bridge.lastPlaybackAnchorType, 'transcript');
-    expect(find.text('播放中'), findsOneWidget);
-    expect(find.textContaining('输出：扬声器'), findsOneWidget);
-    expect(find.textContaining('响度增强 +18.1 dB'), findsOneWidget);
+    expect(find.text(l10n.playing), findsOneWidget);
+    expect(find.textContaining('Output Speaker'), findsOneWidget);
+    expect(find.textContaining('gain +18.1 dB'), findsOneWidget);
 
     await tester.tap(find.byKey(const Key('playback-toggle')));
     await tester.pump();
     expect(bridge.playbackPauseCount, 1);
-    expect(find.text('已暂停'), findsOneWidget);
+    expect(find.text(l10n.paused), findsOneWidget);
     await tester.tap(find.byKey(const Key('playback-toggle')));
     await tester.pump();
     expect(bridge.playbackResumeCount, 1);
@@ -396,7 +403,10 @@ void main() {
       find.byKey(const ValueKey('play-segment_disabled')),
     );
     expect(row.onTap, isNull);
-    expect(find.textContaining('录音进行中不启动回放'), findsOneWidget);
+    expect(
+      find.textContaining(l10n.playbackIsAvailableAfterRecording),
+      findsOneWidget,
+    );
     expect(bridge.playbackStartCount, 0);
 
     transcriptionController.dispose();
@@ -443,7 +453,7 @@ void main() {
     controller.dispose();
   });
 
-  testWidgets('exports and shares the complete S1.4 package after stop', (
+  testWidgets('exports and shares the complete recording package after stop', (
     tester,
   ) async {
     final bridge = FakePoCBridge();
@@ -483,10 +493,118 @@ void main() {
     expect(bridge.shareCount, 1);
     expect(bridge.lastSharedArchive, endsWith('.momentai'));
     expect(find.byKey(const Key('stage1-export-summary')), findsOneWidget);
-    expect(find.textContaining('1 条转写 · 2 张图片'), findsOneWidget);
+    expect(
+      find.textContaining('${l10n.entries('1')} · ${l10n.photos('2')}'),
+      findsOneWidget,
+    );
     expect(find.byKey(const Key('stage1-share-export')), findsOneWidget);
     controller.dispose();
   });
+
+  testWidgets('hides event and action errors in the recording console', (
+    tester,
+  ) async {
+    final stream = StreamController<PoCSnapshot>();
+    addTearDown(stream.close);
+    final bridge = FakePoCBridge()..eventStream = stream.stream;
+    await tester.pumpWidget(MomentAIApp(bridge: bridge));
+    await tester.pumpAndSettle();
+
+    stream.addError(StateError('private error metadata'));
+    await tester.pumpAndSettle();
+    expect(find.text(l10n.operationFailedTryAgain), findsOneWidget);
+    expect(find.textContaining('private error metadata'), findsNothing);
+
+    await tester.tap(find.text(l10n.close));
+    await tester.pumpAndSettle();
+    stream.add(
+      PoCSnapshot.fromMap({'state': 'idle', 'error': 'private native failure'}),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text(l10n.operationFailedTryAgain), findsOneWidget);
+    expect(find.textContaining('private native failure'), findsNothing);
+
+    bridge.startError = PlatformException(
+      code: 'capture_failed',
+      message: 'internal capture detail',
+    );
+    final start = find.byKey(const Key('record-toggle'));
+    await tester.tap(find.text(l10n.close));
+    await tester.pumpAndSettle();
+    await tester.tap(start);
+    await tester.pumpAndSettle();
+    expect(find.text(l10n.operationFailedTryAgain), findsOneWidget);
+    expect(bridge.startCount, 1);
+    expect(find.textContaining('internal capture detail'), findsNothing);
+    bridge.startError = null;
+    await tester.tap(start);
+    await tester.pumpAndSettle();
+    expect(find.text(l10n.operationFailedTryAgain), findsNothing);
+    expect(find.text(l10n.captureEndLabel), findsOneWidget);
+  });
+
+  for (final language in ['en', 'zh']) {
+    testWidgets(
+      'localizes export and share errors and retries safely in $language',
+      (tester) async {
+        final oldLocale = applicationLocale;
+        addTearDown(() => setApplicationLocale(oldLocale));
+        setApplicationLanguage(language);
+        final bridge = FakePoCBridge()
+          ..exportError = PlatformException(
+            code: 'transfer_busy',
+            message: 'private transfer metadata',
+          )
+          ..shareError = StateError('private share metadata');
+        final controller =
+            Stage1TranscriptionController(
+                bridge: bridge,
+                provider: _NoopTranscriptionProvider(),
+              )
+              ..activeDirectory = '/tmp/session_export'
+              ..workerState = const TranscriptionWorkerState(
+                status: TranscriptionWorkerStatus.failed,
+                message: 'private worker metadata',
+              )
+              ..error = 'private controller metadata'
+              ..recoveryStatus = 'private recovery metadata';
+        addTearDown(controller.dispose);
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: SingleChildScrollView(
+                child: Stage1TimelineCard(controller: controller),
+              ),
+            ),
+          ),
+        );
+        expect(find.textContaining('private'), findsNothing);
+        expect(find.text(l10n.transcriptionUnavailable), findsOneWidget);
+        final export = find.byKey(const Key('stage1-export-session'));
+        await tester.ensureVisible(export);
+        await tester.tap(export);
+        await tester.pumpAndSettle();
+        expect(find.text(l10n.transferBusy), findsOneWidget);
+        expect(find.textContaining('private'), findsNothing);
+        expect(bridge.shareCount, 0);
+
+        bridge.exportError = null;
+        await tester.tap(export);
+        await tester.pumpAndSettle();
+        expect(find.text(l10n.homeShareFailed), findsOneWidget);
+        expect(find.textContaining('private'), findsNothing);
+        expect(bridge.shareCount, 1);
+        bridge.shareError = null;
+        final retry = find.byKey(const Key('stage1-share-export'));
+        await tester.ensureVisible(retry);
+        await tester.tap(retry);
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('stage1-export-error')), findsNothing);
+        expect(bridge.exportCount, 2);
+        expect(bridge.shareCount, 2);
+      },
+    );
+  }
 }
 
 class FakePoCBridge implements PoCBridge {
@@ -495,6 +613,10 @@ class FakePoCBridge implements PoCBridge {
 
   final bool showRecoveryCandidate;
   PoCSnapshot current;
+  Stream<PoCSnapshot> eventStream = const Stream.empty();
+  Object? startError;
+  Object? exportError;
+  Object? shareError;
   var recoveryCount = 0;
   var startCount = 0;
   var stopCount = 0;
@@ -520,7 +642,7 @@ class FakePoCBridge implements PoCBridge {
   final timelineItems = <TimelineItem>[];
 
   @override
-  Stream<PoCSnapshot> get events => const Stream.empty();
+  Stream<PoCSnapshot> get events => eventStream;
 
   @override
   Stream<PlaybackSnapshot> get playbackEvents => const Stream.empty();
@@ -643,7 +765,12 @@ class FakePoCBridge implements PoCBridge {
   @override
   Future<Map<Object?, Object?>> recover(String directory) async {
     recoveryCount += 1;
-    return {'state': 'completed', 'rpoMs': 0, 'rpoPass': true};
+    return {
+      'state': 'completed',
+      'rpoKnown': true,
+      'rpoMs': 0,
+      'rpoPass': true,
+    };
   }
 
   @override
@@ -783,6 +910,7 @@ class FakePoCBridge implements PoCBridge {
   @override
   Future<SessionExportResult> exportSession(String directory) async {
     exportCount += 1;
+    if (exportError case final error?) throw error;
     return const SessionExportResult(
       sessionId: 'session_export',
       exportId: 'session_export_20260816',
@@ -808,6 +936,7 @@ class FakePoCBridge implements PoCBridge {
   @override
   Future<void> shareExport(String archivePath) async {
     shareCount += 1;
+    if (shareError case final error?) throw error;
     lastSharedArchive = archivePath;
   }
 
@@ -821,6 +950,7 @@ class FakePoCBridge implements PoCBridge {
     bool recordingOnly = false,
   }) async {
     startCount += 1;
+    if (startError case final error?) throw error;
     current = const PoCSnapshot(
       state: 'recording',
       capturedMs: 1000,

@@ -160,6 +160,33 @@ class PoCSnapshot {
   bool get rpoPass => rpoMs <= 2000;
 }
 
+/// Older snapshots could report zero loss and pass without a progress receipt.
+/// Only trust an explicit measurement. Damage can still be proven independently.
+({bool known, bool pass, bool hasGap, int ms}) _recoveryEvidence(
+  Map<Object?, Object?> map,
+) {
+  final raw = map['rpoMs'];
+  final ms = raw is int && raw >= 0 ? raw : null;
+  final known = map['rpoKnown'] == true && ms != null;
+  final corrupt = numberValue(map['corruptChunks']) > 0;
+  final committed = map['lastCommittedSample'];
+  final observed = map['observedSamples'];
+  final hasGap =
+      map['rpoHasGap'] == true ||
+      corrupt ||
+      numberValue(map['discardedSamples']) > 0 ||
+      (committed is int &&
+          committed >= 0 &&
+          observed is int &&
+          observed > committed);
+  return (
+    known: known,
+    pass: known && !corrupt && ms <= 2000 && map['rpoPass'] == true,
+    hasGap: hasGap,
+    ms: ms ?? 0,
+  );
+}
+
 class RecoveryCandidate {
   const RecoveryCandidate({
     required this.sessionId,
@@ -168,7 +195,8 @@ class RecoveryCandidate {
     required this.committedMs,
     required this.rpoMs,
     required this.rpoPass,
-    this.rpoKnown = true,
+    this.rpoKnown = false,
+    this.rpoHasGap = false,
     this.title = '',
     this.startedAt,
     this.observedMs = 0,
@@ -179,14 +207,16 @@ class RecoveryCandidate {
   factory RecoveryCandidate.fromMap(Map<Object?, Object?> map) {
     final samples = numberValue(map['lastCommittedSample']);
     final observedSamples = numberValue(map['observedSamples']);
+    final evidence = _recoveryEvidence(map);
     return RecoveryCandidate(
       sessionId: map['sessionId']?.toString() ?? 'unknown',
       directory: map['directory']?.toString() ?? '',
       state: map['state']?.toString() ?? 'recovering',
       committedMs: (samples / 16).round(),
-      rpoMs: numberValue(map['rpoMs']),
-      rpoPass: map['rpoPass'] == true,
-      rpoKnown: map['rpoKnown'] != false,
+      rpoMs: evidence.ms,
+      rpoPass: evidence.pass,
+      rpoHasGap: evidence.hasGap,
+      rpoKnown: evidence.known,
       title: map['title']?.toString() ?? '',
       startedAt: DateTime.tryParse(
         map['startedAtWall']?.toString() ?? '',
@@ -204,6 +234,7 @@ class RecoveryCandidate {
   final int rpoMs;
   final bool rpoPass;
   final bool rpoKnown;
+  final bool rpoHasGap;
   final String title;
   final DateTime? startedAt;
   final int observedMs;
@@ -226,29 +257,32 @@ class RecoveryOutcome {
     required this.imageCommittedCount,
     required this.imageFailedCount,
     required this.capturePendingCount,
-    this.rpoKnown = true,
+    this.rpoKnown = false,
+    this.rpoHasGap = false,
     this.rpoIsUpperBound = false,
   });
 
   factory RecoveryOutcome.fromMap(Map<Object?, Object?> map) {
     final committedSamples = numberValue(map['lastCommittedSample']);
     final observedSamples = numberValue(map['observedSamples']);
+    final evidence = _recoveryEvidence(map);
     return RecoveryOutcome(
       sessionId: map['sessionId']?.toString() ?? '',
       directory: map['directory']?.toString() ?? '',
       state: map['state']?.toString() ?? 'completed',
       committedMs: (committedSamples / 16).round(),
       observedMs: (observedSamples / 16).round(),
-      rpoMs: numberValue(map['rpoMs']),
-      rpoPass: map['rpoPass'] == true,
+      rpoMs: evidence.ms,
+      rpoPass: evidence.pass,
+      rpoHasGap: evidence.hasGap,
       quarantinedFiles: numberValue(map['quarantinedFiles']),
       corruptChunks: numberValue(map['corruptChunks']),
       discardedSamples: numberValue(map['discardedSamples']),
       imageCommittedCount: numberValue(map['imageCommittedCount']),
       imageFailedCount: numberValue(map['imageFailedCount']),
       capturePendingCount: numberValue(map['capturePendingCount']),
-      rpoKnown: map['rpoKnown'] != false,
-      rpoIsUpperBound: map['rpoIsUpperBound'] == true,
+      rpoKnown: evidence.known,
+      rpoIsUpperBound: evidence.known && map['rpoIsUpperBound'] == true,
     );
   }
 
@@ -266,9 +300,15 @@ class RecoveryOutcome {
   final int imageFailedCount;
   final int capturePendingCount;
   final bool rpoKnown;
+  final bool rpoHasGap;
   final bool rpoIsUpperBound;
 
-  bool get hasConfirmedGaps => state == 'completed_with_gaps';
+  // Android has also used completed_with_gaps for an unmeasured stop.
+  bool get hasConfirmedGaps =>
+      rpoHasGap ||
+      corruptChunks > 0 ||
+      discardedSamples > 0 ||
+      (rpoKnown && !rpoIsUpperBound && rpoMs > 0);
 }
 
 class SessionExportResult {
@@ -763,7 +803,9 @@ class NativePoCBridge implements PoCBridge, RecordingCloudControl {
 
   void ensureMobile() {
     if (!Platform.isIOS && !Platform.isAndroid) {
-      throw UnsupportedError('录音运行时仅支持 iOS 和 Android。');
+      throw UnsupportedError(
+        'The recording runtime supports iOS and Android only.',
+      );
     }
   }
 }

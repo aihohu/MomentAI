@@ -63,10 +63,46 @@ class PostLanguagePreference extends ChangeNotifier {
   }
 }
 
+enum PostTranscriptionIssue {
+  busy,
+  unavailable,
+  missingAudio,
+  missingModel,
+  incompleteAudio,
+  gapChanged,
+  noSpeech,
+  noGapSpeech,
+}
+
+// Failures can cross an isolate boundary. Resolve the language in the UI isolate.
+class PostTranscriptionError extends StateError {
+  PostTranscriptionError(this.issue) : super(issue.name);
+  final PostTranscriptionIssue issue;
+}
+
+String postTranscriptionMessage(Object error, {required bool gap}) {
+  if (error is PostTranscriptionCancelled) {
+    return l10n.postTranscriptionCancelled;
+  }
+  if (error is! PostTranscriptionError) {
+    return gap ? l10n.postGapFailed : l10n.postRunFailed;
+  }
+  return switch (error.issue) {
+    PostTranscriptionIssue.busy => l10n.manualRefinementBusy,
+    PostTranscriptionIssue.unavailable => l10n.manualRefinementUnavailable,
+    PostTranscriptionIssue.missingAudio => l10n.postMissingAudio,
+    PostTranscriptionIssue.missingModel => l10n.postMissingModel,
+    PostTranscriptionIssue.incompleteAudio => l10n.postAudioIncomplete,
+    PostTranscriptionIssue.gapChanged => l10n.gapSourceChanged,
+    PostTranscriptionIssue.noSpeech => l10n.postNoSpeech,
+    PostTranscriptionIssue.noGapSpeech => l10n.gapNoSpeech,
+  };
+}
+
 class PostTranscriptionCancelled implements Exception {
   const PostTranscriptionCancelled();
   @override
-  String toString() => l10n.postTranscriptionCancelled;
+  String toString() => 'Post-transcription cancelled.';
 }
 
 class PostTranscriptionRun extends ChangeNotifier {

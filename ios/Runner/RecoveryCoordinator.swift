@@ -57,76 +57,68 @@ final class RecoveryCoordinator {
       throw RecoveryCoordinatorError.invalidState(state)
     }
 
-    // Claim recovery before touching assets. SessionStore rejects a concurrent
-    // terminal transition, so a stale UI candidate cannot mutate that Session.
+    // A transient read failure must leave the session and every file retryable.
+    let committed = (snapshot["lastCommittedSample"] as? NSNumber)?.int64Value ?? 0
+    let (report, orphanFiles) = try inspectAudio(
+      directory: directory, store: store, committedSamples: committed)
+    // Reject a concurrent terminal transition before making any changes.
     try store.updateStatus("recovering")
-    try store.closeOpenUserPause(
-      sampleOffset: (snapshot["lastCommittedSample"] as? NSNumber)?.int64Value ?? 0,
-      reason: "session_recovered"
-    )
+    try store.closeOpenUserPause(sampleOffset: committed, reason: "session_recovered")
     try reconcileCaptureAssets(directory: directory, store: store)
+    for file in orphanFiles {
+      try quarantine(file)
+    }
+    try store.completeRecovery(report)
+    store.checkpoint()
+    return try result(store: store, report: report)
+  }
 
+  private func inspectAudio(
+    directory: URL, store: SessionStore, committedSamples: Int64
+  ) throws -> (StoredRecoveryReport, [URL]) {
     let audioDirectory = directory.appendingPathComponent("audio", isDirectory: true)
     let databaseChunks = try store.chunks()
-    let files =
-      (try? fileManager.contentsOfDirectory(
-        at: audioDirectory,
-        includingPropertiesForKeys: nil,
-        options: [.skipsHiddenFiles]
-      )) ?? []
-
-    let existingQuarantine = files.filter { $0.pathExtension == "quarantine" }
-    var quarantined = existingQuarantine.count
-    var discardedSamples = existingQuarantine.reduce(Int64(0)) { partial, file in
-      partial + pcmSamples(at: file)
-    }
-    for file in files where file.pathExtension == "part" {
-      discardedSamples += pcmSamples(at: file)
-      let quarantine = file.appendingPathExtension("quarantine")
-      try fileManager.moveItem(at: file, to: quarantine)
-      quarantined += 1
-    }
-
-    let registeredPaths = Set(databaseChunks.values.map(\.path))
-    for file in files where file.pathExtension == "pcm" {
-      let relativePath = "audio/\(file.lastPathComponent)"
-      guard !registeredPaths.contains(relativePath) else { continue }
-      discardedSamples += pcmSamples(at: file)
-      let quarantine = file.appendingPathExtension("quarantine")
-      try fileManager.moveItem(at: file, to: quarantine)
-      quarantined += 1
-    }
+    let files = try fileManager.contentsOfDirectory(
+      at: audioDirectory, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
+    let presentPaths = Set(files.map { "audio/\($0.lastPathComponent)" })
 
     var contiguousSamples: Int64 = 0
     var index = 0
-    var corruptChunks = 0
     while let chunk = databaseChunks[index] {
-      let fileURL = directory.appendingPathComponent(chunk.path)
-      guard chunk.sampleCount > 0, chunk.byteCount > 0,
-        chunk.byteCount.isMultiple(of: 2), chunk.byteCount / 2 == chunk.sampleCount,
-        let data = try? Data(contentsOf: fileURL),
-        Int64(data.count) == chunk.byteCount,
-        SessionStore.sha256(data) == chunk.sha256
-      else {
-        corruptChunks += 1
-        break
-      }
+      // A missing entry or invalid bytes end the usable prefix. If a listed
+      // file cannot be read, propagate the error instead of sealing a shorter prefix.
+      guard presentPaths.contains(chunk.path), chunk.sampleCount > 0, chunk.byteCount > 0,
+        chunk.byteCount.isMultiple(of: 2), chunk.byteCount / 2 == chunk.sampleCount
+      else { break }
+      let data = try Data(contentsOf: directory.appendingPathComponent(chunk.path))
+      guard Int64(data.count) == chunk.byteCount, SessionStore.sha256(data) == chunk.sha256
+      else { break }
       contiguousSamples += chunk.sampleCount
       index += 1
     }
 
-    corruptChunks = databaseChunks.values.filter { $0.index >= index }.count
-    let corruptSamples = databaseChunks.values
-      .filter { $0.index >= index }
-      .reduce(Int64(0)) { $0 + $1.sampleCount }
+    let excluded = databaseChunks.values.filter { $0.index >= index }
+    let corruptChunks = excluded.count
+    let corruptSamples = excluded.reduce(Int64(0)) { $0 + $1.sampleCount }
+    let registeredPaths = Set(databaseChunks.values.map(\.path))
+    let orphanFiles = files.filter { file in
+      file.pathExtension == "part"
+        || (file.pathExtension == "pcm"
+          && !registeredPaths.contains("audio/\(file.lastPathComponent)"))
+    }
+    let quarantinedFiles = files.filter { $0.pathExtension == "quarantine" } + orphanFiles
+    let quarantined = quarantinedFiles.count
+    let discardedSamples = try quarantinedFiles.reduce(Int64(0)) {
+      try $0 + pcmSamples(at: $1)
+    }
 
-    let probe = readProbe(directory: directory)
-    let observedSamples = max(contiguousSamples, probe.observedSamples)
+    let probe = readProbe(directory: directory, committedSamples: committedSamples)
+    let observedSamples = probe?.observedSamples ?? committedSamples
     let rpoSamples = max(
       max(0, observedSamples - contiguousSamples),
       max(discardedSamples, corruptSamples)
     )
-    let rpoMs = Int64(Double(rpoSamples) / 16_000 * 1000)
+    let rpoMs = gapMilliseconds(rpoSamples)
     let hasGap = quarantined > 0 || corruptChunks > 0 || rpoSamples > 0
     let finalStatus = hasGap ? "completed_with_gaps" : "completed"
 
@@ -138,11 +130,10 @@ final class RecoveryCoordinator {
       discardedSamples: discardedSamples,
       rpoMs: rpoMs,
       quarantinedFiles: quarantined,
-      corruptChunks: corruptChunks
+      corruptChunks: corruptChunks,
+      rpoKnown: probe != nil
     )
-    try store.completeRecovery(report)
-    store.checkpoint()
-    return try result(store: store, report: report)
+    return (report, orphanFiles)
   }
 
   private func result(store: SessionStore, report: StoredRecoveryReport) throws -> [String: Any] {
@@ -153,7 +144,9 @@ final class RecoveryCoordinator {
       ? "completed_with_gaps"
       : report.status
     snapshot["rpoMs"] = report.rpoMs
-    snapshot["rpoPass"] = report.rpoMs <= 2_000
+    snapshot["rpoKnown"] = report.rpoKnown
+    snapshot["rpoHasGap"] = report.rpoHasGap
+    snapshot["rpoPass"] = report.rpoKnown && report.corruptChunks == 0 && report.rpoMs <= 2_000
     snapshot["quarantinedFiles"] = report.quarantinedFiles
     snapshot["corruptChunks"] = report.corruptChunks
     snapshot["observedSamples"] = report.observedSamples
@@ -262,8 +255,8 @@ final class RecoveryCoordinator {
     try fileManager.moveItem(at: fileURL, to: quarantineURL)
   }
 
-  private func pcmSamples(at file: URL) -> Int64 {
-    let bytes = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+  private func pcmSamples(at file: URL) throws -> Int64 {
+    let bytes = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
     return Int64(bytes / MemoryLayout<Int16>.size)
   }
 
@@ -274,8 +267,8 @@ final class RecoveryCoordinator {
   ) -> [String: Any] {
     var preview = snapshot
     let committedSamples = snapshot["lastCommittedSample"] as? Int64 ?? 0
-    let probe = readProbe(directory: directory)
-    let observedSamples = max(committedSamples, probe.observedSamples)
+    let probe = readProbe(directory: directory, committedSamples: committedSamples)
+    let observedSamples = probe?.observedSamples ?? committedSamples
     let audioDirectory = directory.appendingPathComponent("audio", isDirectory: true)
     let files =
       (try? fileManager.contentsOfDirectory(
@@ -283,22 +276,25 @@ final class RecoveryCoordinator {
         includingPropertiesForKeys: [.fileSizeKey],
         options: [.skipsHiddenFiles]
       )) ?? []
-    let registeredPaths = Set(((try? store.chunks()) ?? [:]).values.map(\.path))
+    let registeredPaths = try? Set(store.chunks().values.map(\.path))
     let discardedSamples = files.reduce(Int64(0)) { partial, file in
       let isPartialOrQuarantined =
         file.pathExtension == "part" || file.pathExtension == "quarantine"
       let isOrphanPCM =
         file.pathExtension == "pcm"
-        && !registeredPaths.contains("audio/\(file.lastPathComponent)")
-      return partial + ((isPartialOrQuarantined || isOrphanPCM) ? pcmSamples(at: file) : 0)
+        && registeredPaths?.contains("audio/\(file.lastPathComponent)") == false
+      guard isPartialOrQuarantined || isOrphanPCM else { return partial }
+      return partial + ((try? pcmSamples(at: file)) ?? 0)
     }
     let rpoSamples = max(max(0, observedSamples - committedSamples), discardedSamples)
-    let rpoMs = Int64(Double(rpoSamples) / 16_000 * 1000)
+    let rpoMs = gapMilliseconds(rpoSamples)
     preview["observedSamples"] = observedSamples
     preview["discardedSamples"] = discardedSamples
     preview["rpoMs"] = rpoMs
-    preview["rpoPass"] = rpoMs <= 2_000
-    preview["probeWallTime"] = probe.wallTime
+    preview["rpoKnown"] = probe != nil
+    preview["rpoHasGap"] = rpoSamples > 0
+    preview["rpoPass"] = probe != nil && rpoMs <= 2_000
+    preview["probeWallTime"] = probe?.wallTime ?? ""
     let captureEvents =
       (try? store.timeline())?.filter {
         $0["kind"] as? String == "captureEvent"
@@ -314,15 +310,27 @@ final class RecoveryCoordinator {
     return preview
   }
 
-  private func readProbe(directory: URL) -> (observedSamples: Int64, wallTime: String) {
+  private func gapMilliseconds(_ samples: Int64) -> Int64 {
+    // Round up to avoid reporting a positive gap as zero or passing 32,001 samples.
+    samples / 16 + (samples.isMultiple(of: 16) ? 0 : 1)
+  }
+
+  private struct CaptureProbe: Decodable {
+    let observedSamples: Int64
+    let sampleRate: Int
+    let wallTime: String
+  }
+
+  private func readProbe(directory: URL, committedSamples: Int64) -> CaptureProbe? {
     let url = directory.appendingPathComponent("capture_highwater.probe.json")
-    guard let data = try? Data(contentsOf: url),
-      let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-    else {
-      return (0, "")
-    }
-    let observed = (object["observed_samples"] as? NSNumber)?.int64Value ?? 0
-    let wallTime = object["wall_time"] as? String ?? ""
-    return (observed, wallTime)
+    let decoder = JSONDecoder()
+    decoder.keyDecodingStrategy = .convertFromSnakeCase
+    guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+      (1...4096).contains(size), let data = try? Data(contentsOf: url),
+      let probe = try? decoder.decode(CaptureProbe.self, from: data),
+      probe.sampleRate == 16_000, probe.observedSamples >= max(0, committedSamples),
+      ISO8601DateFormatter().date(from: probe.wallTime) != nil
+    else { return nil }
+    return probe
   }
 }

@@ -6,13 +6,14 @@ import Foundation
 enum SpeakerTextContract {
   static let capability = "speakerDiarizationV1"
   static let fileName = "speaker_diarization.json"
+  // These labels and the notice are part of the portable v1 projection.
   static let notice = "说话人按整段音频估计，不是逐字对齐；多人、重叠或归属不确定的段落不能确定每句话由谁说。"
 
   static func integer(_ map: [String: Any], _ key: String) throws -> Int64 {
     guard let n = map[key] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(),
       n.doubleValue.isFinite, n.doubleValue >= 0, n.doubleValue <= 9_007_199_254_740_991,
       n.doubleValue == Double(n.int64Value)
-    else { throw SessionImportError("说话人整数字段无效：\(key)") }
+    else { throw SessionImportError("Invalid speaker integer field: \(key).") }
     return n.int64Value
   }
 
@@ -26,18 +27,20 @@ enum SpeakerTextContract {
       let fingerprint = doc["sourceChunkFingerprint"] as? String,
       fingerprint.range(of: "^sha256:[0-9a-f]{64}$", options: .regularExpression) != nil,
       let segments = doc["segments"] as? [[String: Any]], segments.count <= 100_000
-    else { throw SessionImportError("说话人结果来源或版本无效。") }
+    else { throw SessionImportError("Speaker metadata has an invalid source or version.") }
     let algorithm = try integer(
       doc.merging(["algorithmVersion": doc["algorithmVersion"] ?? 1]) { _, b in b },
       "algorithmVersion")
-    guard (1...5).contains(algorithm) else { throw SessionImportError("说话人算法版本不受支持。") }
+    guard (1...5).contains(algorithm) else {
+      throw SessionImportError("Unsupported speaker algorithm version.", kind: .unsupported)
+    }
     for key in ["processingMs", "peakRssBytes", "windowCount"] { _ = try integer(doc, key) }
     guard let rtf = doc["realTimeFactor"] as? NSNumber,
       CFGetTypeID(rtf) != CFBooleanGetTypeID(), rtf.doubleValue.isFinite, rtf.doubleValue >= 0
-    else { throw SessionImportError("说话人性能元数据无效。") }
+    else { throw SessionImportError("Invalid speaker performance metadata.") }
     if let requested = doc["requestedSpeakerCount"], !(requested is NSNull) {
       guard try (1...12).contains(integer(doc, "requestedSpeakerCount")) else {
-        throw SessionImportError("说话人数设置无效。")
+        throw SessionImportError("Invalid requested speaker count.")
       }
     }
     for s in segments {
@@ -45,7 +48,7 @@ enum SpeakerTextContract {
         id.range(of: "^speaker_[1-9][0-9]*$", options: .regularExpression) != nil,
         try integer(s, "startSample") < integer(s, "endSample"),
         try integer(s, "endSample") <= samples
-      else { throw SessionImportError("说话人 sample 范围无效。") }
+      else { throw SessionImportError("Invalid speaker sample range.") }
     }
     var states = [[String: Any]]()
     if let edits = doc["labelEdits"] {
@@ -53,7 +56,7 @@ enum SpeakerTextContract {
         let current = edits["current"] as? [String: Any],
         let history = edits["history"] as? [[String: Any]], history.count <= 20,
         try integer(edits, "revision") >= history.count
-      else { throw SessionImportError("说话人修改历史无效。") }
+      else { throw SessionImportError("Invalid speaker edit history.") }
       states = [current] + history
     }
     for state in states { try validateLabels(state, segments: segments) }
@@ -63,7 +66,7 @@ enum SpeakerTextContract {
       let ids = Set(
         segments.map { merged[$0["speakerId"] as! String] ?? ($0["speakerId"] as! String) })
       guard try integer(doc, "speakerCount") == ids.count else {
-        throw SessionImportError("有效说话人数不一致。")
+        throw SessionImportError("Effective speaker count mismatch.")
       }
     }
   }
@@ -71,11 +74,11 @@ enum SpeakerTextContract {
   private static func validateLabels(_ state: [String: Any], segments: [[String: Any]]) throws {
     guard let names = state["names"] as? [String: String],
       let merged = state["mergedInto"] as? [String: String]
-    else { throw SessionImportError("说话人名称或合并结构无效。") }
+    else { throw SessionImportError("Invalid speaker labels or merge structure.") }
     let rawIDs = Set(segments.map { $0["speakerId"] as! String })
     for (a, b) in merged {
       guard rawIDs.contains(a), rawIDs.contains(b), a != b, merged[b] == nil else {
-        throw SessionImportError("说话人合并引用无效。")
+        throw SessionImportError("Invalid speaker merge reference.")
       }
     }
     let active = Set(rawIDs.map { merged[$0] ?? $0 })
@@ -86,10 +89,10 @@ enum SpeakerTextContract {
         !name.unicodeScalars.contains(where: {
           $0.value < 32 || $0.value == 127 || $0.value == 0x2028 || $0.value == 0x2029
         })
-      else { throw SessionImportError("说话人名称无效。") }
+      else { throw SessionImportError("Invalid speaker name.") }
     }
     guard Set(active.map { names[$0] ?? defaultName($0) }).count == active.count else {
-      throw SessionImportError("说话人显示名称重复。")
+      throw SessionImportError("Duplicate speaker display name.")
     }
     // Check every historical state too: undo must never reveal an invalid merge.
     var activeEnds: [String: [String: Int64]] = [:]
@@ -102,7 +105,7 @@ enum SpeakerTextContract {
       let end = (s["endSample"] as! NSNumber).int64Value
       var group = activeEnds[effective] ?? [:]
       guard !group.contains(where: { $0.key != raw && $0.value > start }) else {
-        throw SessionImportError("不能合并同时发言的说话人。")
+        throw SessionImportError("Overlapping speakers cannot be merged.")
       }
       group[raw] = max(group[raw] ?? 0, end)
       activeEnds[effective] = group
@@ -259,18 +262,18 @@ enum SpeakerTextContract {
     let file = directory.appendingPathComponent(fileName)
     guard FileManager.default.fileExists(atPath: file.path) else {
       if FileManager.default.fileExists(atPath: file.path + ".backup") {
-        throw SessionImportError("说话人修改正在保存或等待恢复，请重新打开记录后导出。")
+        throw SessionImportError("Speaker edits are pending recovery.", kind: .busy)
       }
       return nil
     }
     let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
     guard size <= StoredZIPReader.maximumMetadataBytes,
       let doc = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any]
-    else { throw SessionImportError("说话人结果文件损坏或过大。") }
+    else { throw SessionImportError("Speaker metadata is corrupt or too large.") }
     if doc["status"] as? String == "failed" { return nil }
     try validate(doc, sessionID: store.sessionID, samples: samples)
     guard try doc["sourceChunkFingerprint"] as? String == localFingerprint(store: store) else {
-      throw SessionImportError("说话人结果已过期，请重新分析后再导出。")
+      throw SessionImportError("Speaker metadata does not match the recording.")
     }
     return doc
   }

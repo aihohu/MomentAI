@@ -13,8 +13,202 @@ import 'package:momentai/core/ai/ai_request.dart';
 import 'package:momentai/core/ai/ai_session_engine.dart';
 import 'package:momentai/core/ai/ai_storage.dart';
 import 'package:momentai/product/ai_services.dart';
+import 'package:momentai/product/pages/session_ai_page.dart'
+    show AiChatModelOption, aiChatModelOptions;
 
 void main() {
+  test(
+    'pickers keep detached profiles and reject stale edits and removals',
+    () async {
+      final initial = AiServiceCredentials(_profile(), 'initial-fixture');
+      final store = _Catalog(_defaults(initial));
+      final services = AiServices(
+        credentials: store,
+        provider: _Provider(),
+        documentStore: (_) => _Document(),
+      );
+      final models = await services.readModels();
+      final revision = services.revision;
+      final choice = aiChatModelOptions(models).single;
+      expect(choice.service, same(initial.service));
+      expect(() => models.services.clear(), throwsUnsupportedError);
+      expect(models.resolve(AiRunKind.summary).modelProfileId, choice.model.id);
+      expect(
+        jsonEncode(choice.service.toMap()),
+        isNot(contains(initial.apiKey)),
+      );
+
+      final updated = await services.saveConnection(
+        AiServiceCredentials(initial.service, 'rotated-fixture'),
+        previous: initial,
+      );
+      expect(updated.services.single, same(initial.service));
+      expect(
+        (await services.readForEditing(choice.service)).apiKey,
+        'rotated-fixture',
+      );
+      await expectLater(
+        services.removeConnection(
+          choice.serviceId,
+          expected: choice.service,
+          expectedRevision: revision,
+        ),
+        throwsA(isA<AiFailure>()),
+      );
+
+      final replacement = AiServiceCredentials(
+        _profile(id: 'other'),
+        'other-fixture',
+      );
+      store.value = _defaults(replacement);
+      final current = await services.readModels();
+      expect(
+        AiChatModelOption.selected(current, AiRunKind.chat)?.serviceId,
+        'other',
+      );
+      expect(
+        AiChatModelOption.selected(
+          current,
+          AiRunKind.chat,
+          serviceId: choice.serviceId,
+          modelProfileId: choice.model.id,
+        ),
+        isNull,
+      );
+      await expectLater(
+        services.readForEditing(choice.service),
+        throwsA(isA<AiFailure>()),
+      );
+      store.value = _defaults(
+        AiServiceCredentials(
+          _profile(base: 'https://moved.example.test'),
+          'different-fixture',
+        ),
+      );
+      await expectLater(
+        services.readForEditing(choice.service),
+        throwsA(isA<AiFailure>()),
+      );
+      await expectLater(
+        services.removeConnection(choice.serviceId, expected: choice.service),
+        throwsA(isA<AiFailure>()),
+      );
+      expect(store.value.services.single.apiKey, 'different-fixture');
+    },
+  );
+
+  for (final change in [
+    'rotate',
+    'delete',
+    'redirect',
+    'clear default',
+    'pinned',
+  ]) {
+    test(
+      'revalidates credentials after saving the running request ($change)',
+      () async {
+        final profile = _profile();
+        final store = _Catalog(
+          _defaults(AiServiceCredentials(profile, 'initial-fixture')),
+        );
+        final documents = _Document();
+        final provider = _Provider();
+        final engine = AiServices(
+          credentials: store,
+          provider: provider,
+          documentStore: (_) => documents,
+          chatDocumentStore: documents,
+        ).createChatEngine();
+        addTearDown(engine.dispose);
+        await engine.ensureLoaded();
+        final pinned = change == 'pinned';
+        final id = await engine.createConversation(
+          serviceId: pinned ? profile.id : null,
+          modelProfileId: pinned ? profile.models.single.id : null,
+        );
+        await engine.saveDraft(id, 'pending');
+        final request = await engine.prepareChat(
+          conversationId: id,
+          question: 'pending',
+        );
+        expect(request.preview, isNot(contains('initial-fixture')));
+        expect(request.configuration.serviceId, profile.id);
+        expect(engine.catalog.services.single, same(profile));
+        documents.onSave = (doc) {
+          if (doc.runs.lastOrNull?.status != AiRunStatus.running) return;
+          store.value = switch (change) {
+            'rotate' => _defaults(
+              AiServiceCredentials(profile, 'rotated-fixture'),
+            ),
+            'delete' => AiCredentialCatalog.empty(),
+            'redirect' => _defaults(
+              AiServiceCredentials(
+                _profile(base: 'https://moved.example.test'),
+                'other-fixture',
+              ),
+            ),
+            _ => AiCredentialCatalog(services: store.value.services),
+          };
+        };
+        if (change == 'rotate' || pinned) {
+          await engine.run(request, consent: true);
+          expect(provider.calls, 1);
+          expect(
+            provider.receivedKey,
+            pinned ? 'initial-fixture' : 'rotated-fixture',
+          );
+        } else {
+          await expectLater(
+            engine.run(request, consent: true),
+            throwsA(isA<AiFailure>()),
+          );
+          expect(provider.calls, 0);
+          expect(documents.value!.runs, isEmpty);
+          expect(documents.value!.conversations.single.draft, 'pending');
+        }
+        expect(
+          jsonEncode(documents.value!.toMap()),
+          isNot(contains('-fixture')),
+        );
+      },
+    );
+  }
+
+  for (final editing in [false, true]) {
+    test(
+      'same connection can be retried after interrupted readback (edit: $editing)',
+      () async {
+        final before = AiServiceCredentials(_profile(), 'old-fixture');
+        final next = AiServiceCredentials(
+          _profile(name: 'New name'),
+          'new-fixture',
+        );
+        final store = _Catalog(
+          editing ? _defaults(before) : AiCredentialCatalog.empty(),
+        );
+        final services = AiServices(
+          credentials: store,
+          provider: _Provider(),
+          documentStore: (_) => _Document(),
+        );
+        store.failAfterWrite = true;
+        Future<AiModelCatalog> submit() =>
+            services.saveConnection(next, previous: editing ? before : null);
+        await expectLater(submit(), throwsA(isA<AiFailure>()));
+        expect(store.value.services.single.apiKey, next.apiKey);
+        final saved = await submit();
+        expect(saved.services.single.name, next.service.name);
+        expect(saved.defaultChatModelId, editing ? 's-model' : isNull);
+        final different = AiServiceCredentials(next.service, 'other-fixture');
+        await expectLater(
+          services.saveConnection(different, previous: editing ? before : null),
+          throwsA(isA<AiFailure>()),
+        );
+        expect(store.value.services.single.apiKey, next.apiKey);
+      },
+    );
+  }
+
   group('deleting a migrated connection', () {
     const legacy = SecureAiCredentialStore.legacyStorageKey;
     const current = SecureAiCredentialStore.storageKey;
@@ -637,6 +831,7 @@ class _Catalog implements AiCredentialStore {
   _Catalog(this.value);
   AiCredentialCatalog value;
   int reads = 0;
+  bool failAfterWrite = false;
   @override
   Future<AiCredentialCatalog> read() async {
     reads++;
@@ -646,6 +841,10 @@ class _Catalog implements AiCredentialStore {
   @override
   Future<void> save(AiCredentialCatalog v) async {
     value = v;
+    if (failAfterWrite) {
+      failAfterWrite = false;
+      throw AiFailure('readback');
+    }
   }
 
   @override
@@ -668,6 +867,7 @@ class _Document implements AiDocumentStore {
 
 class _Provider implements AiProvider {
   int calls = 0;
+  String? receivedKey;
   @override
   Stream<AiStreamEvent> generate(
     AiCredentials credentials,
@@ -675,6 +875,7 @@ class _Provider implements AiProvider {
     AiCancellation cancellation,
   ) async* {
     calls++;
+    receivedKey = credentials.apiKey;
     yield const AiStreamEvent(text: 'OK', finished: true);
   }
 }

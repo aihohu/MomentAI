@@ -27,7 +27,7 @@ class _DetailWorkspace {
 
 class AiServices {
   AiServices({
-    required this.credentials,
+    required this._credentials,
     required AiProvider provider,
     required this.documentStore,
     this.chatDocumentStore,
@@ -43,7 +43,7 @@ class AiServices {
     documentStore: FileAiDocumentStore.new,
     speechSettings: speechSettings,
   );
-  final AiCredentialStore credentials;
+  final AiCredentialStore _credentials;
   final AiProvider provider;
   final AiDocumentStore Function(String directory) documentStore;
   final AiDocumentStore? chatDocumentStore;
@@ -53,6 +53,7 @@ class AiServices {
   final AiModelDiscovery _discovery;
   final _generation = ValueNotifier<int>(0);
   Listenable get changes => _generation;
+  int get revision => _generation.value;
 
   final _details = <String, _DetailWorkspace>{};
 
@@ -60,14 +61,7 @@ class AiServices {
   AiSessionEngine acquireDetailEngine(String sessionId, AiDocumentStore store) {
     final entry = _details.putIfAbsent(
       sessionId,
-      () => _DetailWorkspace(
-        AiSessionEngine(
-          sessionId: sessionId,
-          provider: provider,
-          credentialStore: credentials,
-          documentStore: store,
-        ),
-      ),
+      () => _DetailWorkspace(createDetailEngine(sessionId, store)),
     );
     entry.viewers++;
     return entry.engine;
@@ -159,9 +153,33 @@ class AiServices {
     cancellation: cancellation,
   );
 
+  Future<AiModelCatalog> readModels() => _credentials.readModels();
+
+  /// Re-read just the selected connection at the editor boundary.
+  Future<AiServiceCredentials> readForEditing(AiServiceProfile expected) async {
+    final current = (await _credentials.read()).services
+        .where((entry) => entry.service.id == expected.id)
+        .firstOrNull;
+    if (current == null || !_sameProfile(expected, current.service)) {
+      throw AiFailure(l10n.aiConnectionChanged);
+    }
+    return current;
+  }
+
+  bool _sameProfile(AiServiceProfile a, AiServiceProfile b) =>
+      jsonEncode(a.toMap()) == jsonEncode(b.toMap());
+
+  AiSessionEngine createDetailEngine(String sessionId, AiDocumentStore store) =>
+      AiSessionEngine(
+        sessionId: sessionId,
+        provider: provider,
+        credentialStore: _credentials,
+        documentStore: store,
+      );
+
   AiSessionEngine createChatEngine() => AiSessionEngine.chat(
     provider: provider,
-    credentialStore: credentials,
+    credentialStore: _credentials,
     documentStore: openChatDocumentStore(),
   );
 
@@ -208,15 +226,15 @@ class AiServices {
     return AiServiceCredentials(profile, key);
   }
 
-  Future<AiCredentialCatalog> _edit(
+  Future<AiModelCatalog> _edit(
     AiCredentialCatalog Function(AiCredentialCatalog) apply, {
     String? removedId,
   }) {
-    return updateAiCatalog(credentials, apply, removedId: removedId).then((
+    return updateAiCatalog(_credentials, apply, removedId: removedId).then((
       catalog,
     ) {
       _generation.value++;
-      return catalog;
+      return catalog.models;
     });
   }
 
@@ -259,18 +277,24 @@ class AiServices {
     );
   }
 
-  Future<AiCredentialCatalog> saveConnection(
+  Future<AiModelCatalog> saveConnection(
     AiServiceCredentials entry, {
     AiServiceCredentials? previous,
   }) => _edit((catalog) {
     final list = catalog.services.toList();
     final index = list.indexWhere((s) => s.service.id == entry.service.id);
+    // A write may have succeeded before secure storage failed to read it
+    // back. Repeating exactly that edit is safe, even with an older snapshot.
+    if (index >= 0 &&
+        entry.apiKey == list[index].apiKey &&
+        _sameProfile(entry.service, list[index].service)) {
+      return catalog;
+    }
     if (index < 0 && previous != null ||
         index >= 0 &&
             (previous == null ||
                 previous.apiKey != list[index].apiKey ||
-                jsonEncode(previous.service.toMap()) !=
-                    jsonEncode(list[index].service.toMap()))) {
+                !_sameProfile(previous.service, list[index].service))) {
       throw AiFailure(l10n.aiConnectionChanged);
     }
     if (index < 0) {
@@ -281,16 +305,19 @@ class AiServices {
     return _replaceServices(catalog, list);
   });
 
-  Future<AiCredentialCatalog> removeConnection(
+  Future<AiModelCatalog> removeConnection(
     String id, {
+    AiServiceProfile? expected,
+    int? expectedRevision,
     AiServiceCredentials? previous,
   }) => _edit((catalog) {
     final saved = catalog.services.where((s) => s.service.id == id).firstOrNull;
     if (saved == null ||
+        expectedRevision != null && expectedRevision != revision ||
+        expected != null && !_sameProfile(expected, saved.service) ||
         previous != null &&
             (previous.apiKey != saved.apiKey ||
-                jsonEncode(previous.service.toMap()) !=
-                    jsonEncode(saved.service.toMap()))) {
+                !_sameProfile(previous.service, saved.service))) {
       throw AiFailure(l10n.aiConnectionChanged);
     }
     return _replaceServices(
@@ -299,15 +326,17 @@ class AiServices {
     );
   }, removedId: id);
 
-  Future<AiCredentialCatalog> setDefault(
+  Future<AiModelCatalog> setDefault(
     AiRunKind kind, {
     String? serviceId,
     String? modelProfileId,
   }) => _edit((catalog) {
     if (serviceId != null || modelProfileId != null) {
-      final config = catalog
-          .resolve(kind, serviceId: serviceId, modelProfileId: modelProfileId)
-          .configuration;
+      final config = catalog.models.resolve(
+        kind,
+        serviceId: serviceId,
+        modelProfileId: modelProfileId,
+      );
       if (serviceId == null || modelProfileId == null) {
         throw AiFailure(l10n.chatChooseAvailableModel);
       }

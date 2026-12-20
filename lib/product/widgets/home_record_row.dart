@@ -214,7 +214,9 @@ class _HomeRecordRowState extends State<HomeRecordRow>
     final gaps = [
       if (s.hasTranscriptionGaps)
         (Icons.subtitles_off_outlined, l10n.homeRealtimeTextGap),
-      if (s.hasConfirmedGaps || s.status == SessionStatus.completedWithGaps)
+      if (s.recoveryGapUnconfirmed)
+        (Icons.history_rounded, l10n.recoveryInterrupted)
+      else if (s.showAudioGapWarning)
         (Icons.volume_off_outlined, l10n.homeOriginalAudioGap),
     ];
     final counts = [

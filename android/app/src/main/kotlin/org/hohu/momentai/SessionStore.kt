@@ -289,9 +289,22 @@ class SessionStore(val directory: File, schema: String? = null, title: String = 
         )
     }
 
-    /** Include local import provenance for display without adding it to portable exports. */
+    /** Recovery evidence and import provenance apply to local display only. */
     fun productSummary(): Map<String, Any?> {
-        val facts = summary()
+        var facts = summary()
+        // Recovery closes every interrupted session with gaps. Match SessionRecovery.result
+        // only for this record's verified boundary. A checkpoint allowance alone is not loss.
+        if (facts["state"] == "completed_with_gaps" &&
+            number(
+                """SELECT COUNT(*) FROM recovery_report
+                    WHERE session_id=? AND last_committed_sample=?
+                    AND corrupt_chunks=0 AND discarded_samples=0
+                    AND observed_samples BETWEEN 0 AND last_committed_sample""",
+                arrayOf(id, facts["durationSamples"].toString())
+            ) == 1L
+        ) {
+            facts = facts + ("recoveryGapUnconfirmed" to true)
+        }
         val file = File(directory, "import_provenance.json")
         if (!file.isFile || file.length() !in 1L..65_535L) return facts
         val sourceId = try {

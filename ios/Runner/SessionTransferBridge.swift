@@ -3,6 +3,40 @@ import Foundation
 import UIKit
 import UniformTypeIdentifiers
 
+extension SessionTransferFailure {
+  var channelError: FlutterError {
+    FlutterError(code: rawValue, message: nil, details: nil)
+  }
+
+  static func channelError(for error: Error) -> FlutterError {
+    if let audio = error as? AudioFileImport.Failure {
+      return FlutterError(code: audio.rawValue, message: nil, details: nil)
+    }
+    return classify(error).channelError
+  }
+
+  private static func classify(_ error: Error) -> SessionTransferFailure {
+    switch error {
+    case let failure as SessionTransferFailure: return failure
+    case let failure as SessionImportError: return failure.kind
+    case SessionExportError.invalidState("recording"), SessionExportError.invalidState("paused"),
+      ProductSessionRepositoryError.sessionActive:
+      return .recording
+    case ProductSessionRepositoryError.sessionBusy: return .busy
+    case SessionExportError.invalidAsset, SessionExportError.invalidChunk,
+      CocoaError.fileReadCorruptFile, CocoaError.propertyListReadCorrupt:
+      return .invalid
+    case ProductSessionRepositoryError.sessionNotFound, CocoaError.fileNoSuchFile,
+      CocoaError.fileReadNoSuchFile, CocoaError.fileReadNoPermission,
+      CocoaError.fileWriteNoPermission:
+      return .unavailable
+    case CocoaError.fileWriteOutOfSpace, POSIXError.ENOSPC: return .space
+    case CocoaError.userCancelled, URLError.cancelled: return .cancelled
+    default: return .failed
+    }
+  }
+}
+
 final class SessionTransferBridge: NSObject, UIDocumentPickerDelegate {
   private let runtime: RecordingRuntime
   private let queue = DispatchQueue(
@@ -32,10 +66,7 @@ final class SessionTransferBridge: NSObject, UIDocumentPickerDelegate {
       return
     }
     guard !busy else {
-      result(
-        error(
-          SessionImportError(
-            NativeStrings.text("native_a_share_or_import_is_already_in_progress_50"))))
+      result(SessionTransferFailure.busy.channelError)
       return
     }
     if call.method == "cancelImport" {
@@ -50,11 +81,7 @@ final class SessionTransferBridge: NSObject, UIDocumentPickerDelegate {
       return
     }
     guard runtime.activeDirectoryPath() == nil else {
-      result(
-        error(
-          SessionImportError(
-            NativeStrings.text(
-              "native_finish_the_current_recording_safely_before_sharing_or_importing_51"))))
+      result(SessionTransferFailure.recording.channelError)
       return
     }
     if call.method == "pickImport" || call.method == "pickAudioImport" {
@@ -64,14 +91,12 @@ final class SessionTransferBridge: NSObject, UIDocumentPickerDelegate {
           if audio == nil { audio = AudioFileImport(root: try runtime.sessionRootURL()) }
           audio?.begin()
         } catch {
-          result(self.error(error))
+          result(SessionTransferFailure.channelError(for: error))
           return
         }
       }
       guard let presenter = topPresenter() else {
-        result(
-          error(SessionImportError(NativeStrings.text("native_could_not_open_the_file_picker_191")))
-        )
+        result(SessionTransferFailure.unavailable.channelError)
         return
       }
       busy = true
@@ -95,7 +120,7 @@ final class SessionTransferBridge: NSObject, UIDocumentPickerDelegate {
       call.method)
     {
       guard let audio else {
-        result(error(AudioFileImport.Failure.audioExpired))
+        result(SessionTransferFailure.channelError(for: AudioFileImport.Failure.audioExpired))
         return
       }
       if call.method == "commitAudioImport" { audio.begin() }
@@ -120,7 +145,7 @@ final class SessionTransferBridge: NSObject, UIDocumentPickerDelegate {
           self.busy = false
           switch outcome {
           case .success(let value): result(value)
-          case .failure(let failure): result(self.error(failure))
+          case .failure(let failure): result(SessionTransferFailure.channelError(for: failure))
           }
         }
       }
@@ -137,7 +162,7 @@ final class SessionTransferBridge: NSObject, UIDocumentPickerDelegate {
         } catch {
           DispatchQueue.main.async {
             self.busy = false
-            result(self.error(error))
+            result(SessionTransferFailure.channelError(for: error))
           }
         }
       }
@@ -152,8 +177,7 @@ final class SessionTransferBridge: NSObject, UIDocumentPickerDelegate {
       do {
         if call.method == "commitImport" {
           guard let token = args["token"] as? String, let importer = self.importer else {
-            throw SessionImportError(
-              NativeStrings.text("native_no_import_is_awaiting_confirmation_192"))
+            throw SessionTransferFailure.expired
           }
           let value = try importer.commit(token: token, asCopy: args["asCopy"] as? Bool ?? false)
           DispatchQueue.main.async {
@@ -162,8 +186,7 @@ final class SessionTransferBridge: NSObject, UIDocumentPickerDelegate {
           }
         } else {
           guard let id = args["sessionId"] as? String else {
-            throw SessionImportError(
-              NativeStrings.text("native_share_parameters_are_incomplete_193"))
+            throw SessionTransferFailure.failed
           }
           let repository = ProductSessionRepository(
             rootURLProvider: { try self.runtime.sessionRootURL() },
@@ -180,8 +203,7 @@ final class SessionTransferBridge: NSObject, UIDocumentPickerDelegate {
             return
           }
           guard let format = args["format"] as? String else {
-            throw SessionImportError(
-              NativeStrings.text("native_share_parameters_are_incomplete_193"))
+            throw SessionTransferFailure.failed
           }
           let path = try SessionExporter().exportShare(
             directoryPath: summary["directory"] as! String, format: format,
@@ -191,7 +213,7 @@ final class SessionTransferBridge: NSObject, UIDocumentPickerDelegate {
       } catch {
         DispatchQueue.main.async {
           self.busy = false
-          result(self.error(error))
+          result(SessionTransferFailure.channelError(for: error))
         }
       }
     }
@@ -230,10 +252,7 @@ final class SessionTransferBridge: NSObject, UIDocumentPickerDelegate {
           }
         }
         if let coordinationError { throw coordinationError }
-        guard let outcome else {
-          throw SessionImportError(
-            NativeStrings.text("native_the_file_provider_returned_no_readable_content_194"))
-        }
+        guard let outcome else { throw SessionTransferFailure.unavailable }
         let preview = try outcome.get()
         DispatchQueue.main.async {
           self.busy = false
@@ -242,7 +261,7 @@ final class SessionTransferBridge: NSObject, UIDocumentPickerDelegate {
       } catch {
         DispatchQueue.main.async {
           self.busy = false
-          result(self.error(error))
+          result(SessionTransferFailure.channelError(for: error))
         }
       }
     }
@@ -253,8 +272,7 @@ final class SessionTransferBridge: NSObject, UIDocumentPickerDelegate {
     guard let presenter = topPresenter() else {
       busy = false
       try? FileManager.default.removeItem(at: temporary)
-      result(
-        error(SessionImportError(NativeStrings.text("native_could_not_open_system_sharing_195"))))
+      result(SessionTransferFailure.unavailable.channelError)
       return
     }
     // Text is a TXT attachment, not an NSString rejected by some share extensions.
@@ -270,7 +288,7 @@ final class SessionTransferBridge: NSObject, UIDocumentPickerDelegate {
     share.completionWithItemsHandler = { _, _, _, error in
       try? FileManager.default.removeItem(at: temporary)
       self.busy = false
-      if let error { result(self.error(error)) } else { result(nil) }
+      if let error { result(SessionTransferFailure.channelError(for: error)) } else { result(nil) }
     }
     presenter.present(share, animated: true)
   }
@@ -280,11 +298,6 @@ final class SessionTransferBridge: NSObject, UIDocumentPickerDelegate {
       .flatMap(\.windows).first(where: { $0.isKeyWindow })?.rootViewController
     while let presented = controller?.presentedViewController { controller = presented }
     return controller
-  }
-  private func error(_ error: Error) -> FlutterError {
-    FlutterError(
-      code: (error as? AudioFileImport.Failure)?.rawValue ?? "SessionTransferError",
-      message: error.localizedDescription, details: nil)
   }
 }
 

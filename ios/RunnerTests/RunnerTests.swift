@@ -106,7 +106,9 @@ final class RunnerTests: XCTestCase {
       XCTAssertThrowsError(try exporter.exportShare(directoryPath: dir.path, format: "original"))
       try metadata.write(to: marker)
       try Data([1, 2, 3]).write(to: original)
-      XCTAssertThrowsError(try exporter.exportShare(directoryPath: dir.path, format: "original"))
+      XCTAssertThrowsError(try exporter.exportShare(directoryPath: dir.path, format: "original")) {
+        self.assertTransferFailure($0, "transfer_unavailable")
+      }
       try originalBytes.write(to: original)
       importer.begin()
       let duplicate = try importer.prepare(file)
@@ -205,27 +207,108 @@ final class RunnerTests: XCTestCase {
     XCTAssertNil((ordinary["payload"] as? [String: Any])?["recordingOnly"])
   }
 
+  private func interruptedRecording(_ name: String) throws -> URL {
+    let url = rootURL.appendingPathComponent("session_test_\(name)", isDirectory: true)
+    let store = try SessionStore(directoryURL: url, create: true, title: "Interrupted")
+    try store.updateStatus("recording")
+    for i in 0..<3 {
+      let path = "audio/chunk_\(i).pcm"
+      let bytes = Data(repeating: UInt8(i + 1), count: 32_000)
+      try bytes.write(to: url.appendingPathComponent(path))
+      try store.commitChunk(
+        index: i, relativePath: path, sampleCount: 16_000, byteCount: 32_000,
+        sha256: SessionStore.sha256(bytes), lastCommittedSample: Int64(i + 1) * 16_000)
+    }
+    try writeProbe(observedSamples: 48_000, to: url)
+    return url
+  }
+
+  private func assertRecoveryCanRetry(_ url: URL) throws {
+    let store = try SessionStore(directoryURL: url, create: false)
+    XCTAssertNil(try store.recoveryReport())
+    let snapshot = try store.snapshot()
+    XCTAssertEqual(snapshot["state"] as? String, "recording")
+    XCTAssertEqual(snapshot["lastCommittedSample"] as? Int64, 48_000)
+    XCTAssertEqual(snapshot["recoveryCount"] as? Int64, 0)
+    XCTAssertEqual(RecoveryCoordinator().scan(rootURL: rootURL).count, 1)
+    for row in try store.chunks().values {
+      let data = try Data(contentsOf: url.appendingPathComponent(row.path))
+      XCTAssertEqual(SessionStore.sha256(data), row.sha256)
+    }
+
+    for _ in 0..<2 {
+      let result = try RecoveryCoordinator().recover(directoryPath: url.path)
+      XCTAssertEqual(result["lastCommittedSample"] as? Int64, 48_000)
+      XCTAssertEqual(result["recoveryCount"] as? Int64, 1)
+      XCTAssertEqual(result["corruptChunks"] as? Int, 0)
+    }
+    let reopened = try SessionStore(directoryURL: url, create: false)
+    XCTAssertEqual(try CommittedAudioManifest(store: reopened).durationSamples, 48_000)
+    let export = try SessionExporter().export(directoryPath: url.path)
+    XCTAssertEqual(export["audioSamples"] as? Int64, 48_000)
+    let archive = URL(fileURLWithPath: try XCTUnwrap(export["archivePath"] as? String))
+    XCTAssertEqual(try transferFiles(archive)["audio/session.wav"]?.count, 96_044)
+  }
+
+  func testRecoveryRetriesUnreadableChunkWithoutMovingFiles() throws {
+    let url = try interruptedRecording("permission")
+    let part = url.appendingPathComponent("audio/chunk_3.pcm.part")
+    try Data(repeating: 4, count: 320).write(to: part)
+    let chunk = url.appendingPathComponent("audio/chunk_1.pcm")
+    let manager = FileManager.default
+    let permissions = try XCTUnwrap(manager.attributesOfItem(atPath: chunk.path)[.posixPermissions])
+    do {
+      try manager.setAttributes([.posixPermissions: 0], ofItemAtPath: chunk.path)
+      defer {
+        try? manager.setAttributes([.posixPermissions: permissions], ofItemAtPath: chunk.path)
+      }
+      XCTAssertThrowsError(try Data(contentsOf: chunk)) {
+        XCTAssertEqual(($0 as NSError).code, NSFileReadNoPermissionError)
+      }
+      XCTAssertThrowsError(try RecoveryCoordinator().recover(directoryPath: url.path))
+      XCTAssertTrue(fileManagerExists(part))
+    }
+    try assertRecoveryCanRetry(url)
+    XCTAssertTrue(fileManagerExists(part.appendingPathExtension("quarantine")))
+  }
+
+  func testRecoveryRejectsSQLiteFailureAfterFirstChunk() throws {
+    let url = try interruptedRecording("sqlite")
+    let store = try SessionStore(directoryURL: url, create: false)
+    var connection: OpaquePointer?
+    XCTAssertEqual(sqlite3_open(store.databaseURL.path, &connection), SQLITE_OK)
+    let database = try XCTUnwrap(connection)
+    defer { sqlite3_close(database) }
+    // Trigger an integer overflow on the second sqlite3_step, after one valid row.
+    let fault = """
+      ALTER TABLE chunks RENAME TO original_chunks;
+      CREATE VIEW chunks AS
+        SELECT chunk_index, path, sample_count, byte_count,
+               CASE WHEN chunk_index = 1 THEN abs(-9223372036854775808) ELSE sha256 END AS sha256
+        FROM original_chunks;
+      """
+    XCTAssertEqual(sqlite3_exec(database, fault, nil, nil, nil), SQLITE_OK)
+    XCTAssertThrowsError(try store.chunks())
+    XCTAssertThrowsError(try RecoveryCoordinator().recover(directoryPath: url.path))
+    let restore = "DROP VIEW chunks; ALTER TABLE original_chunks RENAME TO chunks;"
+    XCTAssertEqual(sqlite3_exec(database, restore, nil, nil, nil), SQLITE_OK)
+    try assertRecoveryCanRetry(url)
+  }
+
   func testRecoveryRestrictsPlaybackAndExportToVerifiedAudio() throws {
     for fault in ["missing", "truncated", "modified", "first"] {
-      let url = rootURL.appendingPathComponent("session_test_\(fault)", isDirectory: true)
-      let store = try SessionStore(directoryURL: url, create: true, title: "Interrupted")
-      try store.updateStatus("recording")
-      for i in 0..<3 {
-        let path = "audio/chunk_\(i).pcm"
-        let bytes = Data(repeating: 1, count: 32000)
-        try bytes.write(to: url.appendingPathComponent(path))
-        try store.commitChunk(
-          index: i, relativePath: path, sampleCount: 16000, byteCount: 32000,
-          sha256: SessionStore.sha256(bytes), lastCommittedSample: Int64(i + 1) * 16000)
-      }
+      let url = try interruptedRecording(fault)
       let bad = url.appendingPathComponent("audio/chunk_\(fault == "first" ? 0 : 1).pcm")
       if fault == "missing" {
         try FileManager.default.removeItem(at: bad)
       } else {
-        try Data(repeating: 2, count: fault == "truncated" ? 4 : 32000).write(to: bad)
+        try Data(repeating: 9, count: fault == "truncated" ? 4 : 32_000).write(to: bad)
       }
       let result = try RecoveryCoordinator().recover(directoryPath: url.path)
       XCTAssertEqual(result["state"] as? String, "completed_with_gaps")
+      XCTAssertEqual(result["rpoKnown"] as? Bool, true)
+      XCTAssertEqual(result["rpoHasGap"] as? Bool, true)
+      XCTAssertEqual(result["rpoPass"] as? Bool, false)
       let reopened = try SessionStore(directoryURL: url, create: false)
       XCTAssertEqual(try reopened.chunks().count, 3)
       XCTAssertTrue(
@@ -241,6 +324,12 @@ final class RunnerTests: XCTestCase {
         let wav = try SessionExporter().exportShare(directoryPath: url.path, format: "audio")
         XCTAssertEqual(try Data(contentsOf: wav).count, 32044)
       }
+      // Making every file valid again must not rewrite a previously sealed recovery.
+      try Data(repeating: fault == "first" ? 1 : 2, count: 32_000).write(to: bad)
+      let retry = try RecoveryCoordinator().recover(directoryPath: url.path)
+      XCTAssertEqual(retry["lastCommittedSample"] as? Int64, fault == "first" ? 0 : 16_000)
+      XCTAssertEqual(retry["recoveryCount"] as? Int64, 1)
+      XCTAssertEqual(try reopened.readableChunks().count, fault == "first" ? 0 : 1)
     }
   }
 
@@ -289,9 +378,15 @@ final class RunnerTests: XCTestCase {
     let first = try coordinator.recover(directoryPath: sessionURL.path)
     XCTAssertEqual(first["state"] as? String, "completed_with_gaps")
     XCTAssertEqual((first["rpoMs"] as? NSNumber)?.intValue, 500)
+    XCTAssertEqual(first["rpoKnown"] as? Bool, true)
+    XCTAssertEqual(first["rpoHasGap"] as? Bool, true)
     XCTAssertEqual(first["rpoPass"] as? Bool, true)
 
+    try FileManager.default.removeItem(
+      at: sessionURL.appendingPathComponent("capture_highwater.probe.json"))
     let second = try coordinator.recover(directoryPath: sessionURL.path)
+    XCTAssertEqual(second["rpoKnown"] as? Bool, true)
+    XCTAssertEqual(second["rpoPass"] as? Bool, true)
     XCTAssertEqual(second["state"] as? String, "completed_with_gaps")
     XCTAssertEqual((second["lastCommittedSample"] as? NSNumber)?.int64Value, 16_000)
     XCTAssertEqual((second["rpoMs"] as? NSNumber)?.intValue, 500)
@@ -300,6 +395,81 @@ final class RunnerTests: XCTestCase {
     XCTAssertEqual(first["discardedSamples"] as? Int64, second["discardedSamples"] as? Int64)
     let snapshot = try SessionStore(directoryURL: sessionURL, create: false).snapshot()
     XCTAssertEqual((snapshot["recoveryCount"] as? NSNumber)?.intValue, 1)
+  }
+
+  func testRecoveryUnknownProbeSurvivesReopeningAndLateEvidence() throws {
+    let invalid: [String?] = [
+      nil, "{", "{}", "false", "-1", "47999", "48000.5", "\"48000\"", "1e99",
+    ]
+    for (index, sample) in invalid.enumerated() {
+      let url = try interruptedRecording("unknown_\(index)")
+      let probe = url.appendingPathComponent("capture_highwater.probe.json")
+      if let sample {
+        let json = """
+          {"observed_samples":\(sample),"sample_rate":16000,"wall_time":"2026-08-12T00:00:00Z"}
+          """
+        try Data(json.utf8).write(to: probe)
+      } else {
+        try FileManager.default.removeItem(at: probe)
+      }
+      let preview = try XCTUnwrap(RecoveryCoordinator().scan(rootURL: rootURL).first)
+      let first = try RecoveryCoordinator().recover(directoryPath: url.path)
+      try writeProbe(observedSamples: 48_000, to: url)
+      let reopened = try RecoveryCoordinator().recover(directoryPath: url.path)
+      for result in [preview, first, reopened] {
+        XCTAssertEqual(result["rpoKnown"] as? Bool, false)
+        XCTAssertEqual(result["rpoHasGap"] as? Bool, false)
+        XCTAssertEqual(result["rpoPass"] as? Bool, false)
+      }
+      XCTAssertEqual(reopened["state"] as? String, "completed")
+      XCTAssertEqual(reopened["lastCommittedSample"] as? Int64, 48_000)
+    }
+  }
+
+  func testRecoveryLegacyEvidencePreservesConfirmedDamageWithoutAssumingPass() throws {
+    let url = try interruptedRecording("legacy")
+    try FileManager.default.removeItem(at: url.appendingPathComponent("audio/chunk_1.pcm"))
+    try FileManager.default.removeItem(
+      at: url.appendingPathComponent("capture_highwater.probe.json"))
+    let result = try RecoveryCoordinator().recover(directoryPath: url.path)
+    XCTAssertEqual(result["rpoKnown"] as? Bool, false)
+    XCTAssertEqual(result["rpoHasGap"] as? Bool, true)
+    XCTAssertEqual(result["rpoMs"] as? Int64, 2_000)
+    XCTAssertEqual(result["rpoPass"] as? Bool, false)
+
+    // v0.1.0 and v0.2.0 recovery events did not include rpoKnown.
+    var connection: OpaquePointer?
+    XCTAssertEqual(
+      sqlite3_open(url.appendingPathComponent("session.sqlite").path, &connection), SQLITE_OK)
+    let database = try XCTUnwrap(connection)
+    defer { sqlite3_close(database) }
+    let legacy = """
+      UPDATE events SET payload_json='{"rpoMs":2000,"corruptChunks":2}'
+      WHERE type='session_recovered';
+      """
+    XCTAssertEqual(sqlite3_exec(database, legacy, nil, nil, nil), SQLITE_OK)
+    try writeProbe(observedSamples: 48_000, to: url)
+    let retry = try RecoveryCoordinator().recover(directoryPath: url.path)
+    XCTAssertEqual(retry["rpoKnown"] as? Bool, false)
+    XCTAssertEqual(retry["rpoHasGap"] as? Bool, true)
+    XCTAssertEqual(retry["rpoPass"] as? Bool, false)
+    XCTAssertEqual(retry["lastCommittedSample"] as? Int64, 16_000)
+    XCTAssertEqual(retry["recoveryCount"] as? Int64, 1)
+  }
+
+  func testRecoveryKnownProbeUsesExactTwoSecondBoundary() throws {
+    for delta: Int64 in [0, 32_000, 32_001] {
+      let url = try interruptedRecording("boundary_\(delta)")
+      try writeProbe(observedSamples: 48_000 + delta, to: url)
+      let preview = try XCTUnwrap(RecoveryCoordinator().scan(rootURL: rootURL).first)
+      let result = try RecoveryCoordinator().recover(directoryPath: url.path)
+      for snapshot in [preview, result] {
+        XCTAssertEqual(snapshot["rpoKnown"] as? Bool, true)
+        XCTAssertEqual(snapshot["rpoHasGap"] as? Bool, delta > 0)
+        XCTAssertEqual(snapshot["rpoPass"] as? Bool, delta <= 32_000)
+        XCTAssertEqual(snapshot["rpoMs"] as? Int64, (delta + 15) / 16)
+      }
+    }
   }
 
   func testUserPauseFactsKeepOneSampleAnchorAndResumeAtomically() throws {
@@ -485,6 +655,150 @@ final class RunnerTests: XCTestCase {
     XCTAssertThrowsError(try importer.commit(token: preview["token"] as! String, asCopy: false))
   }
 
+  private func assertTransferFailure(
+    _ error: Error, _ expectedCode: String, file: StaticString = #filePath, line: UInt = #line
+  ) {
+    let channelError = SessionTransferFailure.channelError(for: error)
+    XCTAssertEqual(channelError.code, expectedCode, file: file, line: line)
+    XCTAssertNil(channelError.message, file: file, line: line)
+    XCTAssertNil(channelError.details, file: file, line: line)
+  }
+
+  func testTransferChannelSendsOnlyStableCodes() {
+    let note = "A test provider failed to open fixture.momentai"
+    assertTransferFailure(
+      NSError(domain: "test.provider", code: 7, userInfo: [NSLocalizedDescriptionKey: note]),
+      "transfer_failed")
+    assertTransferFailure(SessionExportError.invalidArchive(note), "transfer_failed")
+    assertTransferFailure(SessionExportError.invalidChunk(note), "transfer_invalid")
+    assertTransferFailure(SessionExportError.invalidState("recording"), "recording_active")
+    assertTransferFailure(SessionTransferFailure.busy, "transfer_busy")
+    assertTransferFailure(SessionTransferFailure.tooLarge, "transfer_too_large")
+    assertTransferFailure(CocoaError(.fileReadNoPermission), "transfer_unavailable")
+    assertTransferFailure(CocoaError(.fileWriteOutOfSpace), "transfer_space")
+    assertTransferFailure(CocoaError(.userCancelled), "transfer_cancelled")
+    assertTransferFailure(AudioFileImport.Failure.audioCancelled, "audioCancelled")
+    assertTransferFailure(AudioFileImport.Failure.audioExpired, "audioExpired")
+    assertTransferFailure(AudioFileImport.Failure.audioSpace, "audioSpace")
+  }
+
+  func testPortableArchiveLimitsIncludeBothUTF8PathsAndAllHeaders() throws {
+    typealias Profile = StoredZIPReader
+    let base = Profile.requiredPaths.map { ($0, Int64(0)) }
+    func replacing(_ path: String, _ bytes: Int64) -> [(String, Int64)] {
+      base.map { ($0.0, $0.0 == path ? bytes : $0.1) }
+    }
+    let fixedBytes = try Profile.archiveByteCount(base)
+    let wavLimit = 2_147_483_648 - fixedBytes
+    for (path, limit) in [
+      ("audio/session.wav", wavLimit), ("manifest.json", 2_097_152),
+      ("session.json", 20_971_520),
+    ] {
+      for size in [limit - 1, limit] {
+        XCTAssertEqual(try Profile.archiveByteCount(replacing(path, size)), fixedBytes + size)
+      }
+      XCTAssertThrowsError(try Profile.archiveByteCount(replacing(path, limit + 1))) {
+        self.assertTransferFailure($0, "transfer_too_large")
+      }
+    }
+    for length in [239, 240, 241] {
+      let path = "images/图" + String(repeating: "a", count: length - 14) + ".jpg"
+      XCTAssertEqual(path.utf8.count, length)
+      let files = base + [(path, 1)]
+      if length == 241 {
+        XCTAssertThrowsError(try Profile.archiveByteCount(files)) {
+          self.assertTransferFailure($0, "transfer_too_large")
+        }
+      } else {
+        XCTAssertEqual(try Profile.archiveByteCount(files), fixedBytes + Int64(77 + length * 2))
+      }
+    }
+    for bytes in [4_194_303, 4_194_304] {
+      XCTAssertNoThrow(try Profile.validateDirectory(count: 10_000, centralBytes: bytes))
+    }
+    XCTAssertThrowsError(try Profile.validateDirectory(count: 10_000, centralBytes: 4_194_305)) {
+      self.assertTransferFailure($0, "transfer_too_large")
+    }
+    XCTAssertNoThrow(try Profile.validateDirectory(count: 9_999, centralBytes: 0))
+    XCTAssertThrowsError(try Profile.validateDirectory(count: 10_001, centralBytes: 0)) {
+      self.assertTransferFailure($0, "transfer_too_large")
+    }
+    XCTAssertThrowsError(try Profile.archiveByteCount(replacing("audio/session.wav", .max))) {
+      self.assertTransferFailure($0, "transfer_too_large")
+    }
+  }
+
+  func testArchiveTooLargeIsRejectedBeforeReadingAudio() throws {
+    let url = rootURL.appendingPathComponent("session_oversize")
+    let store = try SessionStore(directoryURL: url, create: true, title: "Oversize")
+    // Metadata only. No large file is allocated and validating a missing file
+    // first would give the wrong failure.
+    let samples = StoredZIPReader.maximumArchiveBytes / 2 - 22
+    try store.commitChunk(
+      index: 0, relativePath: "audio/chunk.pcm", sampleCount: samples, byteCount: samples * 2,
+      sha256: "", lastCommittedSample: samples)
+    try store.updateStatus("completed", stopped: true)
+    XCTAssertThrowsError(try SessionExporter().export(directoryPath: url.path)) {
+      self.assertTransferFailure($0, "transfer_too_large")
+    }
+    XCTAssertFalse(fileManagerExists(rootURL.appendingPathComponent("Exports")))
+    XCTAssertEqual(try store.snapshot()["lastCommittedSample"] as? Int64, samples)
+  }
+
+  func testArchiveReaderRejectsOversizedEntriesBeforeExtraction() throws {
+    let importer = SessionImporter(root: rootURL, freeBytes: { .max })
+    for (name, oversized) in [("manifest.json", 2_097_153), ("session.json", 20_971_521)] {
+      let names = [name] + StoredZIPReader.requiredPaths.subtracting([name]).sorted()
+      let archive = try transferZIP(names.map { ($0, Data([0])) })
+      var bytes = try Data(contentsOf: archive)
+      let central = Int(bytes.zipUInt32(bytes.count - 6))
+      // Declare a too-large entry in both headers without allocating the payload.
+      for start in [18, 22, central + 20, central + 24] {
+        for offset in 0..<4 {
+          bytes[start + offset] = UInt8(truncatingIfNeeded: oversized >> (offset * 8))
+        }
+      }
+      try bytes.write(to: archive)
+      XCTAssertThrowsError(try importer.prepare(archive: archive)) {
+        self.assertTransferFailure($0, "transfer_too_large")
+      }
+      XCTAssertEqual(
+        try FileManager.default.contentsOfDirectory(
+          atPath: rootURL.appendingPathComponent(".Imports").path), [])
+    }
+  }
+
+  func testArchiveReadbackVerifiesPayloadAndCleansUpAfterLateFailure() throws {
+    let url = try interruptedRecording("readback")
+    try SessionStore(directoryURL: url, create: false).updateStatus("completed", stopped: true)
+    let exporter = SessionExporter(now: { Date(timeIntervalSince1970: 1_787_000_000) })
+    let result = try exporter.export(directoryPath: url.path)
+    let archive = URL(fileURLWithPath: try XCTUnwrap(result["archivePath"] as? String))
+    let reader = try StoredZIPReader(url: archive)
+    let sizes = reader.entries.map { ($0.path, Int64($0.size)) }
+    let actual = try Data(contentsOf: archive)
+    XCTAssertEqual(try StoredZIPReader.archiveByteCount(sizes), Int64(actual.count))
+    XCTAssertEqual(try reader.verifiedArtifacts().count, 5)
+
+    // A name collision occurs after staging. Keep the original and clean both temporary paths.
+    XCTAssertThrowsError(try exporter.export(directoryPath: url.path))
+    XCTAssertEqual(try Data(contentsOf: archive), actual)
+    let names = try FileManager.default.contentsOfDirectory(
+      atPath: archive.deletingLastPathComponent().path)
+    XCTAssertEqual(names.count, 2)
+    XCTAssertFalse(names.contains { $0.hasSuffix(".part") })
+
+    var corrupt = actual
+    let wav = try XCTUnwrap(reader.entries.first { $0.path == "audio/session.wav" })
+    corrupt[Int(wav.offset) + 44] ^= 1
+    let damaged = rootURL.appendingPathComponent("tampered.momentai")
+    try corrupt.write(to: damaged)
+    let damagedReader = try StoredZIPReader(url: damaged)
+    XCTAssertThrowsError(try damagedReader.verifiedArtifacts()) {
+      self.assertTransferFailure($0, "transfer_invalid")
+    }
+  }
+
   func testPortableImportConflictOnlyAllowsIndependentCopy() throws {
     let fixture = try transferFixture(refined: true)
     let before = try SessionExporter.sha256File(
@@ -492,7 +806,10 @@ final class RunnerTests: XCTestCase {
     let importer = SessionImporter(root: rootURL, freeBytes: { 10_000_000_000 })
     let preview = try importer.prepare(archive: fixture.archive)
     XCTAssertEqual(preview["conflict"] as? Bool, true)
-    XCTAssertThrowsError(try importer.commit(token: preview["token"] as! String, asCopy: false))
+    XCTAssertThrowsError(try importer.commit(token: preview["token"] as! String, asCopy: false)) {
+      error in
+      self.assertTransferFailure(error, "transfer_conflict")
+    }
     let result = try importer.commit(token: preview["token"] as! String, asCopy: true)
     XCTAssertNotEqual(result["sessionId"] as? String, fixture.source.lastPathComponent)
     XCTAssertTrue((result["title"] as! String).contains(NativeStrings.text("export_copy")))
@@ -514,7 +831,10 @@ final class RunnerTests: XCTestCase {
     let importer = SessionImporter(root: destination, freeBytes: { space })
     var preview = try importer.prepare(archive: fixture.archive)
     space = 1
-    XCTAssertThrowsError(try importer.commit(token: preview["token"] as! String, asCopy: false))
+    XCTAssertThrowsError(try importer.commit(token: preview["token"] as! String, asCopy: false)) {
+      error in
+      self.assertTransferFailure(error, "transfer_space")
+    }
     XCTAssertFalse(
       FileManager.default.fileExists(
         atPath: destination.appendingPathComponent(fixture.source.lastPathComponent).path))
@@ -555,7 +875,10 @@ final class RunnerTests: XCTestCase {
       beforeCommit: { throw SessionImportError("injected commit failure") })
     var preview = try importer.prepare(archive: fixture.archive)
     importer.cancel()
-    XCTAssertThrowsError(try importer.commit(token: preview["token"] as! String, asCopy: false))
+    XCTAssertThrowsError(try importer.commit(token: preview["token"] as! String, asCopy: false)) {
+      error in
+      self.assertTransferFailure(error, "transfer_expired")
+    }
     preview = try importer.prepare(archive: fixture.archive)
     XCTAssertThrowsError(try importer.commit(token: preview["token"] as! String, asCopy: false))
     XCTAssertFalse(
@@ -654,7 +977,10 @@ final class RunnerTests: XCTestCase {
       let archive = try transferZIP(files.keys.sorted().map { ($0, files[$0]!) })
       XCTAssertThrowsError(
         try SessionImporter(root: destination, freeBytes: { 10_000_000_000 }).prepare(
-          archive: archive), corruption)
+          archive: archive), corruption
+      ) { error in
+        self.assertTransferFailure(error, "transfer_invalid")
+      }
       XCTAssertFalse(
         FileManager.default.fileExists(
           atPath: destination.appendingPathComponent(fixture.source.lastPathComponent).path))
@@ -780,7 +1106,9 @@ final class RunnerTests: XCTestCase {
     let destination = rootURL.appendingPathComponent("destination")
     try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
     let importer = SessionImporter(root: destination, freeBytes: { 10_000_000_000 })
-    XCTAssertThrowsError(try importer.prepare(archive: archive))
+    XCTAssertThrowsError(try importer.prepare(archive: archive)) { error in
+      self.assertTransferFailure(error, "transfer_unsupported")
+    }
     XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: destination.path).isEmpty)
   }
 
@@ -1269,7 +1597,7 @@ final class RunnerTests: XCTestCase {
     XCTAssertEqual(result["state"] as? String, "completed_with_gaps")
     XCTAssertEqual((result["quarantinedFiles"] as? NSNumber)?.intValue, 2)
     XCTAssertEqual((result["discardedSamples"] as? NSNumber)?.int64Value, 10)
-    XCTAssertEqual((result["rpoMs"] as? NSNumber)?.int64Value, 0)
+    XCTAssertEqual((result["rpoMs"] as? NSNumber)?.int64Value, 1)
     XCTAssertTrue(
       FileManager.default.fileExists(atPath: partURL.appendingPathExtension("quarantine").path))
     XCTAssertTrue(
@@ -1290,7 +1618,9 @@ final class RunnerTests: XCTestCase {
     let result = try RecoveryCoordinator().recover(directoryPath: sessionURL.path)
     XCTAssertEqual((result["discardedSamples"] as? NSNumber)?.int64Value, 16_000)
     XCTAssertEqual((result["rpoMs"] as? NSNumber)?.int64Value, 1_000)
-    XCTAssertEqual(result["rpoPass"] as? Bool, true)
+    XCTAssertEqual(result["rpoKnown"] as? Bool, false)
+    XCTAssertEqual(result["rpoHasGap"] as? Bool, true)
+    XCTAssertEqual(result["rpoPass"] as? Bool, false)
   }
 
   func testTranscriptSegmentUsesCommittedSampleClockAndAppearsOnTimeline() throws {

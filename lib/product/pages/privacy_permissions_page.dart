@@ -88,6 +88,9 @@ class _PrivacyPermissionsPageState extends State<PrivacyPermissionsPage> {
   @override
   Widget build(BuildContext context) {
     final strings = context.strings;
+    final bodyStyle = Theme.of(
+      context,
+    ).textTheme.bodyMedium?.copyWith(height: 1.6);
     return Scaffold(
       key: const Key('privacy-permissions-page'),
       appBar: settingsAppBar(context, strings.privacyPermissions),
@@ -162,18 +165,9 @@ class _PrivacyPermissionsPageState extends State<PrivacyPermissionsPage> {
                         const SizedBox(height: ProductMetrics.inlineGap),
                         Text(
                           strings.recordingsAreSavedOnThisDeviceBy,
-                          style: Theme.of(
-                            context,
-                          ).textTheme.bodyMedium?.copyWith(height: 1.6),
+                          style: bodyStyle,
                         ),
                         const SizedBox(height: ProductMetrics.itemGap),
-                        Text(
-                          strings.privacyChatDictation,
-                          style: Theme.of(
-                            context,
-                          ).textTheme.bodyMedium?.copyWith(height: 1.6),
-                        ),
-                        const Divider(height: ProductMetrics.groupGap),
                         Text(
                           strings
                               .informParticipantsAndObtainConsentBeforeRecording,
@@ -182,6 +176,20 @@ class _PrivacyPermissionsPageState extends State<PrivacyPermissionsPage> {
                                 color: context.productColors.onSurfaceVariant,
                               ),
                         ),
+                        const Divider(height: ProductMetrics.groupGap),
+                        Semantics(
+                          header: true,
+                          child: Text(
+                            strings.privacyAiSending,
+                            style: context.productSectionTitle,
+                          ),
+                        ),
+                        const SizedBox(height: ProductMetrics.inlineGap),
+                        Text(strings.privacyAiContext, style: bodyStyle),
+                        const SizedBox(height: ProductMetrics.itemGap),
+                        Text(strings.privacyModelSwitch, style: bodyStyle),
+                        const SizedBox(height: ProductMetrics.itemGap),
+                        Text(strings.privacyChatDictation, style: bodyStyle),
                       ],
                     ),
                   ),

@@ -41,7 +41,7 @@ access. Android uses private no-backup recording storage; iOS uses Application
 Support for recordings and Documents for exchange. See [user privacy](USAGE.md#features-and-privacy).
 
 - [Real-time Bailian transcription](../lib/core/asr/bailian_recording.dart) sends microphone audio to the selected WSS endpoint with the user's permission. Pause and revocation stop further transmission. [Post-recording transcription](../lib/core/asr/post_transcription.dart) processes saved audio on the device.
-- [Text requests](../lib/core/ai/ai_request.dart) use the selected context. Ordinary chat does not attach the recording library. When automatic summaries are enabled, eligible new recordings use the summary model selected at save time.
+- [Text requests](../lib/core/ai/ai_request.dart) use the selected context. Chat includes recordings only when explicitly linked. When the user selects another model or provider, the next message can include up to 6 recent eligible exchanges from the same conversation. The app rechecks the destination before sending. When automatic summaries are enabled, eligible new recordings use the summary model selected at save time.
 - [Model connections](../lib/core/ai/ai_presets.dart) use HTTPS for remote services. A local connection can use unencrypted HTTP without a key. Keep credentials in secure storage and disable redirects for requests that carry user data.
 
 Providers and file-sharing destinations are separate trust boundaries. Model download hashes verify the pinned input. Evaluate transcript quality separately.

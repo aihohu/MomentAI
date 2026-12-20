@@ -1,4 +1,3 @@
-import 'package:momentai/l10n/app_localization.dart';
 import '../../domain/audio/playback_snapshot.dart';
 import '../../domain/speaker/speaker_diarization.dart';
 import '../../domain/timeline/timeline_item.dart';
@@ -124,11 +123,13 @@ class ProductSessionExperienceGateway
   }) {
     final controller = transcriptionController;
     if (controller == null) {
-      return Future.error(StateError(l10n.manualRefinementUnavailable));
+      return Future.error(
+        PostTranscriptionError(PostTranscriptionIssue.unavailable),
+      );
     }
     if ((refinementResourceBusy?.call() ?? false) ||
         (speakerDiarizationService?.hasActiveJobs ?? false)) {
-      return Future.error(StateError(l10n.manualRefinementBusy));
+      return Future.error(PostTranscriptionError(PostTranscriptionIssue.busy));
     }
     return controller.refineSavedSession(
       run: run,
@@ -173,8 +174,8 @@ class ProductSessionExperienceGateway
   ) async {
     final service = speakerDiarizationService;
     if (service == null) {
-      return SpeakerDiarizationSnapshot.unavailable(
-        message: l10n.theSpeakerAnalysisServiceIsNotConnected,
+      return const SpeakerDiarizationSnapshot.unavailable(
+        issue: SpeakerIssue.unavailable,
       );
     }
     final snapshot = await service.snapshot(directory);
@@ -194,9 +195,9 @@ class ProductSessionExperienceGateway
         document.sourceAudioSamples != samples ||
         document.sourceChunkFingerprint !=
             sourceChunkFingerprint(chunks, boundarySamples: boundaries)) {
-      return SpeakerDiarizationSnapshot(
+      return const SpeakerDiarizationSnapshot(
         status: SpeakerDiarizationStatus.failed,
-        message: l10n.speakerResultsDoNotMatchTheCurrent,
+        issue: SpeakerIssue.sourceChanged,
       );
     }
     return snapshot;
@@ -211,7 +212,7 @@ class ProductSessionExperienceGateway
   }) async {
     final service = speakerDiarizationService;
     if (service == null) {
-      throw StateError(l10n.theSpeakerAnalysisServiceIsNotConnected);
+      throw SpeakerOperationError(SpeakerIssue.unavailable);
     }
     return service.analyze(
       SpeakerDiarizationRequest(
@@ -243,7 +244,7 @@ class ProductSessionExperienceGateway
   }) async {
     final service = speakerDiarizationService;
     if (service == null) {
-      throw StateError(l10n.theSpeakerAnalysisServiceIsNotConnected);
+      throw SpeakerOperationError(SpeakerIssue.unavailable);
     }
     return service.editResult(
       directory,

@@ -37,7 +37,7 @@ void main() {
     final catalog = AiCredentialCatalog(
       services: [AiServiceCredentials(official, 'test')],
     );
-    expect(aiChatModelOptions(catalog).map((o) => o.model.id), [
+    expect(aiChatModelOptions(catalog.models).map((o) => o.model.id), [
       'gpt-4.1',
       'legacy-custom',
     ]);

@@ -14,7 +14,6 @@ import '../../l10n/app_localization.dart';
 import '../ai_services.dart';
 import '../product_formatters.dart';
 import '../product_theme.dart';
-import '../session_ai_source.dart';
 import '../widgets/ai_answer_sources.dart';
 import '../widgets/dialog_destructive_action.dart';
 import '../widgets/rename_conversation_dialog.dart';
@@ -84,14 +83,12 @@ class AiHubPageState extends State<AiHubPage> with WidgetsBindingObserver {
   List<AiRun> get _runs => _engine.document.runs
       .where((r) => r.conversationId == _id && r.kind == AiRunKind.chat)
       .toList();
-  AiChatModelOption? get _model {
-    final catalog = _engine.catalog;
-    final service = _serviceId ?? catalog.defaultChatServiceId,
-        model = _modelId ?? catalog.defaultChatModelId;
-    return aiChatModelOptions(
-      catalog,
-    ).where((o) => o.serviceId == service && o.model.id == model).firstOrNull;
-  }
+  AiChatModelOption? get _model => AiChatModelOption.selected(
+    _engine.catalog,
+    AiRunKind.chat,
+    serviceId: _serviceId,
+    modelProfileId: _modelId,
+  );
 
   bool get _blocked =>
       _changing ||
@@ -336,16 +333,6 @@ class AiHubPageState extends State<AiHubPage> with WidgetsBindingObserver {
     return sources;
   }
 
-  Set<String> _displayVersions(List<AiSourceSnapshot> sources) =>
-      displayVersionsForAiSources(
-        sources,
-        untitledIds: {
-          for (final source in sources)
-            if (_linkedRecord(source.sessionId)?.title.isEmpty == true)
-              source.sessionId,
-        },
-      );
-
   Future<void> _checkAnswerSources() async {
     final check = ++_sourceCheck;
     if (!widget.active || _scope.isEmpty) return;
@@ -353,10 +340,9 @@ class AiHubPageState extends State<AiHubPage> with WidgetsBindingObserver {
     try {
       final sources = await _readLinkedSources(_scope, check: check);
       if (!mounted || check != _sourceCheck) return;
-      versions = _displayVersions(sources);
-      _displayedSourceVersion ??= aiSourceSetFingerprint([
-        for (final s in sources) s.fingerprint,
-      ]);
+      final checked = AiSourceVersions(sources);
+      versions = checked.all;
+      _displayedSourceVersion ??= checked.current;
     } catch (_) {
       // A missing or temporarily unreadable source cannot establish a change.
     }
@@ -402,24 +388,16 @@ class AiHubPageState extends State<AiHubPage> with WidgetsBindingObserver {
     );
   }
 
-  Future<void> _configure(
-    Map<String, String> records,
-    String? service,
-    String? model,
-  ) async {
-    if (mapEquals(_scope, records) &&
-        _serviceId == service &&
-        _modelId == model) {
-      return;
-    }
+  Future<void> _setScope(Map<String, String> records) async {
+    if (mapEquals(_scope, records)) return;
     await _edit(() async {
       final draft = _input.text;
       if (_id == null || _runs.isNotEmpty) {
         _select(
           null,
           records: records,
-          service: service,
-          model: model,
+          service: _serviceId,
+          model: _modelId,
           draft: draft,
         );
         if (draft.isNotEmpty) await _flushDraft();
@@ -427,8 +405,8 @@ class AiHubPageState extends State<AiHubPage> with WidgetsBindingObserver {
         await _engine.configureConversation(
           _id!,
           records: records,
-          serviceId: service,
-          modelProfileId: model,
+          serviceId: _serviceId,
+          modelProfileId: _modelId,
         );
         if (mounted) _select(_current);
       }
@@ -449,7 +427,7 @@ class AiHubPageState extends State<AiHubPage> with WidgetsBindingObserver {
       ),
     );
     if (picked != null && mounted) {
-      await _configure(picked, _serviceId, _modelId);
+      await _setScope(picked);
     }
   }
 
@@ -464,9 +442,8 @@ class AiHubPageState extends State<AiHubPage> with WidgetsBindingObserver {
 
   Future<bool> _canUseService(String? id) async {
     final profile = _engine.catalog.services
-        .where((v) => v.service.id == id)
-        .firstOrNull
-        ?.service;
+        .where((v) => v.id == id)
+        .firstOrNull;
     if (profile == null) return true;
     final status = widget.services.availability(
       profile.presetId,
@@ -494,13 +471,27 @@ class AiHubPageState extends State<AiHubPage> with WidgetsBindingObserver {
   }
 
   Future<void> _pickChatModel(AiChatModelOption? model) async {
-    if (!await _canUseService(
-          model?.serviceId ?? _engine.catalog.defaultChatServiceId,
-        ) ||
-        !mounted) {
+    final choice =
+        model ?? AiChatModelOption.selected(_engine.catalog, AiRunKind.chat);
+    if (choice == null) {
+      _showError(l10n.chatChooseAvailableModel);
       return;
     }
-    await _configure(_scope, model?.serviceId, model?.model.id);
+    if (!await _canUseService(choice.serviceId) || !mounted) return;
+    await _edit(() async {
+      final id = _id;
+      if (id != null) {
+        await _engine.configureConversation(
+          id,
+          serviceId: model?.serviceId,
+          modelProfileId: model?.model.id,
+          selectedModel: choice.configuration,
+        );
+      }
+      if (!mounted) return;
+      _serviceId = model?.serviceId;
+      _modelId = model?.model.id;
+    });
   }
 
   Future<void> _send(
@@ -513,10 +504,6 @@ class AiHubPageState extends State<AiHubPage> with WidgetsBindingObserver {
       _showError(l10n.aiHubNoModel);
       return;
     }
-    final displayed = AiConfiguration.fromProfiles(
-      selected.credentials.service,
-      selected.model,
-    );
     final reviewedSource = _displayedSourceVersion;
     final chatRevision = _engine.chatRevision;
     setState(() {
@@ -524,6 +511,7 @@ class AiHubPageState extends State<AiHubPage> with WidgetsBindingObserver {
       _error = null;
     });
     try {
+      final displayed = selected.configuration;
       await _flushDraft();
       if (!mounted ||
           !widget.active ||
@@ -540,16 +528,14 @@ class AiHubPageState extends State<AiHubPage> with WidgetsBindingObserver {
         conversationId: id,
         question: question,
         sources: sources,
+        displayedTarget: displayed,
       );
       if (!mounted || !widget.active || chatRevision != _engine.chatRevision) {
         return;
       }
-      if (!_engine.matchesChatTarget(request, displayed)) {
-        throw AiFailure(l10n.chatTargetChanged);
-      }
       final versions = sources.isEmpty
           ? const <String>{}
-          : _displayVersions(sources);
+          : request.sourceVersions.all;
       _sourceCheck++;
       setState(() {
         _sourceVersions = versions;
@@ -569,41 +555,40 @@ class AiHubPageState extends State<AiHubPage> with WidgetsBindingObserver {
       }
       FocusManager.instance.primaryFocus?.unfocus();
       _follow = true;
-      final priorCount = _runs.length;
+      final priorCount = _engine.document.runs.length;
       final submitted = _input.text;
       final clearInput =
           retryQuestion == null || submitted.trim() == question.trim();
-      if (clearInput) setState(_input.clear);
+      setState(() {
+        _id = request.conversationId;
+        if (clearInput) _input.clear();
+      });
       try {
         await _engine.run(request, consent: true);
       } finally {
-        if (mounted && _runs.length == priorCount && clearInput) {
-          _input.text = submitted;
+        if (mounted && _engine.document.runs.length == priorCount) {
+          _id = id;
+          if (clearInput) _input.text = submitted;
         }
       }
-      if (_runs.length == priorCount && _engine.saveError != null) {
+      if (_engine.document.runs.length == priorCount &&
+          _engine.saveError != null) {
         throw AiFailure(_engine.saveError!);
       }
-      if (mounted && _runs.length > priorCount) {
+      if (mounted &&
+          _engine.document.runs.length > priorCount &&
+          _runs.isNotEmpty) {
         _serviceId = _current?.serviceId;
         _modelId = _current?.modelProfileId;
         if (clearInput &&
             _input.text.isEmpty &&
-            _runs.last.status == AiRunStatus.failed) {
+            _runs.last.status != AiRunStatus.complete) {
           _input.text = _current?.draft ?? '';
         }
       }
     } catch (e) {
       final message = _failure(e, l10n.aiChatFailedTryAgain);
-      final target = _model;
-      if (message == l10n.chatTargetChanged && target != null) {
-        final host = Uri.parse(target.credentials.service.baseUrl).host;
-        _showError(
-          '$message\n${target.serviceName} · ${target.model.name} · $host',
-        );
-      } else {
-        _showError(message);
-      }
+      _showError(_model?.describeFailure(message) ?? message);
     } finally {
       if (mounted) setState(() => _sending = false);
     }
@@ -890,10 +875,13 @@ class AiHubPageState extends State<AiHubPage> with WidgetsBindingObserver {
                                 return AiChatTurn(
                                   key: ValueKey(run.id),
                                   run: run,
-                                  onRetry: ({retryQuestion}) => _send(
-                                    model,
-                                    retryQuestion: retryQuestion,
-                                  ),
+                                  onRetry:
+                                      model?.canRetry(_current, run) == true
+                                      ? () => _send(
+                                          model,
+                                          retryQuestion: run.question,
+                                        )
+                                      : null,
                                   sourceChanged:
                                       run.status == AiRunStatus.complete &&
                                       !missingRecord &&
@@ -962,8 +950,7 @@ class AiHubPageState extends State<AiHubPage> with WidgetsBindingObserver {
                         null => strings.aiHubMissing,
                       },
                   },
-                  onRemove: (id) =>
-                      _configure({..._scope}..remove(id), _serviceId, _modelId),
+                  onRemove: (id) => _setScope({..._scope}..remove(id)),
                   enabled: actionsEnabled,
                   sending: _sending,
                   canStop: _runs.any((r) => r.status == AiRunStatus.running),

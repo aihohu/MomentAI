@@ -85,15 +85,12 @@ class _SettingsAiSectionState extends State<SettingsAiSection> {
   Future<void> _refresh() async {
     final revision = ++_revision;
     try {
-      final catalog = await _services.credentials.read();
+      final catalog = await _services.readModels();
       if (!mounted || revision != _revision) return;
       setState(() {
-        _profiles = catalog.services.map((item) => item.service).toList();
-        _summary = (
-          catalog.defaultSummaryServiceId,
-          catalog.defaultSummaryModelId,
-        );
-        _chat = (catalog.defaultChatServiceId, catalog.defaultChatModelId);
+        _profiles = catalog.services;
+        _summary = catalog.defaults(AiRunKind.summary);
+        _chat = catalog.defaults(AiRunKind.chat);
         _readFailed = false;
         _loaded = true;
       });
@@ -436,7 +433,7 @@ class _SettingsAiSectionState extends State<SettingsAiSection> {
                 update(() {
                   saving = false;
                   error = failure is LocalModelOperationException
-                      ? failure.message
+                      ? localModelFailureMessage(failure)
                       : l10n.operationFailedTryAgain;
                 });
               }

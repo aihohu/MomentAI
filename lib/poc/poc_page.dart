@@ -5,8 +5,10 @@ import 'package:flutter/material.dart';
 import '../core/asr/stage1_transcription_controller.dart';
 import '../core/playback/stage1_playback_controller.dart';
 import '../features/timeline/stage1_timeline_card.dart';
+import '../l10n/app_localization.dart';
 import 'poc_bridge.dart';
 
+/// Debug-only recording console. Technical diagnostics stay in English.
 class PoCPage extends StatefulWidget {
   const PoCPage({
     super.key,
@@ -42,10 +44,12 @@ class _PoCPageState extends State<PoCPage> with WidgetsBindingObserver {
       if (!mounted) return;
       setState(() {
         snapshot = value;
-        final nextMessage = value.error ?? eventCopy(value.event);
+        final nextMessage = value.error == null
+            ? eventCopy(value.event)
+            : l10n.operationFailedTryAgain;
         if (nextMessage != null) message = nextMessage;
       });
-    }, onError: (Object error) => setMessage(error.toString()));
+    }, onError: (Object _) => setMessage(l10n.operationFailedTryAgain));
     unawaited(refresh());
   }
 
@@ -53,7 +57,7 @@ class _PoCPageState extends State<PoCPage> with WidgetsBindingObserver {
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     widget.transcriptionController?.removeListener(_transcriptionChanged);
-    subscription?.cancel();
+    unawaited(subscription?.cancel());
     super.dispose();
   }
 
@@ -73,8 +77,8 @@ class _PoCPageState extends State<PoCPage> with WidgetsBindingObserver {
         recoveryCandidates = candidates;
         compatibility = nextCompatibility;
       });
-    } catch (error) {
-      setMessage(error.toString());
+    } catch (_) {
+      setMessage(l10n.operationFailedTryAgain);
     }
   }
 
@@ -86,8 +90,8 @@ class _PoCPageState extends State<PoCPage> with WidgetsBindingObserver {
     });
     try {
       await action();
-    } catch (error) {
-      setMessage(error.toString());
+    } catch (_) {
+      setMessage(l10n.operationFailedTryAgain);
     } finally {
       if (mounted) setState(() => busy = false);
     }
@@ -108,15 +112,15 @@ class _PoCPageState extends State<PoCPage> with WidgetsBindingObserver {
     final transitioning = snapshot.isTransitioning;
     final canToggle = !busy && (snapshot.canStart || snapshot.canStop);
     final toggleLabel = switch (snapshot.state) {
-      'authorizing' => '正在请求麦克风权限…',
-      'preparing' => '正在启动录音…',
-      'pausing' => '正在提交尾部音频并暂停…',
-      'paused' => '结束已暂停的录音并安全收口',
-      'resuming' => '正在重新启动录音…',
-      'finalizing' => '正在冲刷尾帧，请稍候…',
-      'interrupted' => '结束中断中的录音并冲刷尾帧',
-      _ when recording => '正常停止并冲刷尾帧',
-      _ => '开始 Capture Alpha 录音',
+      'authorizing' => context.strings.waitingForPermission,
+      'preparing' => context.strings.starting,
+      'pausing' => context.strings.pausing,
+      'paused' => context.strings.finishAndSave,
+      'resuming' => context.strings.resumingRecording,
+      'finalizing' => context.strings.finishingSafely464,
+      'interrupted' => context.strings.finishAndSave,
+      _ when recording => context.strings.captureEndLabel,
+      _ => context.strings.startRecording,
     };
     return Scaffold(
       appBar: AppBar(
@@ -124,7 +128,9 @@ class _PoCPageState extends State<PoCPage> with WidgetsBindingObserver {
         actions: [
           IconButton(
             onPressed: busy ? null : refresh,
-            tooltip: '刷新状态',
+            tooltip: MaterialLocalizations.of(
+              context,
+            ).refreshIndicatorSemanticLabel,
             icon: const Icon(Icons.refresh),
           ),
         ],
@@ -152,13 +158,16 @@ class _PoCPageState extends State<PoCPage> with WidgetsBindingObserver {
                 actions: [
                   TextButton(
                     onPressed: () => setState(() => message = null),
-                    child: const Text('关闭'),
+                    child: Text(context.strings.close),
                   ),
                 ],
               ),
             ],
             const SizedBox(height: 18),
-            Text('录音与后台', style: Theme.of(context).textTheme.titleMedium),
+            Text(
+              'Background capture',
+              style: Theme.of(context).textTheme.titleMedium,
+            ),
             const SizedBox(height: 8),
             FilledButton.icon(
               key: const Key('record-toggle'),
@@ -183,8 +192,8 @@ class _PoCPageState extends State<PoCPage> with WidgetsBindingObserver {
             const SizedBox(height: 8),
             Text(
               activeCapture
-                  ? '现在锁屏或切到后台；一分钟后返回，确认媒体时间和 Chunk 继续增长。'
-                  : '开始前检查至少 512 MB 空间；音频只写入 App 本地目录。',
+                  ? 'Lock the screen or switch apps for a minute. Check that audio time and chunk count increase.'
+                  : 'Check for at least 512 MB free. Audio is stored in the app directory.',
               style: Theme.of(context).textTheme.bodySmall,
             ),
             const SizedBox(height: 8),
@@ -201,10 +210,17 @@ class _PoCPageState extends State<PoCPage> with WidgetsBindingObserver {
               icon: Icon(
                 snapshot.canResume ? Icons.mic_rounded : Icons.pause_rounded,
               ),
-              label: Text(snapshot.canResume ? '继续录音' : '暂停录音'),
+              label: Text(
+                snapshot.canResume
+                    ? context.strings.resumeRecording
+                    : context.strings.pauseRecording,
+              ),
             ),
             const SizedBox(height: 20),
-            Text('音频中断恢复', style: Theme.of(context).textTheme.titleMedium),
+            Text(
+              'Audio interruption recovery',
+              style: Theme.of(context).textTheme.titleMedium,
+            ),
             const SizedBox(height: 8),
             FilledButton.tonalIcon(
               key: const Key('inject-audio-interruption'),
@@ -212,15 +228,16 @@ class _PoCPageState extends State<PoCPage> with WidgetsBindingObserver {
                   ? null
                   : () => runAction(() async {
                       await widget.bridge.injectAudioInterruptionForTest();
-                      message = '已注入 3 秒音频中断；录音引擎正在自动恢复，请观察状态和保存水位。';
+                      message =
+                          'Injected a 3 s interruption. Check the engine state and committed audio.';
                       if (mounted) setState(() {});
                     }),
               icon: const Icon(Icons.pause_circle_outline),
-              label: const Text('测试注入：暂停音频 3 秒并恢复'),
+              label: const Text('Interrupt audio for 3 s and resume'),
             ),
             const SizedBox(height: 8),
             Text(
-              '此入口只暂停并重建录音引擎，不会退出 App。电话或 Siri 的真实系统中断仍需另行真机验收。',
+              'This restarts the recording engine. Test calls and Siri separately on a device.',
               style: Theme.of(context).textTheme.bodySmall,
             ),
             const SizedBox(height: 12),
@@ -235,8 +252,8 @@ class _PoCPageState extends State<PoCPage> with WidgetsBindingObserver {
                           .runInterruptionStressTest();
                       snapshot = await widget.bridge.snapshot();
                       message =
-                          '100 次中断压力完成：${result['completed_count']}/${result['target_count']}，'
-                          '最大恢复尝试 ${result['maximum_restart_attempts']} 次。请继续录音 10 秒后正常停止。';
+                          'Interruptions ${result['completed_count']}/${result['target_count']} · '
+                          'max restart attempts ${result['maximum_restart_attempts']}. Record for 10 more seconds before stopping.';
                       if (mounted) setState(() {});
                     }),
               onInjectLowStorage: snapshot.state != 'recording' || busy
@@ -250,14 +267,17 @@ class _PoCPageState extends State<PoCPage> with WidgetsBindingObserver {
                     }),
             ),
             const SizedBox(height: 20),
-            Text('ASR 隔离故障注入', style: Theme.of(context).textTheme.titleMedium),
+            Text(
+              'ASR fault injection',
+              style: Theme.of(context).textTheme.titleMedium,
+            ),
             const SizedBox(height: 8),
             SegmentedButton<String>(
               segments: const [
-                ButtonSegment(value: 'normal', label: Text('正常')),
-                ButtonSegment(value: 'slow', label: Text('慢')),
-                ButtonSegment(value: 'failed', label: Text('失败')),
-                ButtonSegment(value: 'disabled', label: Text('关闭')),
+                ButtonSegment(value: 'normal', label: Text('Normal')),
+                ButtonSegment(value: 'slow', label: Text('Slow')),
+                ButtonSegment(value: 'failed', label: Text('Fail')),
+                ButtonSegment(value: 'disabled', label: Text('Off')),
               ],
               selected: {snapshot.asrMode},
               onSelectionChanged: !recording || busy
@@ -270,12 +290,12 @@ class _PoCPageState extends State<PoCPage> with WidgetsBindingObserver {
             ),
             const SizedBox(height: 8),
             Text(
-              '“慢”会让容量为 4 的 ASR 队列溢出并丢弃 ASR 帧；录音 Chunk 与保存水位必须继续增长。',
+              'Slow mode fills the four-slot ASR queue and drops frames. Committed audio and chunk count must keep growing.',
               style: Theme.of(context).textTheme.bodySmall,
             ),
             const SizedBox(height: 20),
             Text(
-              'S1.2A · 图片 + Bookmark 原子锚点',
+              'Atomic image and bookmark anchors',
               style: Theme.of(context).textTheme.titleMedium,
             ),
             const SizedBox(height: 8),
@@ -294,12 +314,12 @@ class _PoCPageState extends State<PoCPage> with WidgetsBindingObserver {
                         snapshot.directory,
                       );
                       message =
-                          '已保存 ${result['photoCount']} 张；锚点 ${result['firstMediaMs']}–${result['lastMediaMs']} ms；'
-                          '保存水位推进 ${snapshot.committedMs - before} ms。';
+                          'Photos ${result['photoCount']} · anchors ${result['firstMediaMs']}–${result['lastMediaMs']} ms · '
+                          'committed audio +${snapshot.committedMs - before} ms.';
                       if (mounted) setState(() {});
                     }),
               icon: const Icon(Icons.camera_alt_outlined),
-              label: const Text('打开相机（本轮最多 10 张）'),
+              label: Text(context.strings.openCamera),
             ),
             const SizedBox(height: 8),
             OutlinedButton.icon(
@@ -311,20 +331,20 @@ class _PoCPageState extends State<PoCPage> with WidgetsBindingObserver {
                       await widget.transcriptionController?.refreshTimeline(
                         snapshot.directory,
                       );
-                      message = 'Bookmark 已原子提交到 ${result['atMs']} ms。';
+                      message = 'Bookmark committed at ${result['atMs']} ms.';
                       if (mounted) setState(() {});
                     }),
               icon: const Icon(Icons.bookmark_add_outlined),
-              label: const Text('标记当前重点'),
+              label: Text(context.strings.highlight),
             ),
             const SizedBox(height: 8),
             Text(
-              '快门与 Bookmark 都从音频持久化串行域取得 sample_offset；图片只有在文件落盘后才会从 pending 原子切换为 committed。',
+              'Up to 10 photos per run. Photos and bookmarks use the audio sample offset. Images commit only after the file is saved.',
               style: Theme.of(context).textTheme.bodySmall,
             ),
             const SizedBox(height: 20),
             Text(
-              'S1.2B · 文字随想原子锚点',
+              'Atomic note anchors',
               style: Theme.of(context).textTheme.titleMedium,
             ),
             const SizedBox(height: 8),
@@ -334,24 +354,27 @@ class _PoCPageState extends State<PoCPage> with WidgetsBindingObserver {
                   ? null
                   : () => unawaited(captureTextThought()),
               icon: const Icon(Icons.edit_note_outlined),
-              label: const Text('添加文字随想'),
+              label: Text(context.strings.writeANote),
             ),
             const SizedBox(height: 8),
             Text(
-              '提交时先冲刷当前音频尾帧，再把用户原文与 sample_offset 一次性写入 SQLite；关闭输入框或空文本不会产生事件。本阶段不包含语音随想。',
+              'Saving flushes pending audio, then commits text and sample offset together. Empty or cancelled notes create no event.',
               style: Theme.of(context).textTheme.bodySmall,
             ),
             const SizedBox(height: 20),
-            Text('崩溃与恢复', style: Theme.of(context).textTheme.titleMedium),
+            Text(
+              'Crash recovery',
+              style: Theme.of(context).textTheme.titleMedium,
+            ),
             const SizedBox(height: 8),
             FilledButton.tonalIcon(
               onPressed: !recording || busy ? null : confirmTerminate,
               icon: const Icon(Icons.power_settings_new),
-              label: const Text('故障注入：立即终止进程'),
+              label: const Text('Terminate process for recovery test'),
             ),
             const SizedBox(height: 8),
             Text(
-              '仅用于真机 PoC。重新打开 App 后，恢复会校验哈希、隔离 .part 并计算 RPO。',
+              'Device test only. Recovery checks hashes, isolates .part files and measures RPO.',
               style: Theme.of(context).textTheme.bodySmall,
             ),
             const SizedBox(height: 16),
@@ -376,39 +399,43 @@ class _PoCPageState extends State<PoCPage> with WidgetsBindingObserver {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
-        title: const Text('立即终止 MomentAI？'),
-        content: const Text('这是故障注入，不会执行正常停止。重新打开 App 后验证恢复与 RPO。'),
+        title: const Text('Terminate MomentAI?'),
+        content: const Text(
+          'This test skips normal shutdown. Reopen the app to check recovery and RPO.',
+        ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, false),
-            child: const Text('取消'),
+            child: Text(context.strings.cancel),
           ),
           FilledButton(
             onPressed: () => Navigator.pop(context, true),
-            child: const Text('终止进程'),
+            child: const Text('Terminate process'),
           ),
         ],
       ),
     );
-    if (confirmed == true) await widget.bridge.terminateForRecoveryTest();
+    if (confirmed == true && mounted) {
+      await runAction(widget.bridge.terminateForRecoveryTest);
+    }
   }
 
   Future<void> confirmLowStorage() async {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
-        title: const Text('模拟仅剩 64 MB？'),
+        title: const Text('Simulate 64 MB free?'),
         content: const Text(
-          '不会占满或删除真机文件；它会触发与真实低存储相同的受控停止路径，冲刷音频尾帧并结束当前 Session。',
+          'This flushes the remaining audio and ends the session without filling the disk or deleting files.',
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, false),
-            child: const Text('取消'),
+            child: Text(context.strings.cancel),
           ),
           FilledButton(
             onPressed: () => Navigator.pop(context, true),
-            child: const Text('注入并安全停止'),
+            child: const Text('Simulate and stop'),
           ),
         ],
       ),
@@ -416,7 +443,8 @@ class _PoCPageState extends State<PoCPage> with WidgetsBindingObserver {
     if (confirmed != true || !mounted) return;
     await runAction(() async {
       snapshot = await widget.bridge.injectLowStorageForTest();
-      message = '低存储受控停止完成；请确认状态 completed_with_gaps、RPO ≤ 2 秒且 ASR 已收尾。';
+      message =
+          'Low-storage stop complete. Check completed_with_gaps, RPO ≤ 2 s and ASR shutdown.';
       if (mounted) setState(() {});
     });
   }
@@ -434,7 +462,7 @@ class _PoCPageState extends State<PoCPage> with WidgetsBindingObserver {
     await runAction(() async {
       final result = await widget.bridge.addThought(text);
       await widget.transcriptionController?.refreshTimeline(snapshot.directory);
-      message = '文字随想已原子提交到 ${result['atMs']} ms。';
+      message = 'Note committed at ${result['atMs']} ms.';
       if (mounted) setState(() {});
     });
   }
@@ -443,7 +471,7 @@ class _PoCPageState extends State<PoCPage> with WidgetsBindingObserver {
       runAction(() async {
         final result = await widget.bridge.recover(candidate.directory);
         RecoveryTranscriptionResult? transcription;
-        String? transcriptionError;
+        var transcriptionFailed = false;
         final controller = widget.transcriptionController;
         if (controller != null) {
           try {
@@ -451,8 +479,8 @@ class _PoCPageState extends State<PoCPage> with WidgetsBindingObserver {
               sessionId: candidate.sessionId,
               directory: candidate.directory,
             );
-          } catch (error) {
-            transcriptionError = '$error';
+          } catch (_) {
+            transcriptionFailed = true;
           }
         }
         final attempt =
@@ -460,11 +488,9 @@ class _PoCPageState extends State<PoCPage> with WidgetsBindingObserver {
         final verification = RecoveryVerification(
           candidate: candidate,
           attempt: attempt,
-          state: result['state']?.toString() ?? 'completed',
-          rpoMs: numberValue(result['rpoMs']),
-          rpoPass: result['rpoPass'] == true,
+          outcome: RecoveryOutcome.fromMap(result),
           transcription: transcription,
-          transcriptionError: transcriptionError,
+          transcriptionFailed: transcriptionFailed,
         );
         final summary = verification.summary;
         if (!mounted) return;
@@ -518,9 +544,14 @@ class _TextThoughtSheetState extends State<_TextThoughtSheet> {
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text('记下此刻的想法', style: Theme.of(context).textTheme.titleLarge),
+        Text(
+          context.strings.writeANote,
+          style: Theme.of(context).textTheme.titleLarge,
+        ),
         const SizedBox(height: 6),
-        const Text('点击提交时关联当前录音位置；你的原文会与讲者转写分开显示。'),
+        const Text(
+          'Commit the note at the current audio sample, separate from the transcript.',
+        ),
         const SizedBox(height: 12),
         TextField(
           key: const Key('thought-input'),
@@ -530,9 +561,9 @@ class _TextThoughtSheetState extends State<_TextThoughtSheet> {
           maxLines: 8,
           maxLength: widget.maximumCharacters,
           textCapitalization: TextCapitalization.sentences,
-          decoration: const InputDecoration(
-            border: OutlineInputBorder(),
-            hintText: '输入一条只属于你的随想…',
+          decoration: InputDecoration(
+            border: const OutlineInputBorder(),
+            hintText: context.strings.forExampleRevisitTheKeyDecisionDiscussed,
           ),
           onChanged: (value) {
             final next = value.trim().isNotEmpty;
@@ -545,7 +576,7 @@ class _TextThoughtSheetState extends State<_TextThoughtSheet> {
           children: [
             TextButton(
               onPressed: () => Navigator.pop(context),
-              child: const Text('取消'),
+              child: Text(context.strings.cancel),
             ),
             const SizedBox(width: 8),
             FilledButton.icon(
@@ -554,7 +585,7 @@ class _TextThoughtSheetState extends State<_TextThoughtSheet> {
                   ? () => Navigator.pop(context, controller.text.trim())
                   : null,
               icon: const Icon(Icons.link),
-              label: const Text('提交并关联当前时刻'),
+              label: Text(context.strings.saveNote),
             ),
           ],
         ),
@@ -578,7 +609,9 @@ class IntroCard extends StatelessWidget {
             style: Theme.of(context).textTheme.titleLarge,
           ),
           const SizedBox(height: 6),
-          const Text('目标：可信录音、真实本地转写、原始时间线，以及可追溯的媒体样本锚点。'),
+          const Text(
+            'Verify local capture, transcription, timeline events and media sample offsets.',
+          ),
         ],
       ),
     ),
@@ -626,20 +659,20 @@ class S15AcceptanceCard extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              'S1.5 · 耐久与兼容性',
+              'Durability and compatibility',
               style: Theme.of(context).textTheme.titleMedium,
             ),
             const SizedBox(height: 10),
             LinearProgressIndicator(value: progress),
             const SizedBox(height: 6),
             Text(
-              '独立运行 ${durationText(snapshot.s15ElapsedMs)} / 03:00:00 · '
-              '后台 ${snapshot.s15BackgroundCount} 次 · '
-              '锁屏证据 ${snapshot.s15ProtectedDataUnavailableCount} 次',
+              'Elapsed ${durationText(snapshot.s15ElapsedMs)} / ${durationText(targetMs)} · '
+              'background entries ${snapshot.s15BackgroundCount} · '
+              'locks ${snapshot.s15ProtectedDataUnavailableCount}',
             ),
             const SizedBox(height: 10),
             Text(
-              '$hardware · iOS $system · App $appVersion ($appBuild) · 可用 $storageGiB',
+              '$hardware · OS $system · App $appVersion ($appBuild) · $storageGiB free',
               style: Theme.of(context).textTheme.bodySmall,
             ),
             const SizedBox(height: 10),
@@ -647,7 +680,7 @@ class S15AcceptanceCard extends StatelessWidget {
               key: const Key('s1-5-compatibility-refresh'),
               onPressed: onRefreshCompatibility,
               icon: const Icon(Icons.devices_other),
-              label: const Text('刷新本机兼容性报告'),
+              label: const Text('Refresh device report'),
             ),
             const SizedBox(height: 6),
             FilledButton.tonalIcon(
@@ -661,8 +694,8 @@ class S15AcceptanceCard extends StatelessWidget {
                   : const Icon(Icons.repeat),
               label: Text(
                 stressRunning
-                    ? '中断 ${snapshot.interruptionStressCompleted}/${snapshot.interruptionStressTarget}'
-                    : '运行 100 次音频引擎中断',
+                    ? 'Interruptions ${snapshot.interruptionStressCompleted}/${snapshot.interruptionStressTarget}'
+                    : 'Run 100 audio interruptions',
               ),
             ),
             const SizedBox(height: 6),
@@ -670,11 +703,11 @@ class S15AcceptanceCard extends StatelessWidget {
               key: const Key('s1-5-low-storage'),
               onPressed: onInjectLowStorage,
               icon: const Icon(Icons.sd_storage_outlined),
-              label: const Text('模拟低存储并受控停止'),
+              label: const Text('Simulate low storage and stop'),
             ),
             const SizedBox(height: 8),
             Text(
-              '100 次中断约需 75 秒。低存储注入不会写满磁盘，但会结束当前 Session；3 小时验收需锁屏并保持 App 独立运行。',
+              '100 interruptions take about 75 s. The low-storage test ends the current session. For endurance testing, lock the device and run the app independently.',
               style: Theme.of(context).textTheme.bodySmall,
             ),
           ],
@@ -727,18 +760,27 @@ class RuntimeCard extends StatelessWidget {
             spacing: 20,
             runSpacing: 10,
             children: [
-              Metric(label: '采集', value: durationText(snapshot.capturedMs)),
-              Metric(label: '已提交', value: durationText(snapshot.committedMs)),
-              Metric(label: '当前 RPO', value: '${snapshot.rpoMs} ms'),
-              Metric(label: 'Chunk', value: '${snapshot.chunkCount}'),
-              Metric(label: 'ASR 队列', value: '${snapshot.asrQueueDepth}/4'),
-              Metric(label: 'ASR 丢包', value: '${snapshot.asrDroppedBuffers}'),
               Metric(
-                label: 'ASR 丢失',
+                label: 'Captured',
+                value: durationText(snapshot.capturedMs),
+              ),
+              Metric(
+                label: 'Committed',
+                value: durationText(snapshot.committedMs),
+              ),
+              Metric(label: 'RPO', value: '${snapshot.rpoMs} ms'),
+              Metric(label: 'Chunk', value: '${snapshot.chunkCount}'),
+              Metric(label: 'ASR queue', value: '${snapshot.asrQueueDepth}/4'),
+              Metric(
+                label: 'ASR drops',
+                value: '${snapshot.asrDroppedBuffers}',
+              ),
+              Metric(
+                label: 'ASR lost',
                 value: durationText(snapshot.asrDroppedSamples ~/ 16),
               ),
               Metric(
-                label: 'ASR 失败',
+                label: 'ASR failed',
                 value: durationText(snapshot.asrFailedSamples ~/ 16),
               ),
             ],
@@ -782,7 +824,7 @@ class RecoveryList extends StatelessWidget {
       return const Card(
         child: ListTile(
           leading: Icon(Icons.check_circle_outline),
-          title: Text('没有待恢复 Session'),
+          title: Text('No sessions to recover'),
         ),
       );
     }
@@ -793,13 +835,13 @@ class RecoveryList extends StatelessWidget {
               child: ListTile(
                 title: Text(candidate.sessionId),
                 subtitle: Text(
-                  '已提交 ${durationText(candidate.committedMs)} · 预计 RPO ${candidate.rpoMs} ms\n'
-                  '可连续点击三次“恢复”验证幂等；完成后点右上角刷新清除。',
+                  'Committed ${durationText(candidate.committedMs)} · estimated RPO ${candidate.rpoKnown ? '${candidate.rpoMs} ms' : 'unknown'}\n'
+                  'Repeat recovery three times to check idempotence. Refresh to clear the list.',
                 ),
                 trailing: FilledButton(
                   key: ValueKey('recover-${candidate.sessionId}'),
                   onPressed: () => onRecover(candidate),
-                  child: const Text('恢复'),
+                  child: Text(context.strings.recoverRecording),
                 ),
               ),
             ),
@@ -813,31 +855,35 @@ class RecoveryVerification {
   const RecoveryVerification({
     required this.candidate,
     required this.attempt,
-    required this.state,
-    required this.rpoMs,
-    required this.rpoPass,
+    required this.outcome,
     this.transcription,
-    this.transcriptionError,
+    this.transcriptionFailed = false,
   });
 
   final RecoveryCandidate candidate;
   final int attempt;
-  final String state;
-  final int rpoMs;
-  final bool rpoPass;
+  final RecoveryOutcome outcome;
+  bool get rpoPass => outcome.rpoPass;
+  String get measurement =>
+      outcome.rpoKnown ? '${outcome.rpoMs} ms' : 'unknown';
+  String get result => !outcome.rpoKnown
+      ? 'Recovered · RPO unknown'
+      : rpoPass
+      ? 'Recovered'
+      : 'Recovered · RPO failed';
   final RecoveryTranscriptionResult? transcription;
-  final String? transcriptionError;
+  final bool transcriptionFailed;
 
-  bool get transcriptionPass => transcriptionError == null;
+  bool get transcriptionPass => !transcriptionFailed;
 
   String get summary {
     final prefix = attempt == 1
-        ? (rpoPass ? '恢复成功' : '恢复完成，RPO 未通过')
-        : '幂等验证 $attempt/3 完成';
-    final recovery =
-        '$prefix · $state · RPO $rpoMs ms · ${rpoPass ? '通过' : '失败'}';
-    if (transcriptionError != null) {
-      return '$recovery · 音频恢复安全，ASR 补转写失败：$transcriptionError';
+        ? result
+        : 'Idempotence check $attempt/3 complete';
+    final status = outcome.rpoKnown ? (rpoPass ? ' · PASS' : ' · FAIL') : '';
+    final recovery = '$prefix · ${outcome.state} · RPO $measurement$status';
+    if (transcriptionFailed) {
+      return '$recovery · ${l10n.audioRecoveredTranscriptionIsIncomplete}';
     }
     if (transcription != null) return '$recovery · ${transcription!.summary}';
     return recovery;
@@ -858,7 +904,7 @@ class RecoveredSessionList extends StatelessWidget {
   Widget build(BuildContext context) => Column(
     crossAxisAlignment: CrossAxisAlignment.start,
     children: [
-      Text('恢复结果', style: Theme.of(context).textTheme.titleSmall),
+      Text('Recovery results', style: Theme.of(context).textTheme.titleSmall),
       const SizedBox(height: 6),
       ...sessions.map(
         (verification) => Card(
@@ -874,16 +920,16 @@ class RecoveredSessionList extends StatelessWidget {
             ),
             title: Text(
               verification.rpoPass && verification.transcriptionPass
-                  ? '恢复成功'
+                  ? 'Recovered'
                   : verification.rpoPass
-                  ? '音频恢复成功，ASR 待处理'
-                  : '恢复完成，RPO 未通过',
+                  ? context.strings.audioRecoveredTranscriptionIsIncomplete
+                  : verification.result,
             ),
             subtitle: Text(
               '${verification.candidate.sessionId}\n'
-              '${verification.state} · RPO ${verification.rpoMs} ms · '
-              '幂等验证 ${verification.attempt}/3\n'
-              '${verification.transcriptionError != null ? 'ASR 补转写失败' : verification.transcription?.summary ?? '未连接 ASR 控制器'}',
+              '${verification.outcome.state} · RPO ${verification.measurement} · '
+              'Idempotence check ${verification.attempt}/3\n'
+              '${verification.transcriptionFailed ? 'ASR catch-up failed' : verification.transcription?.summary ?? 'No ASR controller'}',
             ),
             trailing: verification.attempt >= 3
                 ? const Text('3/3 ✓')
@@ -892,7 +938,7 @@ class RecoveredSessionList extends StatelessWidget {
                       'reverify-${verification.candidate.sessionId}',
                     ),
                     onPressed: () => onVerifyAgain(verification.candidate),
-                    child: Text('再次验证 ${verification.attempt + 1}/3'),
+                    child: Text('Verify ${verification.attempt + 1}/3'),
                   ),
           ),
         ),
@@ -910,27 +956,33 @@ String durationText(int milliseconds) {
 }
 
 String? eventCopy(String? event) => switch (event) {
-  'photo' => '照片已写入 Session，录音持续。',
-  'image_pending' => '已冻结图片媒体时钟，正在持久化。',
-  'image' => '图片文件与锚点已原子提交，录音持续。',
-  'image_failed' => '图片提交失败，失败状态已记录，录音持续。',
-  'bookmark' => 'Bookmark 已按媒体样本时钟提交。',
-  'interruption_began' => '系统音频中断，最后安全水位已保留。',
-  'interruption_ended' => '音频输入已恢复，中断缺口已写入事件表。',
-  'interruption_restart_retry' => '音频输入恢复失败，正在自动重试。',
-  'finalizing' || 'finalizing_after_error' => '正在安全冲刷尾帧，请稍候。',
-  'audio_interruption_recovery_failed' => '音频输入无法恢复；尾帧已冲刷，会话已安全结束。',
-  'audio_persistence_failed' => '音频持久化失败；会话已安全结束，请检查存储空间。',
-  'session_stopped' => '录音已停止，尾帧已安全写入。',
-  'route_changed' => '音频路由发生变化，事件已记录。',
-  'asr_mode_changed' => 'ASR 故障注入模式已切换。',
-  'interruption_stress_started' => '100 次中断压力已启动。',
-  'interruption_stress_progress' => '中断压力进行中，录音引擎已恢复。',
-  'interruption_stress_completed' => '100 次音频引擎中断全部恢复。',
-  'storage_pressure_controlled_stop' => '低存储阈值已触发；尾帧已冲刷，Session 已受控结束。',
-  's1_5_application_background' => 'S1.5 已记录进入后台。',
-  's1_5_application_foreground' => 'S1.5 已记录回到前台。',
-  's1_5_protected_data_unavailable' => 'S1.5 已记录锁屏数据保护状态。',
-  's1_5_protected_data_available' => 'S1.5 已记录解锁数据保护状态。',
+  'photo' => 'Photo saved. Recording continues.',
+  'image_pending' => 'Image timestamp captured. Saving image.',
+  'image' => 'Image and anchor committed. Recording continues.',
+  'image_failed' => 'Image commit failed. Recording continues.',
+  'bookmark' => 'Bookmark committed using the audio sample clock.',
+  'interruption_began' => 'Audio interrupted. Committed audio retained.',
+  'interruption_ended' => 'Audio input restored. Interruption gap recorded.',
+  'interruption_restart_retry' => 'Retrying audio input recovery.',
+  'finalizing' || 'finalizing_after_error' => 'Flushing remaining samples…',
+  'audio_interruption_recovery_failed' =>
+    'Audio input unavailable. Remaining samples flushed and session closed.',
+  'audio_persistence_failed' =>
+    'Audio persistence failed. Check available storage.',
+  'session_stopped' => 'Recording stopped and remaining samples saved.',
+  'route_changed' => 'Audio route change recorded.',
+  'asr_mode_changed' => 'ASR test mode changed.',
+  'interruption_stress_started' => 'Started 100 interruption cycles.',
+  'interruption_stress_progress' =>
+    'Audio engine recovered. Continuing interruption cycles.',
+  'interruption_stress_completed' => 'All 100 interruptions recovered.',
+  'storage_pressure_controlled_stop' =>
+    'Low-storage stop complete. Remaining samples flushed.',
+  's1_5_application_background' => 'App entered background.',
+  's1_5_application_foreground' => 'App entered foreground.',
+  's1_5_protected_data_unavailable' =>
+    'Device locked. Protected data unavailable.',
+  's1_5_protected_data_available' =>
+    'Device unlocked. Protected data available.',
   _ => null,
 };

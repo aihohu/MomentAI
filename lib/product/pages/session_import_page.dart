@@ -18,7 +18,7 @@ class SessionImportPage extends StatefulWidget {
 
 class _SessionImportPageState extends State<SessionImportPage> {
   SessionImportPreview? _preview;
-  Object? _error;
+  SessionTransferFailure? _error;
   bool _busy = false;
   bool _committing = false;
   bool _finished = false;
@@ -42,7 +42,14 @@ class _SessionImportPageState extends State<SessionImportPage> {
       final preview = await widget.gateway.pickImport();
       if (mounted) setState(() => _preview = preview);
     } catch (error) {
-      if (mounted) setState(() => _error = error);
+      if (mounted) {
+        setState(
+          () => _error = SessionTransferFailure.from(
+            error,
+            SessionTransferFailure.importFile,
+          ),
+        );
+      }
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -71,7 +78,10 @@ class _SessionImportPageState extends State<SessionImportPage> {
     } catch (error) {
       if (mounted) {
         setState(() {
-          _error = error;
+          _error = SessionTransferFailure.from(
+            error,
+            SessionTransferFailure.importFile,
+          );
           _preview = null;
         });
       }
@@ -220,7 +230,7 @@ class _SessionImportPageState extends State<SessionImportPage> {
                 Padding(
                   padding: const EdgeInsets.only(top: 16),
                   child: Text(
-                    sessionTransferError(_error!),
+                    _error!.message,
                     style: TextStyle(color: context.productColors.error),
                   ),
                 ),

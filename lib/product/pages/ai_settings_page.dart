@@ -139,7 +139,7 @@ class AiSettingsPage extends StatefulWidget {
 }
 
 class _AiSettingsPageState extends State<AiSettingsPage> {
-  AiCredentialCatalog _catalog = AiCredentialCatalog.empty();
+  AiModelCatalog _catalog = AiModelCatalog.empty();
   BailianSettings? get _speech =>
       widget.bailian ?? widget.services.speechSettings;
   bool _loading = true;
@@ -153,7 +153,7 @@ class _AiSettingsPageState extends State<AiSettingsPage> {
   Future<void> _load() async {
     try {
       await _speech?.initialize();
-      final catalog = await widget.services.credentials.read();
+      final catalog = await widget.services.readModels();
       if (mounted) {
         setState(() {
           _catalog = catalog;
@@ -191,9 +191,9 @@ class _AiSettingsPageState extends State<AiSettingsPage> {
     final count = <String, int>{};
     for (final entry in _catalog.services) {
       count.update(
-        entry.service.presetId,
-        (n) => n + entry.service.models.length,
-        ifAbsent: () => entry.service.models.length,
+        entry.presetId,
+        (n) => n + entry.models.length,
+        ifAbsent: () => entry.models.length,
       );
     }
     for (final a in _speech?.accounts ?? const <BailianAccount>[]) {

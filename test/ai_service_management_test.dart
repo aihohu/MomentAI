@@ -154,6 +154,32 @@ void main() {
     },
   );
 
+  testWidgets('model removal failure stays visible and can be retried', (
+    tester,
+  ) async {
+    final h = _Harness(seed: true);
+    await _screen(tester, h);
+    await _tap(tester, _key('ai-vendor-deepseek'));
+    await _tap(tester, _key('ai-model-a'));
+    h.store.failWrite = true;
+    Future<void> removeModel() async {
+      await _tap(tester, _key('ai-model-actions'));
+      await _tap(tester, find.text(l10n.deleteModel));
+      await _tap(tester, _key('ai-confirm-delete-service'));
+    }
+
+    await removeModel();
+    expect(find.text(l10n.couldNotSaveTryAgain), findsOneWidget);
+    expect(h.store.value.defaultChatModelId, 'a');
+    expect(h.store.value.services.single.service.models, hasLength(2));
+    h.store.failWrite = false;
+    await removeModel();
+    expect(_key('ai-model-actions'), findsNothing);
+    expect(h.store.value.defaultChatModelId, isNull);
+    expect(h.store.value.services.single.service.models.single.id, 'b');
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets(
     'cancel retains credentials and siblings, deleting a default clears only that purpose',
     (tester) async {
@@ -364,11 +390,13 @@ class _Harness {
 }
 
 class _Store implements AiCredentialStore {
+  bool failWrite = false;
   AiCredentialCatalog value = AiCredentialCatalog.empty();
   @override
   Future<AiCredentialCatalog> read() async => value;
   @override
   Future<void> save(AiCredentialCatalog catalog) async {
+    if (failWrite) throw StateError('temporary write failure');
     value = catalog;
   }
 

@@ -542,7 +542,7 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
       await _aiEngine.refreshCatalog();
       // A record is always saved, including when no default model is configured.
       if (_aiEngine.catalog.defaultSummaryModelId == null) return;
-      final target = _aiEngine.catalog.resolve(AiRunKind.summary).configuration;
+      final target = _aiEngine.catalog.resolve(AiRunKind.summary);
       final source = await loadSessionAiSource(
         sessionId: sessionId,
         coordinator: coordinator,
@@ -1026,14 +1026,9 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
       ),
       if (_showSavedConfirmation) ...[
         const SizedBox(height: 12),
-        _CaptureSavedBanner(
-          hasGaps:
-              _session.hasConfirmedGaps ||
-              _session.status == SessionStatus.completedWithGaps,
-        ),
+        _CaptureSavedBanner(hasGaps: _session.showAudioGapWarning),
       ],
-      if (_session.hasConfirmedGaps ||
-          _session.status == SessionStatus.completedWithGaps) ...[
+      if (_session.showAudioGapWarning && widget.recoveryOutcome == null) ...[
         const SizedBox(height: 12),
         const _IntegrityWarning(),
       ],
@@ -1145,7 +1140,7 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
         const SizedBox(height: 12),
       if (_selectedView == RecordContentView.aiSummary)
         SessionAiSummaryPane(
-          defaultRecordingTitle: defaultSessionTitle(_session.startedAt),
+          recordingStartedAt: _session.startedAt,
           key: ValueKey('ai-summary-${_session.sessionId}'),
           sessionId: _session.sessionId,
           services: _aiServices,
@@ -1437,7 +1432,7 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
             final saved = await _controller.editSpeakers(document, edit);
             return saved
                 ? null
-                : _controller.speakerEditError ??
+                : _controller.speakerEditError?.message ??
                       l10n.resultsAreBeingProcessedReopenThemShortly;
           },
         ),
@@ -1621,21 +1616,21 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
     }
     if (!_canRefine) return;
     setState(() => _manualRefinementBusy = true);
-    final job = widget.gateway.refineFullText(
-      sessionId: _session.sessionId,
-      directory: _session.directory,
-      forceRebuild: gap == null && force,
-      run: gap == null
-          ? PostTranscriptionRun(language)
-          : PostTranscriptionRun.forGap(
-              language,
-              gap.sampleOffset,
-              gap.payload['toSample'] as int,
-            ),
-    );
-    _syncTranscriptionPolling();
-    setState(() {});
     try {
+      final job = widget.gateway.refineFullText(
+        sessionId: _session.sessionId,
+        directory: _session.directory,
+        forceRebuild: gap == null && force,
+        run: gap == null
+            ? PostTranscriptionRun(language)
+            : PostTranscriptionRun.forGap(
+                language,
+                gap.sampleOffset,
+                gap.payload['toSample'] as int,
+              ),
+      );
+      _syncTranscriptionPolling();
+      setState(() {});
       await job;
       if (mounted && gap != null) {
         await widget.coordinator.refreshSessions();
@@ -1644,7 +1639,7 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
       }
     } catch (error) {
       if (mounted && (gap == null || error is! PostTranscriptionCancelled)) {
-        final message = error is StateError ? error.message : error.toString();
+        final message = postTranscriptionMessage(error, gap: gap != null);
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(SnackBar(content: Text(message)));
@@ -1692,7 +1687,7 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
                 onDelete: _confirmDeleteSpeakerResult,
                 onEdit: _editSpeaker,
                 onUndo: _undoSpeakerEdit,
-                editError: _controller.speakerEditError,
+                editError: _controller.speakerEditError?.message,
               ),
               if (_controller.speakerAnalysisWasCancelled)
                 Semantics(
@@ -2477,13 +2472,9 @@ class _SpeakerDiarizationPanel extends StatelessWidget {
     final document = snapshot.document;
     final processing =
         busy || snapshot.status == SpeakerDiarizationStatus.processing;
-    final modelMissing =
-        snapshot.status == SpeakerDiarizationStatus.unavailable &&
-        snapshot.message?.contains(l10n.notInstalled) == true;
-    if (document == null &&
-        !loading &&
-        !processing &&
-        snapshot.message == null) {
+    final modelMissing = snapshot.issue == SpeakerIssue.missingModel;
+    final issue = snapshot.issue?.message;
+    if (document == null && !loading && !processing && issue == null) {
       return Card(
         key: const Key('speaker-diarization-panel'),
         margin: EdgeInsets.zero,
@@ -2641,8 +2632,8 @@ class _SpeakerDiarizationPanel extends StatelessWidget {
                     ? l10n.loadingLocalResults
                     : snapshot.status != SpeakerDiarizationStatus.processing
                     ? l10n.savingSpeakerResults
-                    : snapshot.message != null
-                    ? '${snapshot.message}\n${l10n.speakerAnalysisLifecycleHint}'
+                    : snapshot.progressMessage != null
+                    ? '${snapshot.progressMessage}\n${l10n.speakerAnalysisLifecycleHint}'
                     : snapshot.requestedSpeakerCount == null
                     ? l10n.analyzingProcessingContinuesIfYouLeaveThis
                     : l10n.analyzingWithSpeakersProcessingContinuesIfYou(
@@ -2663,17 +2654,15 @@ class _SpeakerDiarizationPanel extends StatelessWidget {
               if (editError != null) ...[
                 const SizedBox(height: 10),
                 Text(
-                  l10n.changesWereNotSaved((editError).toString()),
+                  editError!,
                   key: const Key('speaker-edit-error'),
                   style: TextStyle(color: context.productColors.error),
                 ),
               ],
-              if (snapshot.message != null) ...[
+              if (issue != null) ...[
                 const SizedBox(height: 10),
                 Text(
-                  l10n.theSpeakerOperationDidNotFinishPrevious(
-                    (snapshot.message).toString(),
-                  ),
+                  l10n.theSpeakerOperationDidNotFinishPrevious(issue),
                   key: const Key('speaker-rebuild-error'),
                   style: TextStyle(color: context.productColors.error),
                 ),
@@ -2714,8 +2703,7 @@ class _SpeakerDiarizationPanel extends StatelessWidget {
             ] else ...[
               const SizedBox(height: 11),
               Text(
-                snapshot.message ??
-                    l10n.distinguishSpeakersAndSeeTheirContributionsOn,
+                issue ?? l10n.distinguishSpeakersAndSeeTheirContributionsOn,
                 style: TextStyle(
                   color: snapshot.status == SpeakerDiarizationStatus.failed
                       ? context.productColors.error
@@ -3321,10 +3309,25 @@ class _RecoveryResultBanner extends StatelessWidget {
   Widget build(BuildContext context) {
     context.strings; // Rebuild when the application language changes.
     final hasGaps = outcome.hasConfirmedGaps;
+    final uncertain =
+        !outcome.rpoKnown || (outcome.rpoIsUpperBound && outcome.rpoMs > 0);
+    final warning = hasGaps || uncertain;
+    final result = hasGaps
+        ? l10n.recoveryCompleteGapsConfirmed
+        : uncertain
+        ? l10n.recoveryCompleteRecordingEndedUnexpectedly
+        : l10n.recoveryCompleteOriginalContentIsContinuous;
+    final gap = !outcome.rpoKnown && !hasGaps
+        ? l10n.recoveryEndingUnverified
+        : !outcome.rpoKnown || (hasGaps && outcome.rpoMs == 0)
+        ? l10n.theLengthOfTheUnsavedEndingIs
+        : outcome.rpoIsUpperBound && outcome.rpoMs > 0
+        ? l10n.theUnsavedEndingIsAtMostAbout(outcome.rpoMs.toString())
+        : l10n.finalGapMs(outcome.rpoMs.toString());
     return Container(
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
-        color: hasGaps
+        color: warning
             ? context.productColors.tertiaryContainer
             : context.productColors.primaryContainer,
         borderRadius: BorderRadius.circular(16),
@@ -3333,10 +3336,10 @@ class _RecoveryResultBanner extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Icon(
-            hasGaps
+            warning
                 ? Icons.warning_amber_rounded
                 : Icons.verified_user_outlined,
-            color: hasGaps
+            color: warning
                 ? context.productColors.tertiary
                 : context.productColors.primary,
           ),
@@ -3346,28 +3349,15 @@ class _RecoveryResultBanner extends StatelessWidget {
               outcome.committedMs == 0 && outcome.corruptChunks > 0
                   ? l10n.recoveryNoPlayableAudio
                   : l10n.preserved(
-                      (hasGaps
-                              ? (outcome.rpoIsUpperBound
-                                    ? l10n.recoveryCompleteRecordingEndedUnexpectedly
-                                    : l10n.recoveryCompleteGapsConfirmed)
-                              : l10n.recoveryCompleteOriginalContentIsContinuous)
-                          .toString(),
-                      (formatDuration(outcome.committedMs)).toString(),
-                      (!outcome.rpoKnown
-                              ? l10n.theLengthOfTheUnsavedEndingIs
-                              : outcome.rpoIsUpperBound
-                              ? l10n.theUnsavedEndingIsAtMostAbout(
-                                  (outcome.rpoMs).toString(),
-                                )
-                              : l10n.finalGapMs((outcome.rpoMs).toString()))
-                          .toString(),
-                      (transcriptionFailed
-                              ? l10n.localTranscriptionIsNotComplete
-                              : '')
-                          .toString(),
+                      result,
+                      formatDuration(outcome.committedMs),
+                      gap,
+                      transcriptionFailed
+                          ? l10n.localTranscriptionIsNotComplete
+                          : '',
                     ),
               style: TextStyle(
-                color: hasGaps
+                color: warning
                     ? context.productColors.tertiary
                     : context.productColors.primary,
                 height: 1.45,
@@ -3390,9 +3380,6 @@ class _SessionHeader extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     context.strings; // Rebuild when the application language changes.
-    final hasGaps =
-        session.hasConfirmedGaps ||
-        session.status == SessionStatus.completedWithGaps;
     return Wrap(
       spacing: ProductMetrics.inlineGap,
       runSpacing: ProductMetrics.compactGap,
@@ -3400,7 +3387,12 @@ class _SessionHeader extends StatelessWidget {
       children: [
         _HeaderMeta(label: sessionDateLabel(session)),
         _HeaderMeta(label: formatDuration(session.durationMs), tabular: true),
-        if (hasGaps)
+        if (session.recoveryGapUnconfirmed)
+          _HeaderMeta(
+            icon: Icons.history_rounded,
+            label: l10n.recoveryInterrupted,
+          )
+        else if (session.showAudioGapWarning)
           _HeaderMeta(icon: Icons.warning_amber_rounded, label: l10n.hasGaps),
         if (refinementReady)
           _HeaderMeta(
@@ -4347,7 +4339,7 @@ class _ExportSheet extends StatelessWidget {
                     semanticsLabel: controller.exportNotice,
                   ),
                 ),
-              if (controller.session.hasConfirmedGaps)
+              if (controller.session.showAudioGapWarning)
                 Padding(
                   padding: EdgeInsets.symmetric(vertical: 8),
                   child: RecordGapNotice(
@@ -4466,7 +4458,7 @@ class _ExportSheet extends StatelessWidget {
               if (controller.exportError != null) ...[
                 const SizedBox(height: 12),
                 Text(
-                  sessionTransferError(controller.exportError!),
+                  controller.exportError!.message,
                   style: TextStyle(color: context.productColors.error),
                 ),
               ],

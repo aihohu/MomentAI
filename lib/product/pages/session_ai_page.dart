@@ -1,7 +1,6 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/rendering.dart';
 // ignore_for_file: prefer_initializing_formals
 import 'package:momentai/l10n/app_localization.dart';
 
@@ -31,7 +30,7 @@ class SessionAiSummaryPane extends StatefulWidget {
     required this.loadSource,
     this.onBusyChanged,
     this.sourceVersion,
-    this.defaultRecordingTitle,
+    this.recordingStartedAt,
   });
   final String sessionId;
   final AiServices services;
@@ -42,7 +41,7 @@ class SessionAiSummaryPane extends StatefulWidget {
   final Future<AiSourceSnapshot> Function() loadSource;
   final ValueChanged<bool>? onBusyChanged;
   final Object? sourceVersion;
-  final String? defaultRecordingTitle;
+  final DateTime? recordingStartedAt;
 
   @override
   State<SessionAiSummaryPane> createState() => _SessionAiSummaryPaneState();
@@ -53,32 +52,58 @@ class _SessionAiSummaryPaneState extends State<SessionAiSummaryPane> {
   StreamSubscription<void>? _subscription;
   AiSourceSnapshot? _source;
   Set<String> _displayVersions = const {};
+  Set<String>? _originalTitleVersions;
 
   bool _matchesGeneratedTitle(AiRun run) {
     final source = _source;
-    final original = widget.defaultRecordingTitle;
+    final startedAt = widget.recordingStartedAt;
     if (source == null ||
-        original == null ||
+        startedAt == null ||
         RecordingSummaryText.tryParse(run.text)?.suggestedTitle !=
             source.title) {
       return false;
     }
-    return source.fingerprintWithLabels(
-          title: original,
-          textLayer: run.textLayer,
-        ) ==
-        run.sourceFingerprint;
+    // A saved summary may itself have replaced the localized date title.
+    // This exception applies only to that summary, never to chat history.
+    final versions = _originalTitleVersions ??= _defaultTitleVersions(
+      source,
+      startedAt,
+    );
+    return versions.contains(run.sourceFingerprint);
+  }
+
+  Set<String> _defaultTitleVersions(
+    AiSourceSnapshot source,
+    DateTime startedAt,
+  ) {
+    final versions = <String>{};
+    for (final locale in AppLocalizations.supportedLocales) {
+      final strings = lookupAppLocalizations(locale);
+      final input = source.withTitle(
+        defaultSessionTitle(startedAt, strings: strings),
+      );
+      versions.add(input.fingerprint);
+      final previous = input.legacyFingerprint(strings);
+      if (previous != null) versions.add(previous);
+    }
+    return versions;
   }
 
   void _setSource(AiSourceSnapshot? source) {
     _source = source;
+    _originalTitleVersions = null;
     _displayVersions = source == null
         ? const {}
         : displayVersionsForAiSources([source]);
   }
 
-  AiChatModelOption? _selectedModel;
-  bool _explicitModel = false;
+  AiChatModelOption? _pickedModel;
+  AiChatModelOption? get _selectedModel => AiChatModelOption.selected(
+    _engine.catalog,
+    AiRunKind.summary,
+    serviceId: _pickedModel?.serviceId,
+    modelProfileId: _pickedModel?.model.id,
+  );
   var _preparing = false;
   bool _reviewingAgain = false;
   String? _error;
@@ -87,6 +112,9 @@ class _SessionAiSummaryPaneState extends State<SessionAiSummaryPane> {
   @override
   void didUpdateWidget(covariant SessionAiSummaryPane oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.recordingStartedAt != widget.recordingStartedAt) {
+      _originalTitleVersions = null;
+    }
     if (oldWidget.sourceVersion != widget.sourceVersion) {
       unawaited(_refreshSource());
     }
@@ -117,12 +145,7 @@ class _SessionAiSummaryPaneState extends State<SessionAiSummaryPane> {
     super.initState();
     _engine =
         widget.engine ??
-        AiSessionEngine(
-          sessionId: widget.sessionId,
-          provider: widget.services.provider,
-          credentialStore: widget.services.credentials,
-          documentStore: widget.store,
-        );
+        widget.services.createDetailEngine(widget.sessionId, widget.store);
     _subscription = _engine.changes.listen((_) {
       if (mounted) setState(() {});
     });
@@ -140,11 +163,6 @@ class _SessionAiSummaryPaneState extends State<SessionAiSummaryPane> {
           _setSource(source);
           _error = null;
         }
-        _selectedModel = _defaultModel(
-          _engine.catalog,
-          AiRunKind.summary,
-          current: _explicitModel ? _selectedModel : null,
-        );
       });
     } catch (error) {
       if (mounted && revision == _sourceRefresh) {
@@ -166,14 +184,6 @@ class _SessionAiSummaryPaneState extends State<SessionAiSummaryPane> {
     if (!mounted) return;
     try {
       await _engine.refreshCatalog();
-      if (!mounted) return;
-      setState(
-        () => _selectedModel = _defaultModel(
-          _engine.catalog,
-          AiRunKind.summary,
-          current: _explicitModel ? _selectedModel : null,
-        ),
-      );
     } catch (_) {
       if (!mounted) return;
       setState(() => _error = l10n.couldNotReadModelServiceSettingsTry);
@@ -203,21 +213,13 @@ class _SessionAiSummaryPaneState extends State<SessionAiSummaryPane> {
       final request = await _engine.prepare(
         source,
         AiRunKind.summary,
-        serviceId: _explicitModel ? displayedModel.serviceId : null,
-        modelProfileId: _explicitModel ? displayedModel.model.id : null,
+        serviceId: _pickedModel != null ? displayedModel.serviceId : null,
+        modelProfileId: _pickedModel != null ? displayedModel.model.id : null,
       );
       if (!mounted || ModalRoute.of(context)?.isCurrent == false) return;
-      final target = AiConfiguration.fromProfiles(
-        displayedModel.credentials.service,
-        displayedModel.model,
-      );
+      final target = displayedModel.configuration;
       if (!_engine.matchesSummaryPreview(request, displayedSource, target)) {
         setState(() {
-          _selectedModel = _defaultModel(
-            _engine.catalog,
-            AiRunKind.summary,
-            current: _explicitModel ? displayedModel : null,
-          );
           _setSource(source);
           _error = l10n.summaryReviewChanged;
         });
@@ -230,11 +232,6 @@ class _SessionAiSummaryPaneState extends State<SessionAiSummaryPane> {
     } catch (error) {
       if (mounted) {
         setState(() {
-          _selectedModel = _defaultModel(
-            _engine.catalog,
-            AiRunKind.summary,
-            current: _explicitModel ? displayedModel : null,
-          );
           _error = error is AiFailure
               ? error.message
               : l10n.aiSummaryFailedTryAgain;
@@ -288,8 +285,7 @@ class _SessionAiSummaryPaneState extends State<SessionAiSummaryPane> {
                   : null,
               onTap: () {
                 setState(() {
-                  _explicitModel = true;
-                  _selectedModel = choice;
+                  _pickedModel = choice;
                   _error = null;
                 });
                 Navigator.pop(sheetContext);
@@ -463,7 +459,7 @@ class _SessionAiSummaryPaneState extends State<SessionAiSummaryPane> {
                   ),
                   if (model != null)
                     Text(
-                      model.credentials.service.endpoint.toString(),
+                      model.service.endpoint.toString(),
                       style: Theme.of(context).textTheme.bodySmall,
                     ),
                   const Divider(height: 20),
@@ -594,11 +590,23 @@ class _SessionAiPageState extends State<SessionAiPage>
   late final AiSessionEngine _engine;
   StreamSubscription<void>? _subscription;
   final _question = TextEditingController();
+  // Recording-specific drafts live only while this page is open.
+  final _drafts = <String, TextEditingValue>{};
   final _scroll = ScrollController();
   AiSourceSnapshot? _source;
-  AiChatModelOption? _selectedModel;
-  bool _explicitModel = false;
+  AiSourceVersions? _sourceVersions;
+  // Retain the requested IDs even if the service temporarily disappears.
+  // A missing explicit choice must never become the current default.
+  AiChatModelOption? get _selectedModel => AiChatModelOption.selected(
+    _engine.catalog,
+    AiRunKind.chat,
+    serviceId: _currentChat?.serviceId,
+    modelProfileId: _currentChat?.modelProfileId,
+  );
   String? _conversationId;
+  AiConversation? get _currentChat => _engine.document.conversations
+      .where((c) => c.id == _conversationId)
+      .firstOrNull;
   var _preparing = false;
   var _allowExit = false;
   var _exitDialogOpen = false;
@@ -611,12 +619,7 @@ class _SessionAiPageState extends State<SessionAiPage>
     WidgetsBinding.instance.addObserver(this);
     _engine =
         widget.engine ??
-        AiSessionEngine(
-          sessionId: widget.sessionId,
-          provider: widget.services.provider,
-          credentialStore: widget.services.credentials,
-          documentStore: widget.store,
-        );
+        widget.services.createDetailEngine(widget.sessionId, widget.store);
     _subscription = _engine.changes.listen((_) {
       if (!mounted) return;
       setState(() {});
@@ -641,11 +644,7 @@ class _SessionAiPageState extends State<SessionAiPage>
       if (!mounted) return;
       setState(() {
         _source = source;
-        _selectedModel = _defaultModel(
-          _engine.catalog,
-          AiRunKind.chat,
-          current: _explicitModel ? _selectedModel : null,
-        );
+        _sourceVersions = AiSourceVersions([source]);
         _error = null;
       });
       _scrollToLatest();
@@ -666,6 +665,31 @@ class _SessionAiPageState extends State<SessionAiPage>
     }
   });
 
+  Future<void> _pickChatModel(AiChatModelOption choice) async {
+    final id = _conversationId;
+    if (id == null || _preparing || _engine.busy || _engine.dirty) return;
+    setState(() {
+      _preparing = true;
+      _error = null;
+    });
+    try {
+      await _engine.configureConversation(
+        id,
+        serviceId: choice.serviceId,
+        modelProfileId: choice.model.id,
+        selectedModel: choice.configuration,
+      );
+    } catch (error) {
+      if (mounted) {
+        _error = error is AiFailure
+            ? error.message
+            : l10n.couldNotReadAiConversationsTryAgain;
+      }
+    } finally {
+      if (mounted) setState(() => _preparing = false);
+    }
+  }
+
   Future<void> _send({String? retryQuestion}) async {
     if (_preparing || _engine.busy || _engine.dirty) return;
     setState(() {
@@ -673,9 +697,9 @@ class _SessionAiPageState extends State<SessionAiPage>
       _error = null;
     });
     try {
-      final source = await widget.loadSource();
       final selected = _selectedModel;
-      if (selected == null) throw AiFailure(l10n.configureAChatModelFirst);
+      if (selected == null) throw AiFailure(l10n.chatChooseAvailableModel);
+      final source = await widget.loadSource();
       final request = await _engine.prepare(
         source,
         AiRunKind.chat,
@@ -685,6 +709,9 @@ class _SessionAiPageState extends State<SessionAiPage>
         modelProfileId: selected.model.id,
       );
       if (!mounted) return;
+      if (!_engine.matchesChatTarget(request, selected.configuration)) {
+        throw AiFailure(l10n.chatTargetChanged);
+      }
       final needsConsent = _engine.requiresConsent(request);
       final approved =
           !needsConsent ||
@@ -698,42 +725,61 @@ class _SessionAiPageState extends State<SessionAiPage>
       if (!approved || !mounted) return;
       FocusManager.instance.primaryFocus?.unfocus();
       setState(() {
+        _conversationId = request.conversationId;
         _source = source;
+        _sourceVersions = request.sourceVersions;
         _preparing = false;
         _follow = true;
       });
       final previousCount = _engine.document.runs.length;
-      await _engine.run(request, consent: true);
+      try {
+        await _engine.run(request, consent: true);
+      } finally {
+        if (mounted && _engine.document.runs.length == previousCount) {
+          _conversationId = request.forkedFrom ?? _conversationId;
+        }
+      }
       if (mounted &&
-          retryQuestion == null &&
           _engine.document.runs.length > previousCount &&
+          _engine.document.runs.last.status == AiRunStatus.complete &&
           _question.text.trim() == request.question) {
         _question.clear();
       }
     } catch (error) {
       if (mounted) {
-        setState(
-          () => _error = error is AiFailure
+        setState(() {
+          final message = error is AiFailure
               ? error.message
-              : l10n.aiChatFailedTryAgain,
-        );
+              : l10n.aiChatFailedTryAgain;
+          _error = _selectedModel?.describeFailure(message) ?? message;
+        });
       }
     } finally {
       if (mounted) setState(() => _preparing = false);
     }
   }
 
+  void _showConversation(String id) {
+    if (id == _conversationId) return;
+    final current = _currentChat;
+    if (current != null && _question.text.isNotEmpty) {
+      _drafts[current.id] = _question.value.copyWith(
+        composing: TextRange.empty,
+      );
+    }
+    setState(() {
+      _conversationId = id;
+      _question.value = _drafts.remove(id) ?? TextEditingValue.empty;
+      _error = null;
+      _follow = true;
+    });
+    _scrollToLatest();
+  }
+
   Future<void> _newConversation() async {
     try {
       final id = await _engine.createConversation();
-      if (mounted) {
-        setState(() {
-          _conversationId = id;
-          _error = null;
-          _follow = true;
-        });
-        if (_scroll.hasClients) _scroll.jumpTo(0);
-      }
+      if (mounted) _showConversation(id);
     } catch (error) {
       if (mounted) {
         setState(
@@ -758,23 +804,16 @@ class _SessionAiPageState extends State<SessionAiPage>
     );
     if (!mounted) return;
     var target = selected;
-    final currentStillExists = _engine.document.conversations.any(
-      (value) => value.id == _conversationId,
-    );
-    if (target == null && !currentStillExists) {
+    final ids = _engine.document.conversations.map((chat) => chat.id).toSet();
+    _drafts.removeWhere((id, _) => !ids.contains(id));
+    if (target == null && !ids.contains(_conversationId)) {
       final remaining = [..._engine.document.conversations]
         ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
       target = remaining.isEmpty
           ? await _engine.createConversation()
           : remaining.first.id;
     }
-    if (target != null && mounted) {
-      setState(() {
-        _conversationId = target;
-        _follow = true;
-      });
-      _scrollToLatest();
-    }
+    if (target != null && mounted) _showConversation(target);
   }
 
   Future<void> _openSettings() async {
@@ -786,13 +825,6 @@ class _SessionAiPageState extends State<SessionAiPage>
     if (!mounted) return;
     try {
       await _engine.refreshCatalog();
-      setState(
-        () => _selectedModel = _defaultModel(
-          _engine.catalog,
-          AiRunKind.chat,
-          current: _explicitModel ? _selectedModel : null,
-        ),
-      );
     } catch (_) {
       setState(() => _error = l10n.couldNotReadModelServiceSettingsTry);
     }
@@ -862,6 +894,7 @@ class _SessionAiPageState extends State<SessionAiPage>
               run.conversationId == _conversationId,
         )
         .toList();
+    final chat = _currentChat;
     final blocked =
         !_engine.loaded ||
         _engine.busy ||
@@ -889,10 +922,7 @@ class _SessionAiPageState extends State<SessionAiPage>
             catalog: _engine.catalog,
             selected: _selectedModel,
             enabled: !blocked,
-            onChanged: (value) => setState(() {
-              _explicitModel = true;
-              _selectedModel = value;
-            }),
+            onChanged: _pickChatModel,
             onNewChat: _newConversation,
             onOpenSettings: _openSettings,
           ),
@@ -965,7 +995,9 @@ class _SessionAiPageState extends State<SessionAiPage>
                   onTap: () => FocusManager.instance.primaryFocus?.unfocus(),
                   child: NotificationListener<UserScrollNotification>(
                     onNotification: (notification) {
-                      if (notification.direction != ScrollDirection.idle) {
+                      // The final notification carries the reading position
+                      // after the drag, including a fling that started at the end.
+                      if (notification.depth == 0) {
                         final follow = notification.metrics.extentAfter < 60;
                         if (_follow != follow) setState(() => _follow = follow);
                       }
@@ -1032,10 +1064,14 @@ class _SessionAiPageState extends State<SessionAiPage>
                         for (final run in runs)
                           AiChatTurn(
                             run: run,
-                            onRetry: _send,
+                            onRetry: _selectedModel?.canRetry(chat, run) == true
+                                ? () => _send(retryQuestion: run.question)
+                                : null,
                             sourceChanged:
-                                _source != null &&
-                                _source!.fingerprint != run.sourceFingerprint,
+                                _sourceVersions?.matches(
+                                  run.sourceFingerprint,
+                                ) ==
+                                false,
                             sources: widget.onOpenCitation == null
                                 ? null
                                 : AiAnswerSources(
@@ -1503,7 +1539,7 @@ class AiConsentSheet extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     context.strings; // Rebuild when the application language changes.
-    final config = request.credentials.configuration;
+    final config = request.configuration;
     return SafeArea(
       top: false,
       child: Container(
@@ -1641,7 +1677,7 @@ class _AiModelMenu extends StatelessWidget {
     required this.onOpenSettings,
   });
 
-  final AiCredentialCatalog catalog;
+  final AiModelCatalog catalog;
   final AiChatModelOption? selected;
   final bool enabled;
   final ValueChanged<AiChatModelOption> onChanged;
@@ -1989,7 +2025,7 @@ class AiChatTurn extends StatelessWidget {
   final Widget? sources;
   final bool sourceChanged;
   final AiRun run;
-  final Future<void> Function({String? retryQuestion}) onRetry;
+  final VoidCallback? onRetry;
 
   @override
   Widget build(BuildContext context) {
@@ -2050,10 +2086,8 @@ class AiChatTurn extends StatelessWidget {
                   run.error!,
                   style: TextStyle(color: context.productColors.error),
                 ),
-                TextButton(
-                  onPressed: () => onRetry(retryQuestion: run.question),
-                  child: Text(l10n.sendAgain),
-                ),
+                if (onRetry != null)
+                  TextButton(onPressed: onRetry, child: Text(l10n.sendAgain)),
               ],
             ],
           ),
@@ -2064,11 +2098,46 @@ class AiChatTurn extends StatelessWidget {
 }
 
 class AiChatModelOption {
-  const AiChatModelOption(this.credentials, this.model);
-  final AiServiceCredentials credentials;
+  const AiChatModelOption(this.service, this.model);
+
+  static AiChatModelOption? selected(
+    AiModelCatalog catalog,
+    AiRunKind kind, {
+    String? serviceId,
+    String? modelProfileId,
+  }) {
+    final option = catalog.findTextModel(
+      kind,
+      serviceId: serviceId,
+      modelProfileId: modelProfileId,
+    );
+    return option == null
+        ? null
+        : AiChatModelOption(option.service, option.model);
+  }
+
+  final AiServiceProfile service;
   final AiModelProfile model;
-  String get serviceId => credentials.service.id;
-  String get serviceName => credentials.service.name;
+  String get serviceId => service.id;
+  String get serviceName => service.name;
+  AiConfiguration get configuration =>
+      AiConfiguration.fromProfiles(service, model);
+
+  String describeFailure(String message) {
+    if (message != l10n.chatTargetChanged) return message;
+    final host = Uri.parse(service.baseUrl).host;
+    return '$message\n$serviceName · ${model.name} · $host';
+  }
+
+  bool canRetry(AiConversation? chat, AiRun run) {
+    if (run.error == null || chat == null) return false;
+    try {
+      return chat.canRetry(run, configuration);
+    } on AiFailure {
+      // Keep local answers readable if the saved configuration is unusable.
+      return false;
+    }
+  }
 
   @override
   bool operator ==(Object other) =>
@@ -2080,34 +2149,10 @@ class AiChatModelOption {
   int get hashCode => Object.hash(serviceId, model.id);
 }
 
-List<AiChatModelOption> aiChatModelOptions(AiCredentialCatalog catalog) => [
-  for (final credentials in catalog.services)
-    for (final model in credentials.service.textModels)
-      AiChatModelOption(credentials, model),
+List<AiChatModelOption> aiChatModelOptions(AiModelCatalog catalog) => [
+  for (final service in catalog.services)
+    for (final model in service.textModels) AiChatModelOption(service, model),
 ];
-
-AiChatModelOption? _defaultModel(
-  AiCredentialCatalog catalog,
-  AiRunKind kind, {
-  AiChatModelOption? current,
-}) {
-  final options = aiChatModelOptions(catalog);
-  if (options.isEmpty) return null;
-  if (current != null && options.contains(current)) {
-    return options.firstWhere((value) => value == current);
-  }
-  final serviceId = kind == AiRunKind.summary
-      ? catalog.defaultSummaryServiceId
-      : catalog.defaultChatServiceId;
-  final modelId = kind == AiRunKind.summary
-      ? catalog.defaultSummaryModelId
-      : catalog.defaultChatModelId;
-  return options
-      .where(
-        (value) => value.serviceId == serviceId && value.model.id == modelId,
-      )
-      .firstOrNull;
-}
 
 String _runStatus(AiRunStatus status) => switch (status) {
   AiRunStatus.running => l10n.generating,
