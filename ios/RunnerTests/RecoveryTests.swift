@@ -87,6 +87,24 @@ extension RunnerTests {
     XCTAssertTrue(fileManagerExists(part.appendingPathExtension("quarantine")))
   }
 
+  func testRecordingEventKeepsIdentityWhenMetadataReadFails() throws {
+    let url = try interruptedRecording("event_identity")
+    let store = try SessionStore(directoryURL: url, create: false)
+    XCTAssertEqual(store.recordingEventMetadata()["state"] as? String, "recording")
+    var connection: OpaquePointer?
+    XCTAssertEqual(sqlite3_open(store.databaseURL.path, &connection), SQLITE_OK)
+    let database = try XCTUnwrap(connection)
+    defer { sqlite3_close(database) }
+    let fault = "ALTER TABLE session RENAME TO unavailable_session;"
+    XCTAssertEqual(sqlite3_exec(database, fault, nil, nil, nil), SQLITE_OK)
+    XCTAssertThrowsError(try store.snapshot())
+    let metadata = store.recordingEventMetadata()
+    XCTAssertEqual(metadata["sessionId"] as? String, store.sessionID)
+    XCTAssertEqual(metadata["directory"] as? String, url.path)
+    XCTAssertNil(metadata["state"])
+    XCTAssertNil(metadata["lastCommittedSample"])
+  }
+
   func testRecoveryRejectsSQLiteFailureAfterFirstChunk() throws {
     let url = try interruptedRecording("sqlite")
     let store = try SessionStore(directoryURL: url, create: false)
@@ -125,6 +143,9 @@ extension RunnerTests {
       XCTAssertEqual(result["rpoHasGap"] as? Bool, true)
       XCTAssertEqual(result["rpoPass"] as? Bool, false)
       let reopened = try SessionStore(directoryURL: url, create: false)
+      let summary = try reopened.productSummary()
+      XCTAssertTrue(summary["hasConfirmedGaps"] as? Bool == true)
+      XCTAssertNil(summary["recoveryGapUnconfirmed"])
       XCTAssertEqual(try reopened.chunks().count, 3)
       XCTAssertTrue(
         FileManager.default.fileExists(atPath: url.appendingPathComponent("audio/chunk_2.pcm").path)
@@ -215,6 +236,9 @@ extension RunnerTests {
       }
       XCTAssertEqual(reopened["state"] as? String, "completed")
       XCTAssertEqual(reopened["lastCommittedSample"] as? Int64, 48_000)
+      let summary = try SessionStore(directoryURL: url, create: false).productSummary()
+      XCTAssertEqual(summary["recoveryGapUnconfirmed"] as? Bool, true)
+      XCTAssertEqual(summary["hasConfirmedGaps"] as? Bool, false)
     }
   }
 
@@ -255,6 +279,8 @@ extension RunnerTests {
       try writeProbe(observedSamples: 48_000 + delta, to: url)
       let preview = try XCTUnwrap(RecoveryCoordinator().scan(rootURL: rootURL).first)
       let result = try RecoveryCoordinator().recover(directoryPath: url.path)
+      let summary = try SessionStore(directoryURL: url, create: false).productSummary()
+      XCTAssertNil(summary["recoveryGapUnconfirmed"])
       for snapshot in [preview, result] {
         XCTAssertEqual(snapshot["rpoKnown"] as? Bool, true)
         XCTAssertEqual(snapshot["rpoHasGap"] as? Bool, delta > 0)

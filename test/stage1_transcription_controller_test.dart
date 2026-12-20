@@ -1137,6 +1137,42 @@ void main() {
   });
 
   test(
+    'iOS terminal fallback releases the worker before the next recording',
+    () async {
+      final bridge = _ControllerBridge();
+      final provider = _ControllerProvider();
+      final controller = Stage1TranscriptionController(
+        bridge: bridge,
+        provider: provider,
+      );
+      addTearDown(bridge.close);
+      addTearDown(controller.dispose);
+      await controller.initialize();
+      bridge.emit(_snapshot(state: 'recording', sessionId: 'a'));
+      await controller.drainRuntimeEvents();
+      expect(controller.activeSessionId, 'a');
+
+      // The store may no longer be readable. Only in-memory fields remain.
+      bridge.emit(
+        CaptureSnapshot.fromMap({
+          'state': 'completed_with_gaps',
+          'sessionId': 'a',
+          'directory': '/tmp/a',
+          'error': 'Storage error',
+        }),
+      );
+      await controller.drainRuntimeEvents();
+      expect(provider.endCount, 1);
+      expect(controller.hasActiveWork, isFalse);
+
+      bridge.emit(_snapshot(state: 'recording', sessionId: 'b'));
+      await controller.drainRuntimeEvents();
+      expect(controller.activeSessionId, 'b');
+      expect(controller.activeDirectory, '/tmp/b');
+    },
+  );
+
+  test(
     'controlled terminal state ends ASR without session_stopped event',
     () async {
       final bridge = _ControllerBridge();

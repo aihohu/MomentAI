@@ -1039,6 +1039,12 @@ final class SessionStore {
     )
   }
 
+  // Even when SQLite is unavailable, terminal events must identify the
+  // recording that owns the transcription worker. Explicit reads still throw.
+  func recordingEventMetadata() -> [String: Any] {
+    (try? snapshot()) ?? ["sessionId": sessionID, "directory": directoryURL.path]
+  }
+
   func snapshot() throws -> [String: Any] {
     let statement = try prepare(
       """
@@ -1087,7 +1093,7 @@ final class SessionStore {
       ["completed", "completed_with_gaps"].contains(state)
       && durationSamples > 0
 
-    return [
+    var summary: [String: Any] = [
       "sessionId": snapshot["sessionId"] ?? sessionID,
       "directory": directoryURL.path,
       "title": snapshot["title"] ?? "",
@@ -1112,6 +1118,15 @@ final class SessionStore {
       "hasTranscriptionGaps": try hasPendingTranscriptionGaps(),
       "exportAvailable": exportAvailable,
     ]
+    // This is local recovery evidence only. Never reinterpret an imported
+    // session, an ordinary completion, or a confirmed loss as an unknown tail.
+    if state == "completed", (snapshot["recoveryCount"] as? Int64 ?? 0) > 0,
+      let report = try? recoveryReport(), report.status == state,
+      report.lastCommittedSample == durationSamples, !report.rpoKnown, !report.rpoHasGap
+    {
+      summary["recoveryGapUnconfirmed"] = true
+    }
+    return summary
   }
 
   private func hasPendingTranscriptionGaps() throws -> Bool {
