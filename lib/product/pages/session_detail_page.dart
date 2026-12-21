@@ -167,7 +167,7 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
       !widget.coordinator.hasActiveCapture &&
       !widget.coordinator.isBusy &&
       !widget.coordinator.isModelOperationActive &&
-      _transcriptionPhase == TranscriptionPhase.idle;
+      !_transcriptionPhase.isProcessing;
 
   bool get _usesCloudFullText =>
       _controller.hasCloudFullText &&
@@ -176,7 +176,9 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
       !_session.hasTranscriptionGaps;
 
   String get _refineLabel =>
-      _controller.fullTextRefinement.document == null && !_usesCloudFullText
+      _transcriptionPhase != TranscriptionPhase.incomplete &&
+          _controller.fullTextRefinement.document == null &&
+          !_usesCloudFullText
       ? (_session.transcriptCount == 0
             ? l10n.transcribeRecording
             : l10n.manualRefinementStart)
@@ -312,7 +314,7 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
 
   void _syncTranscriptionPolling() {
     final processing =
-        _transcriptionPhase != TranscriptionPhase.idle ||
+        _transcriptionPhase.isProcessing ||
         _controller.fullTextRefinement.status ==
             FullTextRefinementStatus.processing;
     if (processing) {
@@ -451,9 +453,9 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
       await _aiEngine.ensureLoaded();
       if (_aiEngine.catalog.defaultSummaryModelId == null) return;
       while (!coordinator.isDisposed && preference.automatic) {
-        if (gateway.transcriptionPhase(saved.sessionId) ==
-                TranscriptionPhase.idle &&
-            !coordinator.hasActiveCapture) {
+        final phase = gateway.transcriptionPhase(saved.sessionId);
+        if (phase == TranscriptionPhase.incomplete) return;
+        if (phase == TranscriptionPhase.idle && !coordinator.hasActiveCapture) {
           final refinement = await gateway.fullTextRefinement(saved.directory);
           if (refinement.status != FullTextRefinementStatus.processing) break;
         }
@@ -529,10 +531,15 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
     required bool automatic,
   }) async {
     final sessionId = _session.sessionId;
+    // This job can outlive the detail page. Check again after asynchronous
+    // reads and immediately before sending, even if a prompt was accepted.
+    bool ready() =>
+        !coordinator.isDisposed &&
+        gateway.transcriptionPhase(sessionId) == TranscriptionPhase.idle;
     try {
       await _aiEngine.ensureLoaded();
       if ((!automatic && !mounted) ||
-          coordinator.isDisposed ||
+          !ready() ||
           !_aiEngine.loaded ||
           _aiEngine.busy ||
           _aiEngine.document.runs.any((r) => r.kind == AiRunKind.summary)) {
@@ -548,7 +555,7 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
         gateway: gateway,
         expectedRecording: _session,
       );
-      if (source.text.trim().isEmpty || coordinator.isDisposed) return;
+      if (source.text.trim().isEmpty || !ready()) return;
       var rememberChoice = false;
       if (!automatic) {
         if (!mounted) return;
@@ -599,7 +606,7 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
         );
         if (choice != true || !mounted) return;
       }
-      if (automatic && !preference.automatic) return;
+      if (!ready() || (automatic && !preference.automatic)) return;
       if (mounted) setState(() => _selectedView = RecordContentView.aiSummary);
       await _aiServices.runPostRecordingTask(_aiEngine, () async {
         final currentSource = await loadSessionAiSource(
@@ -608,7 +615,9 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
           gateway: gateway,
           expectedRecording: _session,
         );
-        if (currentSource.text.trim().isEmpty || _aiEngine.busy) return;
+        if (currentSource.text.trim().isEmpty || _aiEngine.busy || !ready()) {
+          return;
+        }
         final request = await _aiEngine.prepare(
           currentSource,
           AiRunKind.summary,
@@ -624,7 +633,7 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
             throw AiFailure(l10n.postAiPreferenceError);
           }
         }
-        if (coordinator.isDisposed ||
+        if (!ready() ||
             (automatic && !preference.automatic) ||
             _aiEngine.document.runs.any(
               (run) => run.kind == AiRunKind.summary,
@@ -1085,6 +1094,7 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
         const SizedBox(height: 12),
         _TranscriptionBanner(
           phase: _transcriptionPhase,
+          onRetry: _canRefine ? _startManualRefinement : null,
           failed:
               _controller.fullTextRefinement.status ==
               FullTextRefinementStatus.failed,
@@ -1125,7 +1135,9 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
               ),
           ],
         ),
-      if (_selectedView == RecordContentView.fullText && !_usesCloudFullText)
+      if (_selectedView == RecordContentView.fullText &&
+          !_usesCloudFullText &&
+          _transcriptionPhase != TranscriptionPhase.incomplete)
         Align(
           alignment: AlignmentDirectional.centerEnd,
           child: TextButton.icon(
@@ -2213,7 +2225,7 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
       _canMutateSession &&
       !_deleting &&
       !_manualRefinementBusy &&
-      _transcriptionPhase == TranscriptionPhase.idle &&
+      !_transcriptionPhase.isProcessing &&
       !_controller.exporting &&
       !_controller.sharing &&
       !widget.coordinator.isBusy;
@@ -2840,7 +2852,13 @@ class _IntegrityWarning extends StatelessWidget {
 }
 
 class _TranscriptionBanner extends StatelessWidget {
-  const _TranscriptionBanner({required this.phase, required this.failed});
+  const _TranscriptionBanner({
+    required this.phase,
+    required this.failed,
+    required this.onRetry,
+  });
+
+  final VoidCallback? onRetry;
 
   final TranscriptionPhase phase;
   final bool failed;
@@ -2848,6 +2866,31 @@ class _TranscriptionBanner extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final strings = context.strings;
+    if (phase == TranscriptionPhase.incomplete) {
+      return Semantics(
+        liveRegion: true,
+        child: Container(
+          padding: const EdgeInsetsDirectional.fromSTEB(14, 8, 8, 8),
+          decoration: BoxDecoration(
+            color: context.productColors.tertiaryContainer,
+            borderRadius: BorderRadius.circular(16),
+          ),
+          child: OverflowBar(
+            alignment: MainAxisAlignment.spaceBetween,
+            overflowAlignment: OverflowBarAlignment.end,
+            spacing: ProductMetrics.inlineGap,
+            children: [
+              Text(strings.transcriptWriteIncomplete),
+              TextButton(
+                key: const Key('retry-incomplete-transcription'),
+                onPressed: onRetry,
+                child: Text(strings.transcribeRecordingAgain),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
     final showFailure = phase == TranscriptionPhase.idle && failed;
     final message = showFailure
         ? strings.transcriptProcessingFailed

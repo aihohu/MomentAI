@@ -226,9 +226,17 @@ class BailianRecording extends ChangeNotifier {
   }
 
   /// Audio gating is synchronous even while text from an earlier task drains.
-  Future<void> observe(CaptureSnapshot snapshot) => _observe(snapshot);
+  /// On stop, report unsaved sentences once, after all retries are exhausted.
+  Future<void> observe(
+    CaptureSnapshot snapshot, {
+    VoidCallback? onUnsavedTranscript,
+  }) => _observe(snapshot, onUnsavedTranscript: onUnsavedTranscript);
 
-  Future<void> _observe(CaptureSnapshot snapshot, {BailianConnection? grant}) {
+  Future<void> _observe(
+    CaptureSnapshot snapshot, {
+    BailianConnection? grant,
+    VoidCallback? onUnsavedTranscript,
+  }) {
     if (!snapshot.bailianRealtime ||
         snapshot.sessionId.isEmpty ||
         snapshot.sessionId == _lastClosed) {
@@ -279,6 +287,7 @@ class BailianRecording extends ChangeNotifier {
       return _finish(
         active,
         min(active.water, localFrom ?? active.water),
+        onUnsavedTranscript: onUnsavedTranscript,
       ).whenComplete(() {
         if (_active == active) {
           _active = null;
@@ -297,8 +306,15 @@ class BailianRecording extends ChangeNotifier {
     return Future.value();
   }
 
-  Future<void> _finish(_Recording recording, int committed) async {
-    final missing = await recording.end(committed);
+  Future<void> _finish(
+    _Recording recording,
+    int committed, {
+    VoidCallback? onUnsavedTranscript,
+  }) async {
+    final missing = await recording.end(
+      committed,
+      onUnsavedTranscript: onUnsavedTranscript,
+    );
     if (missing.isNotEmpty) _unwrittenGaps[recording.directory] = missing;
   }
 
@@ -323,7 +339,11 @@ Future<void> _commitGap(
   payload: {'fromSample': range.start, 'toSample': range.end},
 );
 
-typedef _PendingWrite = ({GapRange range, Future<void> Function() write});
+typedef _PendingWrite = ({
+  GapRange range,
+  Future<void> Function() write,
+  bool isTranscript,
+});
 
 class _Recording {
   _Recording(
@@ -452,10 +472,11 @@ class _Recording {
             modelId: target.modelId,
             isFinal: true,
           );
-          _queue((
-            start: start,
-            end: end,
-          ), () => bridge.commitTranscriptSegment(segment));
+          _queue(
+            (start: start, end: end),
+            () => bridge.commitTranscriptSegment(segment),
+            isTranscript: true,
+          );
         }
       },
       onClose: ({required clean, required credentialsRejected}) {
@@ -563,7 +584,10 @@ class _Recording {
     _setStatus(BailianStatus.reconnecting);
   }
 
-  Future<Set<GapRange>> end(int committed) async {
+  Future<Set<GapRange>> end(
+    int committed, {
+    VoidCallback? onUnsavedTranscript,
+  }) async {
     suspend();
     await Future.wait(_tasks.map((task) => task.done.future).toList());
     _gap(nextSample, committed);
@@ -571,12 +595,14 @@ class _Recording {
     advanceWater(committed);
     await Future.wait([_writes, _usageWrites]);
     final missing = <GapRange>{};
+    var unsavedTranscript = false;
     for (final item in _failedWrites) {
       try {
         // Both native stores upsert by segment id. Retrying here cannot add
         // another copy if only the acknowledgement was lost.
         await item.write();
       } catch (_) {
+        if (item.isTranscript) unsavedTranscript = true;
         missing.add(item.range);
       }
     }
@@ -594,6 +620,7 @@ class _Recording {
         // The next read will retry just these coordinates.
       }
     }
+    if (unsavedTranscript) onUnsavedTranscript?.call();
     return missing;
   }
 
@@ -628,8 +655,16 @@ class _Recording {
     _queue(range, () => _commitGap(bridge, directory, range));
   }
 
-  void _queue(GapRange range, Future<void> Function() write) {
-    _pendingWrites.add((range: range, write: write));
+  void _queue(
+    GapRange range,
+    Future<void> Function() write, {
+    bool isTranscript = false,
+  }) {
+    _pendingWrites.add((
+      range: range,
+      write: write,
+      isTranscript: isTranscript,
+    ));
     advanceWater(water);
   }
 

@@ -773,6 +773,7 @@ void main() {
         ]);
         expect(controller.catchUpRequired, isTrue);
         expect(controller.error, isNotNull);
+        expect(controller.hasIncompleteTranscript('session_stage1'), isTrue);
         controller.dispose();
 
         Future<RecoveryTranscriptionResult> restart() async {
@@ -856,6 +857,104 @@ void main() {
       expect(bridge.persistedEventTypes, isEmpty);
       expect(controller.catchUpRequired, isTrue);
       expect(refinement.requests, isEmpty);
+    },
+  );
+
+  test(
+    'a partial live transcript is blocked until a full retry succeeds',
+    () async {
+      const id = 'session_stage1';
+      final bridge = _ControllerBridge()..failCommitOnceAt = 24000;
+      final provider = _MultiSegmentRecovery();
+      final service = _SlowRefinement();
+      final controller = Stage1TranscriptionController(
+        bridge: bridge,
+        provider: provider,
+        fullTextRefinementService: service,
+      );
+      final gateway = ProductSessionExperienceGateway(
+        _UnusedMedia(),
+        transcriptionController: controller,
+      );
+      addTearDown(bridge.close);
+      addTearDown(controller.dispose);
+      await controller.initialize();
+      bridge.emit(_snapshot(state: 'recording'));
+      await controller.drainRuntimeEvents();
+      await provider.transcribeCommittedChunks([_chunk(1), _chunk(2)]);
+      bridge.emit(_snapshot(state: 'completed'));
+      await controller.drainRuntimeEvents();
+      expect(bridge.writeAttempts, [16000, 24000]);
+      expect(bridge.timelineItems.single.text, 'segment 16000');
+      expect(gateway.transcriptionPhase(id), TranscriptionPhase.incomplete);
+      expect(gateway.isTranscriptionFinishing(id), isFalse);
+      expect(service.requests, isEmpty);
+
+      bridge.emit(
+        _snapshot(state: 'recording', sessionId: 'next', recordingOnly: true),
+      );
+      await controller.drainRuntimeEvents();
+      expect(
+        gateway.transcriptionPhase('next'),
+        TranscriptionPhase.transcribing,
+      );
+      expect(gateway.transcriptionPhase(id), TranscriptionPhase.incomplete);
+      bridge.emit(
+        _snapshot(state: 'completed', sessionId: 'next', recordingOnly: true),
+      );
+      await controller.drainRuntimeEvents();
+      expect(gateway.transcriptionPhase('next'), TranscriptionPhase.idle);
+
+      Future<void> retry(PostTranscriptionRun run) => gateway.refineFullText(
+        sessionId: id,
+        directory: '/tmp/$id',
+        run: run,
+      );
+      await expectLater(
+        retry(PostTranscriptionRun(PostLanguage.auto)..cancel()),
+        throwsA(isA<PostTranscriptionCancelled>()),
+      );
+      expect(gateway.transcriptionPhase(id), TranscriptionPhase.incomplete);
+      bridge.timelineFailuresRemaining = 3;
+      await expectLater(
+        retry(PostTranscriptionRun(PostLanguage.auto)),
+        throwsStateError,
+      );
+      expect(gateway.transcriptionPhase(id), TranscriptionPhase.incomplete);
+
+      final job = retry(PostTranscriptionRun(PostLanguage.auto));
+      expect(gateway.transcriptionPhase(id).isProcessing, isTrue);
+      service.first.complete(
+        RefinedFullTextDocument.fromMap({
+          'sessionId': id,
+          'fullText': 'Complete text',
+          'sourceAudioSamples': 48000,
+        }),
+      );
+      await job;
+      expect(service.requests.single.forceRebuild, isTrue);
+      expect(gateway.transcriptionPhase(id), TranscriptionPhase.idle);
+    },
+  );
+
+  test(
+    'successful recovery clears only the failed transcription it covers',
+    () async {
+      const id = 'session_stage1';
+      final bridge = _ControllerBridge()..failCommitOnceAt = 24000;
+      final controller = Stage1TranscriptionController(
+        bridge: bridge,
+        provider: _MultiSegmentRecovery(),
+      );
+      addTearDown(bridge.close);
+      addTearDown(controller.dispose);
+      Future<RecoveryTranscriptionResult> recover() => controller
+          .recoverSessionTranscription(sessionId: id, directory: '/tmp/$id');
+      await expectLater(recover(), throwsStateError);
+      expect(controller.hasIncompleteTranscript(id), isTrue);
+      expect((await recover()).fromSample, 24000);
+      expect(controller.hasIncompleteTranscript(id), isFalse);
+      expect(bridge.writeAttempts, [16000, 24000, 24000, 32000, 40000]);
     },
   );
 

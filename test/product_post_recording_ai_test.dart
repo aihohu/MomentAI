@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:momentai/core/ai/ai_models.dart';
+import 'package:momentai/core/session/session_experience_gateway.dart';
 import 'package:momentai/domain/session/session_summary.dart';
 import 'package:momentai/l10n/app_localization.dart';
 import 'package:momentai/product/ai_services.dart';
@@ -196,6 +197,169 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     });
   }
+
+  group('incomplete recording transcript', () {
+    late FakeSessionRepository repository;
+    late FakeSessionExperienceGateway experience;
+    late InterviewAiProvider provider;
+    late ShellAiDocument store;
+
+    Future<void> openApp(WidgetTester tester, {required bool automatic}) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(402, 874);
+      addTearDown(tester.view.reset);
+      repository = FakeSessionRepository(activeSessionTranscriptCount: 1);
+      experience = FakeSessionExperienceGateway(
+        timeline: [captureTranscript(0)],
+      );
+      provider = InterviewAiProvider(['访谈总结'].iterator);
+      store = ShellAiDocument();
+      await tester.pumpWidget(
+        productTestApp(
+          repository,
+          FakeCaptureGateway(),
+          postRecordingAiPreference: _MemoryPostAi()..automatic = automatic,
+          experience: experience,
+          aiServices: AiServices(
+            credentials: ShellCredentials(_postRecordingCatalog('first')),
+            provider: provider,
+            documentStore: (_) => store,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> saveRecording(WidgetTester tester) async {
+      await startProductCapture(tester);
+      await tester.tap(find.byKey(const Key('end-product-recording')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('confirm-end-product-recording')));
+    }
+
+    for (final automatic in [false, true]) {
+      testWidgets(
+        'keeps retry and manual summary without prompting or sending (automatic: $automatic)',
+        (tester) async {
+          await openApp(tester, automatic: automatic);
+          experience.phaseOverride = TranscriptionPhase.incomplete;
+          await saveRecording(tester);
+          await tester.pumpAndSettle();
+          await tester.pump(const Duration(seconds: 5));
+          await tester.pumpAndSettle();
+          expect(find.text(l10n.transcriptWriteIncomplete), findsOneWidget);
+          expect(find.byKey(const Key('post-ai-generate')), findsNothing);
+          expect(provider.lastPayload, isEmpty);
+          expect(store.last, isNull);
+
+          await tester.tap(
+            find.byKey(const Key('retry-incomplete-transcription')),
+          );
+          await tester.pumpAndSettle();
+          expect(
+            find.byKey(const Key('confirm-fulltext-refinement')),
+            findsOneWidget,
+          );
+          await tester.tap(find.text(l10n.cancel).last);
+          await tester.pumpAndSettle();
+          await tester.tap(find.byKey(const Key('detail-ai-summary-tab')));
+          await tester.pumpAndSettle();
+          final generate = find.byKey(const Key('ai-generate'));
+          await tester.ensureVisible(generate);
+          await tester.pumpAndSettle();
+          expect(provider.lastPayload, isEmpty);
+          await tester.tap(generate);
+          await tester.pumpAndSettle();
+          expect(provider.lastPayload, contains('第 1 段实时转写内容'));
+          expect(store.last!.runs.single.status, AiRunStatus.complete);
+        },
+      );
+    }
+
+    testWidgets(
+      'rechecks the transcript when the recording prompt is accepted',
+      (tester) async {
+        await openApp(tester, automatic: false);
+        await saveRecording(tester);
+        await tester.pumpAndSettle();
+        final confirm = find.byKey(const Key('post-ai-generate'));
+        expect(confirm, findsOneWidget);
+        experience.phaseOverride = TranscriptionPhase.incomplete;
+        await tester.tap(confirm);
+        await tester.pumpAndSettle();
+        expect(provider.lastPayload, isEmpty);
+        expect(store.last, isNull);
+      },
+    );
+
+    testWidgets(
+      'a successful retry enables a summary with the recovered text',
+      (tester) async {
+        await openApp(tester, automatic: true);
+        experience.phaseOverride = TranscriptionPhase.incomplete;
+        await saveRecording(tester);
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const Key('retry-incomplete-transcription')),
+        );
+        await tester.pumpAndSettle();
+        experience.timelineItems.add(captureTranscript(1));
+        await tester.tap(find.byKey(const Key('confirm-fulltext-refinement')));
+        await tester.pumpAndSettle();
+        expect(experience.manualRefinementCount, 1);
+        expect(find.text(l10n.transcriptWriteIncomplete), findsNothing);
+        expect(provider.lastPayload, isEmpty);
+        await tester.tap(find.byKey(const Key('detail-ai-summary-tab')));
+        await tester.pumpAndSettle();
+        final generate = find.byKey(const Key('ai-generate'));
+        await tester.ensureVisible(generate);
+        await tester.pumpAndSettle();
+        await tester.tap(generate);
+        await tester.pumpAndSettle();
+        expect(provider.lastPayload, contains('第 2 段实时转写内容'));
+        expect(store.last!.runs.single.status, AiRunStatus.complete);
+      },
+    );
+
+    testWidgets('write failure stops a waiting summary after leaving detail', (
+      tester,
+    ) async {
+      await openApp(tester, automatic: true);
+      experience.phaseOverride = TranscriptionPhase.transcribing;
+      await saveRecording(tester);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.pump();
+      expect(find.text(l10n.transcriptProcessingTranscribing), findsOneWidget);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('product-session-detail')), findsNothing);
+
+      experience.phaseOverride = TranscriptionPhase.incomplete;
+      await tester.pump(const Duration(seconds: 3));
+      expect(provider.lastPayload, isEmpty);
+      // A later return to idle must not revive the failed recording's job.
+      experience.phaseOverride = TranscriptionPhase.idle;
+      await tester.pump(const Duration(seconds: 3));
+      expect(provider.lastPayload, isEmpty);
+      expect(store.last, isNull);
+
+      // The capture fake reuses session_active for each recording.
+      repository.items.add(
+        sessionSummary(
+          id: 'session_active',
+          title: '后续访谈',
+          startedAt: DateTime(2026, 8, 18, 16),
+          durationMs: 4000,
+        ),
+      );
+      experience.timelineItems.add(captureTranscript(1));
+      await saveRecording(tester);
+      await tester.pumpAndSettle();
+      expect(provider.lastPayload, contains('第 2 段实时转写内容'));
+      expect(store.last!.runs.single.status, AiRunStatus.complete);
+    });
+  });
 
   for (final path in ['menu', 'back', 'disabled', 'replaced']) {
     testWidgets(

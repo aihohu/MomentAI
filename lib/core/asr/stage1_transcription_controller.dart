@@ -58,6 +58,13 @@ class Stage1TranscriptionController extends ChangeNotifier {
   final _postRuns = <String, PostTranscriptionRun>{};
   PostTranscriptionRun? postRun(String sessionId) => _postRuns[sessionId];
   final _refiningSessions = <String>{};
+
+  // A new capture resets the writer, but a previous recording's summary
+  // may still be waiting in the background. Keep only the affected range.
+  final _unsavedTranscripts = <String, GapRange>{};
+  bool hasIncompleteTranscript(String sessionId) =>
+      _unsavedTranscripts.containsKey(sessionId);
+
   // Re-transcribing can replace text without changing native transcript counts.
   // Query caches only live in this process and need no persisted index.
   final _textRevision = <String, int>{};
@@ -134,7 +141,17 @@ class Stage1TranscriptionController extends ChangeNotifier {
     bailian?.listen();
     _runtimeSubscription = bridge.events.listen((snapshot) {
       final cloudWrites = !snapshot.recordingOnly && snapshot.bailianRealtime
-          ? bailian?.observe(snapshot)
+          ? bailian?.observe(
+              snapshot,
+              onUnsavedTranscript: () {
+                // A cloud failure can be in the middle of the recording.
+                // Replaying only the tail cannot certify the missing prefix.
+                _unsavedTranscripts[snapshot.sessionId] = (
+                  start: 0,
+                  end: snapshot.committedSamples,
+                );
+              },
+            )
           : null;
       _runtimeTail = _runtimeTail
           .then((_) => _handleRuntime(snapshot, cloudWrites))
@@ -342,6 +359,12 @@ class Stage1TranscriptionController extends ChangeNotifier {
           'committedHighWater': committedHighWater,
         },
       );
+      final missing = _unsavedTranscripts[sessionId];
+      if (missing != null &&
+          chunks.first.startSample <= missing.start &&
+          committedHighWater >= missing.end) {
+        _unsavedTranscripts.remove(sessionId);
+      }
       await _finalizeTimeline(sessionId: sessionId, directory: directory);
       recoveryStatus = l10n.recoveredTranscriptionIsCompleteTheOriginalTimeline;
       return RecoveryTranscriptionResult(
@@ -411,13 +434,15 @@ class Stage1TranscriptionController extends ChangeNotifier {
           completion.complete();
           return;
         }
+        final retryWholeRecording =
+            run != null && gap == null && hasIncompleteTranscript(sessionId);
         final document = await service.refine(
           FullTextRefinementRequest(
             sessionId: sessionId,
             directory: directory,
             chunks: List.unmodifiable(chunks),
             timeline: List.unmodifiable(sources),
-            forceRebuild: forceRebuild,
+            forceRebuild: forceRebuild || retryWholeRecording,
             run: run,
           ),
         );
@@ -471,6 +496,11 @@ class Stage1TranscriptionController extends ChangeNotifier {
               },
             );
           }
+        }
+        if (retryWholeRecording &&
+            document.sessionId == sessionId &&
+            document.fullText.trim().isNotEmpty) {
+          _unsavedTranscripts.remove(sessionId);
         }
         _textChanged(sessionId);
         completion.complete();
@@ -971,6 +1001,10 @@ class Stage1TranscriptionController extends ChangeNotifier {
         await bridge.commitTranscriptSegment(segment);
       } catch (error) {
         _segmentWriteError = error;
+        _unsavedTranscripts[segment.sessionId] = (
+          start: segment.startSample,
+          end: segment.endSample,
+        );
         _catchUpFromSample = math.min(
           _catchUpFromSample ?? segment.startSample,
           segment.startSample,

@@ -9,7 +9,15 @@ import '../asr/stage1_transcription_controller.dart';
 import '../speaker/speaker_diarization_service.dart';
 import 'recording_ports.dart';
 
-enum TranscriptionPhase { idle, transcribing, waitingForRefinement, refining }
+enum TranscriptionPhase {
+  idle,
+  transcribing,
+  waitingForRefinement,
+  refining,
+  incomplete;
+
+  bool get isProcessing => this != idle && this != incomplete;
+}
 
 abstract interface class SessionExperienceGateway
     implements TimelineReader, PlaybackPort, SessionExportPort {
@@ -84,8 +92,11 @@ class ProductSessionExperienceGateway
     if (controller.isRefinementPending(sessionId)) {
       return TranscriptionPhase.waitingForRefinement;
     }
-    return controller.isSessionFinishing(sessionId)
-        ? TranscriptionPhase.transcribing
+    if (controller.isSessionFinishing(sessionId)) {
+      return TranscriptionPhase.transcribing;
+    }
+    return controller.hasIncompleteTranscript(sessionId)
+        ? TranscriptionPhase.incomplete
         : TranscriptionPhase.idle;
   }
 

@@ -966,6 +966,10 @@
   "@transcriptProcessingRefining": {
     "description": "Single recording detail status banner: refining"
   },
+  "transcriptWriteIncomplete": "Some transcript text wasn’t saved. You can still play the recording.",
+  "@transcriptWriteIncomplete": {
+    "description": "A transcript write failed. Audio playback and manual transcription remain available."
+  },
   "transcriptProcessingFailed": "Transcript cleanup did not finish. Your transcribed text is still available.",
   "@transcriptProcessingFailed": {
     "description": "Single recording detail status banner: failed"

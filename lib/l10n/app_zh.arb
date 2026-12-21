@@ -4013,6 +4013,10 @@
   "@transcriptProcessingRefining": {
     "description": "Single recording detail status banner: refining"
   },
+  "transcriptWriteIncomplete": "部分转写未保存，仍可回听录音。",
+  "@transcriptWriteIncomplete": {
+    "description": "A transcript write failed. Audio playback and manual transcription remain available."
+  },
   "transcriptProcessingFailed": "全文整理未完成，已转写内容仍可使用",
   "@transcriptProcessingFailed": {
     "description": "Single recording detail status banner: failed"
