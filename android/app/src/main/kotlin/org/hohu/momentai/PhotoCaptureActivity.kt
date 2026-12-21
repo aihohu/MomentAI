@@ -222,7 +222,12 @@ class PhotoCaptureActivity :
             val id = manager.cameraIdList.firstOrNull {
                 manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) ==
                     CameraCharacteristics.LENS_FACING_BACK
-            } ?: error(NativeStrings.text(R.string.native_the_rear_camera_is_unavailable_23))
+            }
+            if (id == null) {
+                opening = false
+                fatal(NativeStrings.text(R.string.native_the_rear_camera_is_unavailable_23))
+                return
+            }
             val properties = manager.getCameraCharacteristics(id)
             this.properties = properties
             configureCameraControls(properties)
@@ -299,13 +304,8 @@ class PhotoCaptureActivity :
                                     try {
                                         refreshPreview()
                                         shutter.isEnabled = !busy
-                                    } catch (failure: Exception) {
-                                        fatal(
-                                            failure.message
-                                                ?: NativeStrings.text(
-                                                    R.string.native_camera_preview_failed_25
-                                                )
-                                        )
+                                    } catch (_: Exception) {
+                                        fatal(NativeStrings.text(R.string.native_camera_preview_failed_25))
                                     }
                                 }
                                 override fun onConfigureFailed(session: CameraCaptureSession) {
@@ -335,22 +335,15 @@ class PhotoCaptureActivity :
                         if (token ==
                             generation
                         ) {
-                            fatal(
-                                NativeStrings.text(
-                                    R.string.native_the_camera_is_temporarily_unavailable_s_28,
-                                    (error).toString()
-                                )
-                            )
+                            fatal(NativeStrings.text(R.string.camera_unavailable))
                         }
                     }
                 },
                 main
             )
-        } catch (failure: Exception) {
+        } catch (_: Exception) {
             opening = false
-            fatal(
-                failure.message ?: NativeStrings.text(R.string.native_could_not_open_the_camera_29)
-            )
+            fatal(NativeStrings.text(R.string.native_could_not_open_the_camera_29))
         }
     }
 
@@ -474,8 +467,8 @@ class PhotoCaptureActivity :
                 request.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
             }
             session.setRepeatingRequest(request.build(), null, main)
-        } catch (failure: Exception) {
-            fatal(failure.message ?: NativeStrings.text(R.string.native_camera_preview_failed_25))
+        } catch (_: Exception) {
+            fatal(NativeStrings.text(R.string.native_camera_preview_failed_25))
         }
     }
 
@@ -512,13 +505,14 @@ class PhotoCaptureActivity :
                     )
                     return@fold
                 }
+                val camera = device
+                val reader = images
+                val session = captureSession
+                if (camera == null || reader == null || session == null) {
+                    failPending(NativeStrings.text(R.string.native_the_camera_was_closed_31))
+                    return@fold
+                }
                 try {
-                    val camera =
-                        device
-                            ?: error(NativeStrings.text(R.string.native_the_camera_was_closed_31))
-                    val reader =
-                        images
-                            ?: error(NativeStrings.text(R.string.native_the_camera_was_closed_31))
                     val request = camera.createCaptureRequest(
                         CameraDevice.TEMPLATE_STILL_CAPTURE
                     ).apply {
@@ -533,7 +527,7 @@ class PhotoCaptureActivity :
                         )
                         set(CaptureRequest.JPEG_QUALITY, 90.toByte())
                     }
-                    captureSession!!.capture(
+                    session.capture(
                         request.build(),
                         object : CameraCaptureSession.CaptureCallback() {
                             override fun onCaptureFailed(session: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) {
@@ -558,16 +552,12 @@ class PhotoCaptureActivity :
                             )
                         }
                     }, 10000)
-                } catch (failure: Exception) {
-                    failPending(
-                        failure.message
-                            ?: NativeStrings.text(R.string.native_could_not_take_the_photo_34)
-                    )
+                } catch (_: Exception) {
+                    failPending(NativeStrings.text(R.string.native_could_not_take_the_photo_try_again_32))
                 }
             }, {
                 busy = false
-                status.text =
-                    NativeStrings.text(R.string.native_not_saved_s_35, (it.message).toString())
+                status.text = NativeStrings.text(R.string.camera_save_failed)
                 shutter.isEnabled =
                     foreground
                 if (finishRequested) finishResult()
@@ -595,12 +585,7 @@ class PhotoCaptureActivity :
                     foreground
                 if (finishRequested) finishResult()
             } else {
-                failPending(
-                    NativeStrings.text(
-                        R.string.native_could_not_save_the_photo_s_36,
-                        (result.exceptionOrNull()?.message).toString()
-                    )
-                )
+                failPending(NativeStrings.text(R.string.camera_save_failed))
             }
         }
     }

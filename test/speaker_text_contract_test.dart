@@ -161,9 +161,9 @@ void main() {
       createdAt: now,
     );
     final request = AiPreparedRequest.create(
-      credentials: AiCredentials(
-        AiConfiguration(baseUrl: 'https://example.test/v1', model: 'test'),
-        'not-real',
+      configuration: AiConfiguration(
+        baseUrl: 'https://example.test/v1',
+        model: 'test',
       ),
       source: current,
       kind: AiRunKind.chat,

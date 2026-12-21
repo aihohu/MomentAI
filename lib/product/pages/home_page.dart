@@ -8,8 +8,9 @@ import '../../core/asr/bailian_settings.dart';
 import '../../core/models/local_model_manager.dart';
 import '../../core/session/session_experience_gateway.dart';
 import '../../core/system/product_system_gateway.dart';
+import '../../domain/session/capture_snapshot.dart';
+import '../../domain/session/recovery.dart';
 import '../../domain/session/session_summary.dart';
-import '../../poc/poc_bridge.dart';
 import '../ai_services.dart';
 import '../app_coordinator.dart';
 import '../home_preferences.dart';
@@ -519,7 +520,7 @@ class _ProductHomePageState extends State<ProductHomePage> {
 class _ActiveCaptureCard extends StatelessWidget {
   const _ActiveCaptureCard({required this.snapshot, required this.onTap});
 
-  final PoCSnapshot snapshot;
+  final CaptureSnapshot snapshot;
   final VoidCallback onTap;
 
   @override

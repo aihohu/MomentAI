@@ -10,6 +10,7 @@ import java.text.ParsePosition
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.UUID
+import org.json.JSONObject
 
 /** Serial-queue only. Imports become visible with one same-volume directory rename. */
 internal class SessionArchive(
@@ -35,11 +36,7 @@ internal class SessionArchive(
     )
     private var pending: Pending? = null
     private fun space(bytes: Long) {
-        require(freeBytes() >= bytes + SessionStore.MINIMUM_FREE_BYTES) {
-            NativeStrings.text(
-                R.string.native_not_enough_storage_leave_at_least_512_mib_free_and_try_again_65
-            )
-        }
+        if (freeBytes() < bytes + SessionStore.MINIMUM_FREE_BYTES) throw TransferFailure(TransferIssue.SPACE)
     }
     fun cancel() {
         pending?.job?.deleteRecursively()
@@ -73,20 +70,14 @@ internal class SessionArchive(
     }
 
     fun share(id: String, format: String, readingText: String? = null): File {
-        require(format in setOf("text", "markdown", "audio", "original")) {
-            NativeStrings.text(R.string.native_unsupported_sharing_format_67)
-        }
+        if (format !in setOf("text", "markdown", "audio", "original")) throw TransferFailure(TransferIssue.UNSUPPORTED)
         purgeExpiredOriginalShares()
         return store(id).use { store ->
-            require(store.status() in setOf("completed", "completed_with_gaps")) {
-                NativeStrings.text(R.string.native_finish_recording_first_68)
-            }
+            if (store.status() !in setOf("completed", "completed_with_gaps")) throw TransferFailure(TransferIssue.BUSY)
             if (format == "original") {
-                val source = requireNotNull(ImportedAudioOriginal.read(store.directory)) {
-                    NativeStrings.text(R.string.share_original_unavailable)
-                }
+                val source = ImportedAudioOriginal.read(store.directory) ?: throw TransferFailure(TransferIssue.UNAVAILABLE)
                 val expected = source.file.length()
-                require(expected > 0) { NativeStrings.text(R.string.share_original_unavailable) }
+                if (expected <= 0) throw TransferFailure(TransferIssue.UNAVAILABLE)
                 space(expected)
                 exportRoot.mkdirs()
                 val job = File(exportRoot, "${id}_original_${UUID.randomUUID()}")
@@ -94,8 +85,8 @@ internal class SessionArchive(
                 try {
                     val output = File(job, source.name)
                     val size = source.file.inputStream().use { copy(it, output, expected) }
-                    check(size == expected && StoredSessionZip.sha(output) == source.hash) {
-                        NativeStrings.text(R.string.share_original_unavailable)
+                    if (size != expected || StoredSessionZip.sha(output) != source.hash) {
+                        throw TransferFailure(TransferIssue.UNAVAILABLE)
                     }
                     return@use output
                 } catch (failure: Exception) {
@@ -152,18 +143,70 @@ internal class SessionArchive(
             file.delete()
         }
     }
+
+    // Recovery retains the original rows. The playback timeline hides the damaged
+    // tail, so checking that projection alone could silently drop user content.
+    private fun checkArchiveBounds(store: SessionStore, samples: Long, captures: List<JsonMap>) {
+        fun checkSample(value: Long) {
+            if (value !in 0L..samples) throw TransferFailure(TransferIssue.AUDIO_BOUNDARY)
+        }
+        for (row in captures) {
+            if (row["captureState"] == "committed") checkSample((row["sampleOffset"] as Number).toLong())
+        }
+        val transcripts = "SELECT start_sample,end_sample FROM transcript_segments ORDER BY start_sample"
+        store.db.rawQuery(transcripts, null).use { rows ->
+            var previousEnd = 0L
+            while (rows.moveToNext()) {
+                val start = rows.getLong(0)
+                val end = rows.getLong(1)
+                if (start < previousEnd || end <= start || end > samples) {
+                    throw TransferFailure(TransferIssue.AUDIO_BOUNDARY)
+                }
+                previousEnd = end
+            }
+        }
+        // Keep the existing filter for diagnostic events outside the playable
+        // prefix. Only transcription events carry additional user text ranges.
+        val gaps = """SELECT sample_offset,payload_json FROM events
+            WHERE type IN ('bailian_transcription_gap','bailian_transcription_gap_filled')"""
+        store.db.rawQuery(gaps, null).use { rows ->
+            while (rows.moveToNext()) {
+                checkSample(rows.getLong(0))
+                val payload = JSONObject(rows.getString(1))
+                if (payload.has("fromSample")) checkSample(payload.optLong("fromSample", -1L))
+                if (payload.has("toSample")) checkSample(payload.optLong("toSample", -1L))
+                val segments = payload.optJSONArray("segments") ?: continue
+                for (i in 0 until segments.length()) {
+                    val segment = segments.optJSONObject(i) ?: continue
+                    if (segment.has("startSample")) checkSample(segment.optLong("startSample", -1L))
+                    if (segment.has("endSample")) checkSample(segment.optLong("endSample", -1L))
+                }
+            }
+        }
+    }
+
     fun export(directory: String): JsonMap = SessionStore(SessionStore.resolve(root, directory)).use { store ->
-        require(store.status() in setOf("completed", "completed_with_gaps")) {
-            NativeStrings.text(R.string.native_finish_recording_first_68)
-        }
+        if (store.status() !in setOf("completed", "completed_with_gaps")) throw TransferFailure(TransferIssue.BUSY)
         val samples = store.highWater()
-        require(samples > 0) { "No verified audio to export." }
-        val imageRows = store.captureEvents().filter {
-            it["type"] == "image" &&
-                it["captureState"] == "committed" && it.num("sampleOffset") <= samples
+        if (samples <= 0) throw TransferFailure(TransferIssue.UNAVAILABLE)
+        val captures = store.captureEvents()
+        checkArchiveBounds(store, samples, captures)
+        val imageRows = captures.filter {
+            it["type"] == "image" && it["captureState"] == "committed"
         }
-        val imageBytes = imageRows.sumOf { it.obj("payload").num("byteCount") }
-        space((samples * 2 + imageBytes + 32 * 1024 * 1024) * 2)
+        // Fail before materializing the WAV or copying images when even an
+        // empty set of metadata would exceed the portable ZIP32 envelope.
+        if (samples > (StoredSessionZip.MAXIMUM_BYTES - 44) / 2) {
+            throw TransferFailure(TransferIssue.TOO_LARGE)
+        }
+        val minimumSize = StoredSessionZip.projectedSize(
+            StoredSessionZip.requiredPaths.map { path ->
+                path to if (path == "audio/session.wav") samples * 2 + 44 else 0L
+            } + imageRows.map { row ->
+                "images/${row.str("eventId")}.jpg" to row.obj("payload").num("byteCount")
+            }
+        )
+        space((minimumSize + 32 * 1024 * 1024) * 2)
         exportRoot.mkdirs()
         val jobName = store.id + "_" + UUID.randomUUID()
         val bundle = File(exportRoot, jobName)
@@ -191,11 +234,8 @@ internal class SessionArchive(
                 val asset = row.obj("payload")
                 require(asset["assetState"] == "committed")
                 val source = store.assetFile(asset.str("path"))
-                require(
-                    source.length() == asset.num("byteCount") &&
-                        StoredSessionZip.sha(source) == asset["sha256"]
-                ) {
-                    NativeStrings.text(R.string.native_photo_verification_failed_69)
+                if (source.length() != asset.num("byteCount") || StoredSessionZip.sha(source) != asset["sha256"]) {
+                    throw TransferFailure(TransferIssue.INVALID)
                 }
                 val event = row.str("eventId")
                 require(Regex("[a-zA-Z0-9_-]+").matches(event)) {
@@ -311,9 +351,11 @@ internal class SessionArchive(
                     "files" to artifacts
                 )
             )
-            StoredSessionZip.write(partial, paths + "manifest.json", archivePart)
-            // Re-read our own wire container before making it available for sharing.
-            StoredSessionZip(archivePart).use { require(it.entries.size == paths.size + 1) }
+            val expected = artifacts.associateBy { it.str("path") } +
+                ("manifest.json" to StoredSessionZip.artifact(partial, "manifest.json"))
+            StoredSessionZip.write(partial, paths + "manifest.json", archivePart, expected)
+            val archiveHash = StoredSessionZip.sha(archivePart)
+            val sourceHash = StoredSessionZip.sha(File(store.directory, "session.sqlite"))
             check(!bundle.exists() && !archive.exists())
             Os.rename(partial.path, bundle.path)
             try {
@@ -345,9 +387,8 @@ internal class SessionArchive(
                 "fallbackTranscriptCount" to canonical["fallbackSegmentCount"],
                 "imageCount" to images.size,
                 "payloadFileCount" to paths.size, "archiveByteCount" to archive.length(),
-                "archiveSha256" to StoredSessionZip.sha(archive),
-                "sourceDatabaseSha256" to
-                    StoredSessionZip.sha(File(store.directory, "session.sqlite")),
+                "archiveSha256" to archiveHash,
+                "sourceDatabaseSha256" to sourceHash,
                 "exportedAt" to SessionStore.now()
             )
         } finally {
@@ -357,9 +398,7 @@ internal class SessionArchive(
     }
     fun prepare(input: InputStream, displayName: String): JsonMap {
         cancel()
-        require(displayName.lowercase(Locale.ROOT).endsWith(".momentai")) {
-            NativeStrings.text(R.string.native_select_a_complete_momentai_recording_71)
-        }
+        if (!displayName.lowercase(Locale.ROOT).endsWith(".momentai")) throw TransferFailure(TransferIssue.UNSUPPORTED)
         val token = UUID.randomUUID().toString()
         val job = File(root, ".Imports/$token").apply { check(mkdirs()) }
         try {
@@ -373,21 +412,18 @@ internal class SessionArchive(
             val payload = File(job, "payload")
             val artifacts = StoredSessionZip(source).use { it.extract(payload) }
             val manifestFile = File(payload, "manifest.json")
-            require(manifestFile.length() <= 2 * 1024 * 1024)
+            StoredSessionZip.checkEntrySize(manifestFile.name, manifestFile.length())
             val manifest = PortableText.read(manifestFile)
-            require(
-                manifest.num("schemaVersion") == 1L &&
-                    manifest["format"] == "org.hohu.momentai.archive" &&
-                    manifest["archiveFormat"] == "zip-store"
+            if (manifest.num("schemaVersion") != 1L ||
+                manifest["format"] != "org.hohu.momentai.archive" ||
+                manifest["archiveFormat"] != "zip-store"
             ) {
-                NativeStrings.text(R.string.native_unsupported_archive_version_72)
+                throw TransferFailure(TransferIssue.UNSUPPORTED)
             }
             val declared = mutableSetOf<String>()
             for (entry in manifest.rows("files")) {
                 val path = entry.str("path")
-                val actual =
-                    artifacts[path]
-                        ?: error(NativeStrings.text(R.string.native_an_archive_file_is_missing_73))
+                val actual = artifacts[path] ?: throw TransferFailure(TransferIssue.INVALID)
                 require(
                     path != "manifest.json" && declared.add(path) &&
                         entry.num("byteCount") == actual.num("byteCount") &&
@@ -417,16 +453,12 @@ internal class SessionArchive(
             )
         } catch (failure: Exception) {
             job.deleteRecursively()
-            throw failure
+            throw failure.asArchiveReadFailure()
         }
     }
     fun commit(token: String, asCopy: Boolean): JsonMap {
         val job = pending
-        require(job != null && job.token == token) {
-            NativeStrings.text(
-                R.string.native_the_import_preview_has_expired_select_the_file_again_76
-            )
-        }
+        if (job == null || job.token != token) throw TransferFailure(TransferIssue.EXPIRED)
         val source = job.document.obj("session")
         val sourceId = source.str("sessionId")
         val id = if (asCopy) {
@@ -438,11 +470,7 @@ internal class SessionArchive(
             sourceId
         }
         val destination = File(root, validId(id))
-        require(!destination.exists()) {
-            NativeStrings.text(
-                R.string.native_a_recording_with_this_id_already_exists_import_a_copy_to_preserve_77
-            )
-        }
+        if (destination.exists()) throw TransferFailure(TransferIssue.CONFLICT)
         try {
             space(job.bytes + 64 * 1024 * 1024)
             val staged = File(job.job, id)
@@ -453,9 +481,7 @@ internal class SessionArchive(
             }
             beforeCommit()
             space(0)
-            require(!destination.exists()) {
-                NativeStrings.text(R.string.native_recording_id_conflict_import_a_copy_78)
-            }
+            if (destination.exists()) throw TransferFailure(TransferIssue.CONFLICT)
             // Only this serial transfer queue creates imported IDs; the recording ID
             // generator uses a disjoint timestamp prefix. Never use REPLACE.
             Os.rename(staged.path, destination.path)
@@ -470,9 +496,9 @@ internal class SessionArchive(
     }
 
     private fun validate(doc: JsonMap, manifest: JsonMap, artifacts: Map<String, JsonMap>, payload: File) {
-        require(
-            doc.num("schemaVersion") == 1L && doc["format"] == "org.hohu.momentai.session-export"
-        )
+        if (doc.num("schemaVersion") != 1L || doc["format"] != "org.hohu.momentai.session-export") {
+            throw TransferFailure(TransferIssue.UNSUPPORTED)
+        }
         require(artifacts.keys.containsAll(StoredSessionZip.requiredPaths))
         val session = doc.obj("session")
         val audio = doc.obj("audio")
@@ -559,7 +585,7 @@ internal class SessionArchive(
                     item.obj("payload")
                     item.str("type")
                 }
-                else -> error(NativeStrings.text(R.string.native_unsupported_timeline_type_81))
+                else -> throw TransferFailure(TransferIssue.UNSUPPORTED)
             }
         }
         var lastEnd = 0L
@@ -577,11 +603,8 @@ internal class SessionArchive(
         for (image in images) {
             val event = image.str("eventId")
             val path = image.str("path")
-            val artifact =
-                artifacts[path] ?: error(NativeStrings.text(R.string.native_a_photo_is_missing_83))
-            val item =
-                imageItems[event]
-                    ?: error(NativeStrings.text(R.string.native_a_photo_has_no_matching_event_84))
+            val artifact = artifacts[path] ?: throw TransferFailure(TransferIssue.INVALID)
+            val item = imageItems[event] ?: throw TransferFailure(TransferIssue.INVALID)
             val info = item.obj("payload")
             require(
                 imageIds.add(event) && imagePaths.add(path) && path.startsWith("images/") &&
@@ -629,23 +652,11 @@ internal class SessionArchive(
         require(lineIndex == timeline.size)
         PortableText.validateCanonical(doc, timeline, samples)
         val extensions = doc["extensions"]?.jsonMap() ?: emptyMap()
-        require(
-            extensions.keys.all {
-                it == PortableText.SPEAKER_CAPABILITY
-            }
-        ) { NativeStrings.text(R.string.native_unsupported_archive_extension_87) }
+        if (extensions.keys.any { it != PortableText.SPEAKER_CAPABILITY }) throw TransferFailure(TransferIssue.UNSUPPORTED)
         val capabilities = doc["capabilities"] ?: emptyList<String>()
-        require(
-            capabilities is List<*> &&
-                capabilities.all {
-                    it in
-                        setOf(
-                            "canonicalTextV1",
-                            "timelineTextLayersV1",
-                            PortableText.SPEAKER_CAPABILITY
-                        )
-                }
-        )
+        require(capabilities is List<*>)
+        val supported = setOf("canonicalTextV1", "timelineTextLayersV1", PortableText.SPEAKER_CAPABILITY)
+        if (capabilities.any { it !in supported }) throw TransferFailure(TransferIssue.UNSUPPORTED)
         val speaker = extensions[PortableText.SPEAKER_CAPABILITY]?.jsonMap()
         require((speaker != null) == capabilities.contains(PortableText.SPEAKER_CAPABILITY))
         if (speaker != null) {
@@ -965,9 +976,7 @@ internal class SessionArchive(
     companion object {
         fun writeText(file: File, text: String) {
             val bytes = text.toByteArray(Charsets.UTF_8)
-            require(bytes.size <= PortableText.METADATA_LIMIT) {
-                NativeStrings.text(R.string.native_text_metadata_exceeds_20_mib_101)
-            }
+            StoredSessionZip.checkEntrySize(file.name, bytes.size.toLong())
             FileOutputStream(file).use {
                 it.write(bytes)
                 it.fd.sync()
@@ -982,9 +991,7 @@ internal class SessionArchive(
                     val count = input.read(buffer)
                     if (count < 0) break
                     total += count
-                    require(total <= limit) {
-                        NativeStrings.text(R.string.native_the_file_exceeds_the_supported_size_102)
-                    }
+                    if (total > limit) throw TransferFailure(TransferIssue.TOO_LARGE)
                     progress(total)
                     out.write(buffer, 0, count)
                 }

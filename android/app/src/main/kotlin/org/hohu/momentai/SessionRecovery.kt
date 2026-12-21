@@ -6,27 +6,55 @@ import org.json.JSONObject
 
 /** Called on the bridge's serial database queue, only for inactive Sessions. */
 object SessionRecovery {
-    fun preview(store: SessionStore): Map<String, Any?> {
-        val received = CaptureReceipt.read(store.directory)
-        val committed = store.highWater()
-        val observed = maxOf(committed, received?.optLong("receivedSamples") ?: committed)
-        val uncertainty = if (received?.optString("state") in
-            setOf("paused", "interrupted", "completed", "completed_with_gaps")
-        ) {
-            0L
-        } else {
-            CaptureReceipt.MAX_UNCHECKPOINTED_SAMPLES
+    // Include only unregistered audio. Registered blocks after a damaged block
+    // are excluded by the playable prefix, not counted a second time here.
+    private fun looseAudio(store: SessionStore): List<File> {
+        val registered = mutableSetOf<File>()
+        store.db.rawQuery("SELECT path FROM chunks", null).use { rows ->
+            while (rows.moveToNext()) registered.add(File(store.directory, rows.getString(0)).canonicalFile)
         }
-        val upper = maxOf(0, observed + uncertainty - committed)
+        return File(store.directory, "audio").listFiles().orEmpty().filter {
+            it.isFile && (
+                it.extension == "part" || it.extension == "quarantine" ||
+                    (it.extension == "pcm" && it.canonicalFile !in registered)
+                )
+        }
+    }
+
+    private fun progress(store: SessionStore, playable: Long, discarded: Long): JsonMap {
+        val committed = store.highWater()
+        val receipt = CaptureReceipt.read(store.directory)
+        val uncertainty = when (receipt?.optString("state")) {
+            null, "paused", "interrupted", "completed", "completed_with_gaps" -> 0L
+            else -> CaptureReceipt.MAX_UNCHECKPOINTED_SAMPLES
+        }
+        val received = receipt?.getLong("receivedSamples") ?: 0L
+        // A checkpoint may immediately precede a chunk commit, but not by
+        // more than the recorder's checkpoint interval and one microphone read.
+        val known = receipt != null &&
+            receipt.getLong("committedSamples") <= committed && received + uncertainty >= committed
+        val observed = if (known) maxOf(committed, received) else committed
+        val gap = maxOf(observed - playable, discarded)
+        val bound = if (known) maxOf(observed - playable + uncertainty, discarded) else gap
+        return mapOf(
+            "observedSamples" to observed,
+            "discardedSamples" to discarded,
+            "rpoMs" to (bound + 15) / 16,
+            "rpoKnown" to known,
+            // The checkpoint interval alone is not evidence of missing audio.
+            "rpoHasGap" to (gap > 0),
+            "rpoIsUpperBound" to known
+        )
+    }
+
+    fun preview(store: SessionStore): Map<String, Any?> {
+        val committed = store.highWater()
+        val estimate = progress(store, committed, looseAudio(store).sumOf { it.length() / 2 })
         val images = store.captureEvents().filter { it["type"] == "image" }
-        return store.summary() +
+        return store.summary() + estimate +
             mapOf(
                 "lastCommittedSample" to committed,
-                "observedSamples" to observed,
-                "rpoMs" to if (received == null) 0L else (upper + 15) / 16,
-                "rpoKnown" to (received != null),
-                "rpoIsUpperBound" to true,
-                "rpoPass" to (received != null && upper <= 32000),
+                "rpoPass" to (estimate["rpoKnown"] == true && estimate.num("rpoMs") <= 2000L),
                 "imageCommittedCount" to images.count { it["captureState"] == "committed" },
                 "imagePendingCount" to images.count { it["captureState"] == "pending" }
             )
@@ -61,39 +89,20 @@ object SessionRecovery {
             "This record does not require recovery."
         }
         val prefix = store.verifiedAudioPrefix()
-        val estimate = preview(store)
         val excluded = (store.highWater() - prefix.samples).coerceAtLeast(0L)
         // Count the first broken block only. Later blocks are unverified, not necessarily damaged.
         val corrupt = if (prefix.damaged) 1 else 0
+        val loose = looseAudio(store)
+        val discarded = excluded + loose.sumOf { it.length() / 2 }
+        val estimate = progress(store, prefix.samples, discarded)
+        val report = estimate + mapOf(
+            "rpoHasGap" to (corrupt > 0 || estimate["rpoHasGap"] == true),
+            "corruptChunks" to corrupt,
+            "quarantinedFiles" to loose.size
+        )
         store.setStatus("recovering")
         reconcileImages(store)
-        // Preserve every original registered file, including blocks after the first bad one.
-        val registered = mutableSetOf<File>()
-        store.db.rawQuery("SELECT path FROM chunks", null).use { rows ->
-            while (rows.moveToNext()) registered.add(File(store.directory, rows.getString(0)).canonicalFile)
-        }
-        val audio = File(store.directory, "audio")
-        for (file in audio.listFiles().orEmpty()) {
-            if (file.extension == "part" ||
-                (file.extension == "pcm" && file.canonicalFile !in registered)
-            ) {
-                quarantine(file)
-            }
-        }
-        val quarantined = audio.listFiles().orEmpty().filter { it.extension == "quarantine" }
-        val discarded = excluded + quarantined.sumOf { it.length() / 2 }
-        val rpo = maxOf(
-            (estimate["rpoMs"] as Number).toLong() + (excluded + 15) / 16,
-            (discarded + 15) / 16
-        )
-        val report = mapOf(
-            "rpoKnown" to estimate["rpoKnown"],
-            "observedSamples" to estimate["observedSamples"],
-            "corruptChunks" to corrupt,
-            "rpoMs" to rpo,
-            "discardedSamples" to discarded,
-            "quarantinedFiles" to quarantined.size
-        )
+        loose.filterNot { it.extension == "quarantine" }.forEach(::quarantine)
         store.transaction {
             closePause(store)
             // Publish the verified boundary, stop event and recovery evidence atomically.
@@ -106,7 +115,6 @@ object SessionRecovery {
                 "session_recovered",
                 payload = report + mapOf(
                     "reason" to if (prefix.damaged) "damaged_audio" else "process_ended",
-                    "rpoIsUpperBound" to true,
                     "excludedCommittedSamples" to excluded,
                     "verifiedSamples" to prefix.samples
                 )
@@ -118,7 +126,7 @@ object SessionRecovery {
                 "INSERT INTO recovery_report VALUES(?,?,?,?,?,?,?,?,?,?)",
                 arrayOf(
                     store.id, "completed_with_gaps", prefix.samples, prefix.count,
-                    estimate["observedSamples"], discarded, rpo, quarantined.size, corrupt, SessionStore.now()
+                    estimate["observedSamples"], discarded, estimate["rpoMs"], loose.size, corrupt, SessionStore.now()
                 )
             )
         }
@@ -127,16 +135,17 @@ object SessionRecovery {
 
     private fun result(store: SessionStore, report: Map<String, Any?>): Map<String, Any?> {
         val events = store.captureEvents()
+        val committed = store.highWater()
+        val known = report["rpoKnown"] == true
+        val corrupt = report.num("corruptChunks") > 0
+        val gap = corrupt || report.num("discardedSamples") > 0 || report.num("observedSamples") > committed
         return store.summary() + report +
             mapOf(
                 "state" to store.status(),
-                "lastCommittedSample" to store.highWater(),
-                "rpoPass" to
-                    (
-                        report["rpoKnown"] == true && report["corruptChunks"] == 0 &&
-                            (report["rpoMs"] as Number).toLong() <= 2000
-                        ),
-                "rpoIsUpperBound" to true,
+                "lastCommittedSample" to committed,
+                "rpoPass" to (known && !corrupt && report.num("rpoMs") in 0..2000L),
+                "rpoHasGap" to gap,
+                "rpoIsUpperBound" to known,
                 "imageCommittedCount" to
                     events.count { it["type"] == "image" && it["captureState"] == "committed" },
                 "imageFailedCount" to

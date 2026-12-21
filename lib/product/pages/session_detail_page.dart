@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
@@ -14,12 +13,12 @@ import '../../core/models/local_model_manager.dart';
 import '../../core/models/local_model_manifest.dart';
 import '../../core/session/session_experience_gateway.dart';
 import '../../core/session/session_transfer_gateway.dart';
+import '../../domain/session/recovery.dart';
 import '../../domain/session/session_summary.dart';
 import '../../domain/speaker/speaker_diarization.dart';
 import '../../domain/timeline/timeline_item.dart';
 import '../../domain/timeline/transcription_gap.dart';
 import '../../domain/transcript/refined_full_text.dart';
-import '../../poc/poc_bridge.dart';
 import '../ai_services.dart';
 import '../app_coordinator.dart';
 import '../canonical_session_text.dart';
@@ -37,13 +36,13 @@ import '../timeline_display_item.dart';
 import '../timeline_turn.dart';
 import '../widgets/dialog_destructive_action.dart';
 import '../widgets/missing_original_photo.dart';
-import '../widgets/playback_sound_sheet.dart';
 import '../widgets/product_system_bars.dart';
 import '../widgets/product_timeline_card.dart';
 import '../widgets/record_content_view.dart';
-import '../widgets/record_gap_notice.dart';
 import '../widgets/searchable_full_text.dart';
-import '../widgets/settings_navigation_row.dart';
+import '../widgets/session_export_sheet.dart';
+import '../widgets/session_playback_bar.dart';
+import '../widgets/session_speaker_analysis.dart';
 import '../widgets/speaker_editor_sheet.dart';
 import '../widgets/timeline_search_bar.dart';
 import '../widgets/virtual_full_text.dart';
@@ -168,7 +167,7 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
       !widget.coordinator.hasActiveCapture &&
       !widget.coordinator.isBusy &&
       !widget.coordinator.isModelOperationActive &&
-      _transcriptionPhase == TranscriptionPhase.idle;
+      !_transcriptionPhase.isProcessing;
 
   bool get _usesCloudFullText =>
       _controller.hasCloudFullText &&
@@ -177,7 +176,9 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
       !_session.hasTranscriptionGaps;
 
   String get _refineLabel =>
-      _controller.fullTextRefinement.document == null && !_usesCloudFullText
+      _transcriptionPhase != TranscriptionPhase.incomplete &&
+          _controller.fullTextRefinement.document == null &&
+          !_usesCloudFullText
       ? (_session.transcriptCount == 0
             ? l10n.transcribeRecording
             : l10n.manualRefinementStart)
@@ -313,7 +314,7 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
 
   void _syncTranscriptionPolling() {
     final processing =
-        _transcriptionPhase != TranscriptionPhase.idle ||
+        _transcriptionPhase.isProcessing ||
         _controller.fullTextRefinement.status ==
             FullTextRefinementStatus.processing;
     if (processing) {
@@ -452,9 +453,9 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
       await _aiEngine.ensureLoaded();
       if (_aiEngine.catalog.defaultSummaryModelId == null) return;
       while (!coordinator.isDisposed && preference.automatic) {
-        if (gateway.transcriptionPhase(saved.sessionId) ==
-                TranscriptionPhase.idle &&
-            !coordinator.hasActiveCapture) {
+        final phase = gateway.transcriptionPhase(saved.sessionId);
+        if (phase == TranscriptionPhase.incomplete) return;
+        if (phase == TranscriptionPhase.idle && !coordinator.hasActiveCapture) {
           final refinement = await gateway.fullTextRefinement(saved.directory);
           if (refinement.status != FullTextRefinementStatus.processing) break;
         }
@@ -530,10 +531,15 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
     required bool automatic,
   }) async {
     final sessionId = _session.sessionId;
+    // This job can outlive the detail page. Check again after asynchronous
+    // reads and immediately before sending, even if a prompt was accepted.
+    bool ready() =>
+        !coordinator.isDisposed &&
+        gateway.transcriptionPhase(sessionId) == TranscriptionPhase.idle;
     try {
       await _aiEngine.ensureLoaded();
       if ((!automatic && !mounted) ||
-          coordinator.isDisposed ||
+          !ready() ||
           !_aiEngine.loaded ||
           _aiEngine.busy ||
           _aiEngine.document.runs.any((r) => r.kind == AiRunKind.summary)) {
@@ -542,14 +548,14 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
       await _aiEngine.refreshCatalog();
       // A record is always saved, including when no default model is configured.
       if (_aiEngine.catalog.defaultSummaryModelId == null) return;
-      final target = _aiEngine.catalog.resolve(AiRunKind.summary).configuration;
+      final target = _aiEngine.catalog.resolve(AiRunKind.summary);
       final source = await loadSessionAiSource(
         sessionId: sessionId,
         coordinator: coordinator,
         gateway: gateway,
         expectedRecording: _session,
       );
-      if (source.text.trim().isEmpty || coordinator.isDisposed) return;
+      if (source.text.trim().isEmpty || !ready()) return;
       var rememberChoice = false;
       if (!automatic) {
         if (!mounted) return;
@@ -600,7 +606,7 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
         );
         if (choice != true || !mounted) return;
       }
-      if (automatic && !preference.automatic) return;
+      if (!ready() || (automatic && !preference.automatic)) return;
       if (mounted) setState(() => _selectedView = RecordContentView.aiSummary);
       await _aiServices.runPostRecordingTask(_aiEngine, () async {
         final currentSource = await loadSessionAiSource(
@@ -609,7 +615,9 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
           gateway: gateway,
           expectedRecording: _session,
         );
-        if (currentSource.text.trim().isEmpty || _aiEngine.busy) return;
+        if (currentSource.text.trim().isEmpty || _aiEngine.busy || !ready()) {
+          return;
+        }
         final request = await _aiEngine.prepare(
           currentSource,
           AiRunKind.summary,
@@ -625,7 +633,7 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
             throw AiFailure(l10n.postAiPreferenceError);
           }
         }
-        if (coordinator.isDisposed ||
+        if (!ready() ||
             (automatic && !preference.automatic) ||
             _aiEngine.document.runs.any(
               (run) => run.kind == AiRunKind.summary,
@@ -963,7 +971,7 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
                 ],
               ),
             ),
-            bottomNavigationBar: _PlaybackBar(
+            bottomNavigationBar: SessionPlaybackBar(
               controller: _controller,
               showAi: _canUseAi,
               onAi:
@@ -1026,14 +1034,9 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
       ),
       if (_showSavedConfirmation) ...[
         const SizedBox(height: 12),
-        _CaptureSavedBanner(
-          hasGaps:
-              _session.hasConfirmedGaps ||
-              _session.status == SessionStatus.completedWithGaps,
-        ),
+        _CaptureSavedBanner(hasGaps: _session.showAudioGapWarning),
       ],
-      if (_session.hasConfirmedGaps ||
-          _session.status == SessionStatus.completedWithGaps) ...[
+      if (_session.showAudioGapWarning && widget.recoveryOutcome == null) ...[
         const SizedBox(height: 12),
         const _IntegrityWarning(),
       ],
@@ -1091,6 +1094,7 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
         const SizedBox(height: 12),
         _TranscriptionBanner(
           phase: _transcriptionPhase,
+          onRetry: _canRefine ? _startManualRefinement : null,
           failed:
               _controller.fullTextRefinement.status ==
               FullTextRefinementStatus.failed,
@@ -1131,7 +1135,9 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
               ),
           ],
         ),
-      if (_selectedView == RecordContentView.fullText && !_usesCloudFullText)
+      if (_selectedView == RecordContentView.fullText &&
+          !_usesCloudFullText &&
+          _transcriptionPhase != TranscriptionPhase.incomplete)
         Align(
           alignment: AlignmentDirectional.centerEnd,
           child: TextButton.icon(
@@ -1145,7 +1151,7 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
         const SizedBox(height: 12),
       if (_selectedView == RecordContentView.aiSummary)
         SessionAiSummaryPane(
-          defaultRecordingTitle: defaultSessionTitle(_session.startedAt),
+          recordingStartedAt: _session.startedAt,
           key: ValueKey('ai-summary-${_session.sessionId}'),
           sessionId: _session.sessionId,
           services: _aiServices,
@@ -1437,7 +1443,7 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
             final saved = await _controller.editSpeakers(document, edit);
             return saved
                 ? null
-                : _controller.speakerEditError ??
+                : _controller.speakerEditError?.message ??
                       l10n.resultsAreBeingProcessedReopenThemShortly;
           },
         ),
@@ -1445,36 +1451,6 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
     } finally {
       _controller.stopSpeakerPreview();
     }
-  }
-
-  Future<void> _undoSpeakerEdit() async {
-    final document = _controller.speakerDiarization.document;
-    if (document != null) {
-      await _controller.editSpeakers(document, const SpeakerEdit.undo());
-    }
-  }
-
-  Future<void> _confirmDeleteSpeakerResult() async {
-    final approved = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        scrollable: true,
-        title: Text(l10n.deleteSpeakerAnalysisResults),
-        content: Text(l10n.analysisLabelsNamesMergesAndUndoHistory),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: Text(l10n.cancel),
-          ),
-          DialogDestructiveAction(
-            key: const Key('confirm-delete-speaker-result'),
-            onPressed: () => Navigator.pop(context, true),
-            child: Text(l10n.deleteResults),
-          ),
-        ],
-      ),
-    );
-    if (approved == true) await _controller.deleteSpeakerDiarization();
   }
 
   Widget _gapControls(TimelineItem item, PostTranscriptionRun? run) {
@@ -1621,21 +1597,21 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
     }
     if (!_canRefine) return;
     setState(() => _manualRefinementBusy = true);
-    final job = widget.gateway.refineFullText(
-      sessionId: _session.sessionId,
-      directory: _session.directory,
-      forceRebuild: gap == null && force,
-      run: gap == null
-          ? PostTranscriptionRun(language)
-          : PostTranscriptionRun.forGap(
-              language,
-              gap.sampleOffset,
-              gap.payload['toSample'] as int,
-            ),
-    );
-    _syncTranscriptionPolling();
-    setState(() {});
     try {
+      final job = widget.gateway.refineFullText(
+        sessionId: _session.sessionId,
+        directory: _session.directory,
+        forceRebuild: gap == null && force,
+        run: gap == null
+            ? PostTranscriptionRun(language)
+            : PostTranscriptionRun.forGap(
+                language,
+                gap.sampleOffset,
+                gap.payload['toSample'] as int,
+              ),
+      );
+      _syncTranscriptionPolling();
+      setState(() {});
       await job;
       if (mounted && gap != null) {
         await widget.coordinator.refreshSessions();
@@ -1644,7 +1620,7 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
       }
     } catch (error) {
       if (mounted && (gap == null || error is! PostTranscriptionCancelled)) {
-        final message = error is StateError ? error.message : error.toString();
+        final message = postTranscriptionMessage(error, gap: gap != null);
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(SnackBar(content: Text(message)));
@@ -1657,96 +1633,19 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
     }
   }
 
-  Future<void> _showSpeakerAnalysis() => showModalBottomSheet<void>(
-    context: context,
-    isScrollControlled: true,
-    useSafeArea: true,
-    showDragHandle: true,
-    builder: (context) => SafeArea(
-      top: false,
-      child: SingleChildScrollView(
-        padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-        child: ListenableBuilder(
-          listenable: Listenable.merge([_controller, widget.coordinator]),
-          builder: (_, _) => Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              _SpeakerDiarizationPanel(
-                snapshot: _controller.speakerDiarization,
-                loading: _controller.loadingSpeakerDiarization,
-                busy: _controller.speakerDiarizationBusy,
-                canAnalyze:
-                    _controller.canPlay &&
-                    !widget.coordinator.hasActiveCapture &&
-                    !widget.coordinator.isBusy &&
-                    !widget.coordinator.isModelOperationActive &&
-                    !widget.gateway.isTranscriptionFinishing(
-                      _session.sessionId,
-                    ),
-                onAnalyze: _startSpeakerAnalysis,
-                onCancel: _controller.cancelSpeakerAnalysis,
-                onInstall: widget.onOpenModels == null
-                    ? null
-                    : _openModelsAndRefresh,
-                onRebuild: _rebuildSpeakerAnalysis,
-                onDelete: _confirmDeleteSpeakerResult,
-                onEdit: _editSpeaker,
-                onUndo: _undoSpeakerEdit,
-                editError: _controller.speakerEditError,
-              ),
-              if (_controller.speakerAnalysisWasCancelled)
-                Semantics(
-                  liveRegion: true,
-                  child: Padding(
-                    padding: const EdgeInsets.only(top: 6),
-                    child: Text(
-                      l10n.speakerReviewCancelled,
-                      style: Theme.of(context).textTheme.bodySmall,
-                    ),
-                  ),
-                ),
-            ],
-          ),
-        ),
-      ),
-    ),
+  Future<void> _showSpeakerAnalysis() => showSessionSpeakerAnalysis(
+    context,
+    controller: _controller,
+    activity: widget.coordinator,
+    canAnalyze: () =>
+        _controller.canPlay &&
+        !widget.coordinator.hasActiveCapture &&
+        !widget.coordinator.isBusy &&
+        !widget.coordinator.isModelOperationActive &&
+        !widget.gateway.isTranscriptionFinishing(_session.sessionId),
+    onEdit: _editSpeaker,
+    onInstall: widget.onOpenModels == null ? null : _openModelsAndRefresh,
   );
-
-  Future<void> _startSpeakerAnalysis() =>
-      _chooseSpeakerAnalysisMode(rebuild: false);
-
-  Future<void> _rebuildSpeakerAnalysis() =>
-      _chooseSpeakerAnalysisMode(rebuild: true);
-
-  Future<void> _chooseSpeakerAnalysisMode({required bool rebuild}) async {
-    final snapshot = _controller.speakerDiarization;
-    final selected = await showModalBottomSheet<_SpeakerAnalysisChoice>(
-      context: context,
-      backgroundColor: context.productColors.surface,
-      useSafeArea: true,
-      isScrollControlled: true,
-      showDragHandle: true,
-      builder: (_) => _SpeakerAnalysisSheet(
-        initialSpeakerCount:
-            snapshot.document?.requestedSpeakerCount ??
-            snapshot.requestedSpeakerCount,
-        rebuilding: rebuild,
-        replacesEdits:
-            snapshot.document?.hasUserEdits == true ||
-            snapshot.document?.canUndoEdit == true,
-      ),
-    );
-    if (!mounted || selected == null) return;
-    if (rebuild) {
-      await _controller.rebuildSpeakerDiarization(
-        requestedSpeakerCount: selected.requestedSpeakerCount,
-      );
-    } else {
-      await _controller.analyzeSpeakers(
-        requestedSpeakerCount: selected.requestedSpeakerCount,
-      );
-    }
-  }
 
   Future<void> _openModelsAndRefresh() async {
     await widget.onOpenModels?.call();
@@ -2315,8 +2214,10 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
-      builder: (_) =>
-          SafeArea(top: false, child: _ExportSheet(controller: _controller)),
+      builder: (_) => SafeArea(
+        top: false,
+        child: SessionExportSheet(controller: _controller),
+      ),
     );
   }
 
@@ -2324,7 +2225,7 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
       _canMutateSession &&
       !_deleting &&
       !_manualRefinementBusy &&
-      _transcriptionPhase == TranscriptionPhase.idle &&
+      !_transcriptionPhase.isProcessing &&
       !_controller.exporting &&
       !_controller.sharing &&
       !widget.coordinator.isBusy;
@@ -2440,584 +2341,6 @@ class _VisibleTimelineAnchor {
 
   final String playbackId;
   final double distanceFromViewportTop;
-}
-
-class _SpeakerDiarizationPanel extends StatelessWidget {
-  const _SpeakerDiarizationPanel({
-    required this.snapshot,
-    required this.loading,
-    required this.busy,
-    required this.canAnalyze,
-    required this.onAnalyze,
-    required this.onCancel,
-    required this.onRebuild,
-    required this.onDelete,
-    required this.onEdit,
-    required this.onUndo,
-    this.editError,
-    this.onInstall,
-  });
-
-  final SpeakerDiarizationSnapshot snapshot;
-  final bool loading;
-  final bool busy;
-  final bool canAnalyze;
-  final Future<void> Function() onAnalyze;
-  final VoidCallback onCancel;
-  final Future<void> Function() onRebuild;
-  final Future<void> Function() onDelete;
-  final Future<void> Function(String speakerId) onEdit;
-  final Future<void> Function() onUndo;
-  final String? editError;
-  final Future<void> Function()? onInstall;
-
-  @override
-  Widget build(BuildContext context) {
-    context.strings; // Rebuild when the application language changes.
-    final document = snapshot.document;
-    final processing =
-        busy || snapshot.status == SpeakerDiarizationStatus.processing;
-    final modelMissing =
-        snapshot.status == SpeakerDiarizationStatus.unavailable &&
-        snapshot.message?.contains(l10n.notInstalled) == true;
-    if (document == null &&
-        !loading &&
-        !processing &&
-        snapshot.message == null) {
-      return Card(
-        key: const Key('speaker-diarization-panel'),
-        margin: EdgeInsets.zero,
-        child: Padding(
-          padding: const EdgeInsets.all(15),
-          child: LayoutBuilder(
-            builder: (context, constraints) {
-              final summary = Row(
-                children: [
-                  Icon(
-                    Icons.record_voice_over_rounded,
-                    color: context.productColors.primary,
-                  ),
-                  const SizedBox(width: 11),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          l10n.speakerAnalysis,
-                          style: const TextStyle(fontWeight: FontWeight.w600),
-                        ),
-                        const SizedBox(height: 2),
-                        Text(
-                          l10n.distinguishSpeakersInTheRecording,
-                          style: TextStyle(
-                            color: context.productColors.onSurfaceVariant,
-                            fontSize: 12,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              );
-              final action = OutlinedButton(
-                key: const Key('analyze-speakers'),
-                onPressed: canAnalyze ? () => unawaited(onAnalyze()) : null,
-                child: Text(l10n.analyze),
-              );
-              if (constraints.maxWidth < 320 ||
-                  MediaQuery.textScalerOf(context).scale(12) > 16) {
-                return Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    summary,
-                    const SizedBox(height: 8),
-                    Align(alignment: Alignment.centerRight, child: action),
-                  ],
-                );
-              }
-              return Row(
-                children: [
-                  Expanded(child: summary),
-                  const SizedBox(width: 8),
-                  action,
-                ],
-              );
-            },
-          ),
-        ),
-      );
-    }
-    return Card(
-      key: const Key('speaker-diarization-panel'),
-      margin: EdgeInsets.zero,
-      child: Padding(
-        padding: const EdgeInsets.all(15),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Container(
-                  width: 36,
-                  height: 36,
-                  decoration: BoxDecoration(
-                    color: context.productColors.primaryContainer,
-                    borderRadius: BorderRadius.circular(11),
-                  ),
-                  child: Icon(
-                    Icons.record_voice_over_rounded,
-                    color: context.productColors.primary,
-                    size: 20,
-                  ),
-                ),
-                const SizedBox(width: 11),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        document == null
-                            ? l10n.speakerAnalysis
-                            : l10n.speakerAnalysisSpeakers(
-                                (document.speakerCount).toString(),
-                              ),
-                        style: const TextStyle(fontWeight: FontWeight.w600),
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        document?.hasUserEdits == true
-                            ? l10n.manuallyAdjustedAppliesOnlyToThisRecording
-                            : document?.requestedSpeakerCount == null
-                            ? l10n.localAnalysisAutomaticCountNoIdentityRecognition
-                            : l10n.localAnalysisSpeakersSpecified(
-                                (document!.requestedSpeakerCount).toString(),
-                              ),
-                        style: TextStyle(
-                          color: context.productColors.onSurfaceVariant,
-                          fontSize: 12,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                if (document != null && !processing)
-                  PopupMenuButton<String>(
-                    key: const Key('speaker-result-actions'),
-                    tooltip: l10n.speakerAnalysisActions,
-                    onSelected: (value) {
-                      if (value == 'rebuild') unawaited(onRebuild());
-                      if (value == 'delete') unawaited(onDelete());
-                      if (value == 'undo') unawaited(onUndo());
-                    },
-                    itemBuilder: (_) => [
-                      PopupMenuItem(
-                        value: 'rebuild',
-                        enabled: canAnalyze,
-                        child: Text(l10n.analyzeAgain),
-                      ),
-                      PopupMenuItem(
-                        key: const Key('undo-speaker-edit'),
-                        value: 'undo',
-                        enabled: document.canUndoEdit,
-                        child: Text(l10n.undoLastChange),
-                      ),
-                      PopupMenuItem(
-                        value: 'delete',
-                        enabled: canAnalyze,
-                        child: Text(l10n.deleteResults),
-                      ),
-                    ],
-                  ),
-              ],
-            ),
-            if (loading || processing) ...[
-              const SizedBox(height: 13),
-              const LinearProgressIndicator(),
-              const SizedBox(height: 8),
-              Text(
-                snapshot.cancelling
-                    ? l10n.speakerReviewCancelling
-                    : loading
-                    ? l10n.loadingLocalResults
-                    : snapshot.status != SpeakerDiarizationStatus.processing
-                    ? l10n.savingSpeakerResults
-                    : snapshot.message != null
-                    ? '${snapshot.message}\n${l10n.speakerAnalysisLifecycleHint}'
-                    : snapshot.requestedSpeakerCount == null
-                    ? l10n.analyzingProcessingContinuesIfYouLeaveThis
-                    : l10n.analyzingWithSpeakersProcessingContinuesIfYou(
-                        (snapshot.requestedSpeakerCount).toString(),
-                      ),
-                style: TextStyle(
-                  color: context.productColors.onSurfaceVariant,
-                  fontSize: 12,
-                ),
-              ),
-              if (snapshot.status == SpeakerDiarizationStatus.processing)
-                TextButton(
-                  key: const Key('cancel-speaker-analysis'),
-                  onPressed: snapshot.cancelling ? null : onCancel,
-                  child: Text(l10n.cancel),
-                ),
-            ] else if (document != null) ...[
-              if (editError != null) ...[
-                const SizedBox(height: 10),
-                Text(
-                  l10n.changesWereNotSaved((editError).toString()),
-                  key: const Key('speaker-edit-error'),
-                  style: TextStyle(color: context.productColors.error),
-                ),
-              ],
-              if (snapshot.message != null) ...[
-                const SizedBox(height: 10),
-                Text(
-                  l10n.theSpeakerOperationDidNotFinishPrevious(
-                    (snapshot.message).toString(),
-                  ),
-                  key: const Key('speaker-rebuild-error'),
-                  style: TextStyle(color: context.productColors.error),
-                ),
-              ],
-              if (document.requestedSpeakerCount != null &&
-                  document.detectedSpeakerCount !=
-                      document.requestedSpeakerCount) ...[
-                const SizedBox(height: 10),
-                Text(
-                  l10n.theNumberOfDistinguishableSpeakersDiffersFrom,
-                  style: TextStyle(
-                    color: context.productColors.onSurfaceVariant,
-                  ),
-                ),
-              ],
-              const SizedBox(height: 12),
-              Wrap(
-                spacing: 7,
-                runSpacing: 7,
-                children: [
-                  for (final speakerId in document.speakerIds)
-                    ActionChip(
-                      key: Key('edit-$speakerId'),
-                      visualDensity: VisualDensity.compact,
-                      avatar: const Icon(Icons.edit_outlined, size: 15),
-                      label: Text(localizedSpeakerName(document, speakerId)),
-                      onPressed: () => unawaited(onEdit(speakerId)),
-                    ),
-                ],
-              ),
-              const SizedBox(height: 4),
-              TextButton.icon(
-                key: const Key('correct-speaker-count'),
-                onPressed: canAnalyze ? () => unawaited(onRebuild()) : null,
-                icon: const Icon(Icons.tune_rounded, size: 18),
-                label: Text(l10n.wrongCountAnalyzeAgainWithTheActual),
-              ),
-            ] else ...[
-              const SizedBox(height: 11),
-              Text(
-                snapshot.message ??
-                    l10n.distinguishSpeakersAndSeeTheirContributionsOn,
-                style: TextStyle(
-                  color: snapshot.status == SpeakerDiarizationStatus.failed
-                      ? context.productColors.error
-                      : context.productColors.onSurfaceVariant,
-                  height: 1.4,
-                ),
-              ),
-              const SizedBox(height: 11),
-              OutlinedButton.icon(
-                key: Key(
-                  modelMissing
-                      ? 'install-speaker-diarization-model'
-                      : 'analyze-speakers',
-                ),
-                onPressed: !canAnalyze
-                    ? null
-                    : modelMissing && onInstall != null
-                    ? () => unawaited(onInstall!())
-                    : () => unawaited(onAnalyze()),
-                icon: Icon(
-                  modelMissing
-                      ? Icons.download_rounded
-                      : Icons.graphic_eq_rounded,
-                ),
-                label: Text(modelMissing ? l10n.openModelCenter : l10n.analyze),
-              ),
-            ],
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _SpeakerAnalysisChoice {
-  const _SpeakerAnalysisChoice(this.requestedSpeakerCount);
-
-  final int? requestedSpeakerCount;
-}
-
-class _SpeakerAnalysisSheet extends StatefulWidget {
-  const _SpeakerAnalysisSheet({
-    required this.initialSpeakerCount,
-    required this.rebuilding,
-    this.replacesEdits = false,
-  });
-
-  final int? initialSpeakerCount;
-  final bool rebuilding;
-  final bool replacesEdits;
-
-  @override
-  State<_SpeakerAnalysisSheet> createState() => _SpeakerAnalysisSheetState();
-}
-
-class _SpeakerAnalysisSheetState extends State<_SpeakerAnalysisSheet> {
-  int? _speakerCount;
-  bool _choosingCount = false;
-
-  @override
-  void initState() {
-    super.initState();
-    _speakerCount = widget.initialSpeakerCount;
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    context.strings; // Rebuild when the application language changes.
-    return SafeArea(
-      top: false,
-      child: ConstrainedBox(
-        constraints: BoxConstraints(
-          maxHeight: MediaQuery.sizeOf(context).height * 0.7,
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Flexible(
-              child: SingleChildScrollView(
-                padding: const EdgeInsets.fromLTRB(18, 0, 18, 16),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Text(
-                      widget.rebuilding
-                          ? l10n.analyzeSpeakersAgain
-                          : l10n.speakerAnalysis,
-                      style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    Text(
-                      l10n.distinguishDifferentSpeakersInTheRecording,
-                      style: TextStyle(
-                        color: context.productColors.onSurfaceVariant,
-                        height: 1.4,
-                      ),
-                    ),
-                    const SizedBox(height: 18),
-                    _countSelector(context),
-                    const SizedBox(height: 14),
-                    Text(
-                      widget.replacesEdits
-                          ? l10n.successfulAnalysisWillReplaceCurrentNamesMerges
-                          : l10n.analysisDoesNotChangeAudioOrText,
-                      key: widget.replacesEdits
-                          ? const Key('speaker-rebuild-replaces-edits')
-                          : null,
-                      style: TextStyle(
-                        color: widget.replacesEdits
-                            ? context.productColors.error
-                            : context.productColors.onSurfaceVariant,
-                        height: 1.4,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(18, 0, 18, 18),
-              child: FilledButton.icon(
-                key: const Key('confirm-speaker-analysis'),
-                onPressed: () => Navigator.pop(
-                  context,
-                  _SpeakerAnalysisChoice(_speakerCount),
-                ),
-                icon: const Icon(Icons.graphic_eq_rounded),
-                label: Text(
-                  widget.rebuilding
-                      ? l10n.replaceAnalysisResults
-                      : l10n.analyze,
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _countSelector(BuildContext context) {
-    return Material(
-      color: context.productColors.surface,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(18),
-        side: BorderSide(color: context.productColors.outlineVariant),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Semantics(
-            expanded: _choosingCount,
-            child: InkWell(
-              key: const Key('speaker-count-selector'),
-              onTap: () => setState(() => _choosingCount = !_choosingCount),
-              child: Padding(
-                padding: const EdgeInsets.all(16),
-                child: Row(
-                  children: [
-                    Icon(
-                      Icons.people_outline_rounded,
-                      color: context.productColors.primary,
-                      size: 22,
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            l10n.speakerCount,
-                            style: TextStyle(
-                              color: context.productColors.onSurfaceVariant,
-                              fontSize: 12,
-                            ),
-                          ),
-                          const SizedBox(height: 4),
-                          Text(
-                            _speakerCount == null
-                                ? l10n.automatic
-                                : l10n.speakers((_speakerCount).toString()),
-                            style: const TextStyle(
-                              fontSize: 17,
-                              fontWeight: FontWeight.w700,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Icon(
-                      _choosingCount
-                          ? Icons.keyboard_arrow_up_rounded
-                          : Icons.keyboard_arrow_down_rounded,
-                      color: context.productColors.onSurfaceVariant,
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-          if (_choosingCount)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  const Divider(height: 1),
-                  const SizedBox(height: 12),
-                  _countOption(null, l10n.automaticChooseWhenUnsure),
-                  const SizedBox(height: 12),
-                  LayoutBuilder(
-                    builder: (context, constraints) {
-                      final columns =
-                          (constraints.maxWidth /
-                                  (64 *
-                                      MediaQuery.textScalerOf(
-                                        context,
-                                      ).scale(1)))
-                              .floor()
-                              .clamp(2, 4);
-                      final width =
-                          (constraints.maxWidth - (columns - 1) * 8) / columns;
-                      return Wrap(
-                        spacing: 8,
-                        runSpacing: 8,
-                        children: [
-                          for (
-                            var count = 1;
-                            count <= maximumRequestedSpeakerCount;
-                            count++
-                          )
-                            SizedBox(
-                              width: width,
-                              child: _countOption(
-                                count,
-                                l10n.speakers((count).toString()),
-                              ),
-                            ),
-                        ],
-                      );
-                    },
-                  ),
-                ],
-              ),
-            ),
-        ],
-      ),
-    );
-  }
-
-  Widget _countOption(int? count, String label) {
-    final selected = _speakerCount == count;
-    return Semantics(
-      selected: selected,
-      button: true,
-      child: Material(
-        color: selected
-            ? context.productColors.primaryContainer
-            : context.productColors.surfaceContainerLow,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(12),
-          side: BorderSide(
-            color: selected
-                ? context.productColors.primary
-                : context.productColors.outlineVariant,
-          ),
-        ),
-        clipBehavior: Clip.antiAlias,
-        child: InkWell(
-          key: Key(
-            count == null ? 'speaker-count-auto' : 'speaker-count-$count',
-          ),
-          onTap: () => setState(() {
-            _speakerCount = count;
-            _choosingCount = false;
-          }),
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(minHeight: 48),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 12),
-              child: Text(
-                label,
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                  color: selected
-                      ? context.productColors.primary
-                      : context.productColors.onSurface,
-                  fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-                  fontSize: 14,
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
 }
 
 class _TimelineTextHeader extends StatelessWidget {
@@ -3321,10 +2644,25 @@ class _RecoveryResultBanner extends StatelessWidget {
   Widget build(BuildContext context) {
     context.strings; // Rebuild when the application language changes.
     final hasGaps = outcome.hasConfirmedGaps;
+    final uncertain =
+        !outcome.rpoKnown || (outcome.rpoIsUpperBound && outcome.rpoMs > 0);
+    final warning = hasGaps || uncertain;
+    final result = hasGaps
+        ? l10n.recoveryCompleteGapsConfirmed
+        : uncertain
+        ? l10n.recoveryCompleteRecordingEndedUnexpectedly
+        : l10n.recoveryCompleteOriginalContentIsContinuous;
+    final gap = !outcome.rpoKnown && !hasGaps
+        ? l10n.recoveryEndingUnverified
+        : !outcome.rpoKnown || (hasGaps && outcome.rpoMs == 0)
+        ? l10n.theLengthOfTheUnsavedEndingIs
+        : outcome.rpoIsUpperBound && outcome.rpoMs > 0
+        ? l10n.theUnsavedEndingIsAtMostAbout(outcome.rpoMs.toString())
+        : l10n.finalGapMs(outcome.rpoMs.toString());
     return Container(
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
-        color: hasGaps
+        color: warning
             ? context.productColors.tertiaryContainer
             : context.productColors.primaryContainer,
         borderRadius: BorderRadius.circular(16),
@@ -3333,10 +2671,10 @@ class _RecoveryResultBanner extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Icon(
-            hasGaps
+            warning
                 ? Icons.warning_amber_rounded
                 : Icons.verified_user_outlined,
-            color: hasGaps
+            color: warning
                 ? context.productColors.tertiary
                 : context.productColors.primary,
           ),
@@ -3346,28 +2684,15 @@ class _RecoveryResultBanner extends StatelessWidget {
               outcome.committedMs == 0 && outcome.corruptChunks > 0
                   ? l10n.recoveryNoPlayableAudio
                   : l10n.preserved(
-                      (hasGaps
-                              ? (outcome.rpoIsUpperBound
-                                    ? l10n.recoveryCompleteRecordingEndedUnexpectedly
-                                    : l10n.recoveryCompleteGapsConfirmed)
-                              : l10n.recoveryCompleteOriginalContentIsContinuous)
-                          .toString(),
-                      (formatDuration(outcome.committedMs)).toString(),
-                      (!outcome.rpoKnown
-                              ? l10n.theLengthOfTheUnsavedEndingIs
-                              : outcome.rpoIsUpperBound
-                              ? l10n.theUnsavedEndingIsAtMostAbout(
-                                  (outcome.rpoMs).toString(),
-                                )
-                              : l10n.finalGapMs((outcome.rpoMs).toString()))
-                          .toString(),
-                      (transcriptionFailed
-                              ? l10n.localTranscriptionIsNotComplete
-                              : '')
-                          .toString(),
+                      result,
+                      formatDuration(outcome.committedMs),
+                      gap,
+                      transcriptionFailed
+                          ? l10n.localTranscriptionIsNotComplete
+                          : '',
                     ),
               style: TextStyle(
-                color: hasGaps
+                color: warning
                     ? context.productColors.tertiary
                     : context.productColors.primary,
                 height: 1.45,
@@ -3390,9 +2715,6 @@ class _SessionHeader extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     context.strings; // Rebuild when the application language changes.
-    final hasGaps =
-        session.hasConfirmedGaps ||
-        session.status == SessionStatus.completedWithGaps;
     return Wrap(
       spacing: ProductMetrics.inlineGap,
       runSpacing: ProductMetrics.compactGap,
@@ -3400,7 +2722,12 @@ class _SessionHeader extends StatelessWidget {
       children: [
         _HeaderMeta(label: sessionDateLabel(session)),
         _HeaderMeta(label: formatDuration(session.durationMs), tabular: true),
-        if (hasGaps)
+        if (session.recoveryGapUnconfirmed)
+          _HeaderMeta(
+            icon: Icons.history_rounded,
+            label: l10n.recoveryInterrupted,
+          )
+        else if (session.showAudioGapWarning)
           _HeaderMeta(icon: Icons.warning_amber_rounded, label: l10n.hasGaps),
         if (refinementReady)
           _HeaderMeta(
@@ -3525,7 +2852,13 @@ class _IntegrityWarning extends StatelessWidget {
 }
 
 class _TranscriptionBanner extends StatelessWidget {
-  const _TranscriptionBanner({required this.phase, required this.failed});
+  const _TranscriptionBanner({
+    required this.phase,
+    required this.failed,
+    required this.onRetry,
+  });
+
+  final VoidCallback? onRetry;
 
   final TranscriptionPhase phase;
   final bool failed;
@@ -3533,6 +2866,31 @@ class _TranscriptionBanner extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final strings = context.strings;
+    if (phase == TranscriptionPhase.incomplete) {
+      return Semantics(
+        liveRegion: true,
+        child: Container(
+          padding: const EdgeInsetsDirectional.fromSTEB(14, 8, 8, 8),
+          decoration: BoxDecoration(
+            color: context.productColors.tertiaryContainer,
+            borderRadius: BorderRadius.circular(16),
+          ),
+          child: OverflowBar(
+            alignment: MainAxisAlignment.spaceBetween,
+            overflowAlignment: OverflowBarAlignment.end,
+            spacing: ProductMetrics.inlineGap,
+            children: [
+              Text(strings.transcriptWriteIncomplete),
+              TextButton(
+                key: const Key('retry-incomplete-transcription'),
+                onPressed: onRetry,
+                child: Text(strings.transcribeRecordingAgain),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
     final showFailure = phase == TranscriptionPhase.idle && failed;
     final message = showFailure
         ? strings.transcriptProcessingFailed
@@ -3705,810 +3063,6 @@ class _OriginalImagePage extends StatelessWidget {
           ),
         ),
       ),
-    );
-  }
-}
-
-class _Skip15Icon extends StatelessWidget {
-  const _Skip15Icon({required this.forward});
-
-  final bool forward;
-
-  @override
-  Widget build(BuildContext context) {
-    return ExcludeSemantics(
-      child: SizedBox.square(
-        dimension: 28,
-        child: Stack(
-          alignment: Alignment.center,
-          children: [
-            Transform.flip(
-              flipX: forward,
-              child: const Icon(Icons.replay_rounded, size: 28),
-            ),
-            Padding(
-              padding: const EdgeInsets.only(top: 4),
-              child: Text(
-                '15',
-                textScaler: TextScaler.noScaling,
-                style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                  fontSize: 9,
-                  fontWeight: FontWeight.w600,
-                  color: IconTheme.of(context).color,
-                  height: 1,
-                  letterSpacing: 0,
-                  fontFeatures: const [FontFeature.tabularFigures()],
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _PlaybackBar extends StatefulWidget {
-  const _PlaybackBar({
-    required this.controller,
-    required this.showAi,
-    required this.onAi,
-  });
-
-  final SessionDetailController controller;
-  final bool showAi;
-  final VoidCallback? onAi;
-
-  @override
-  State<_PlaybackBar> createState() => _PlaybackBarState();
-}
-
-class _PlaybackBarState extends State<_PlaybackBar> {
-  double? _dragPositionMs;
-
-  String _speedLabel(double speed) =>
-      '${speed == speed.truncateToDouble() ? speed.toInt() : speed}×';
-
-  Future<void> _openPlaybackSpeed() async {
-    final controller = widget.controller;
-    final speed = await showPreferencePicker<double>(
-      context,
-      title: context.strings.playbackSpeed,
-      keyPrefix: 'playback-speed',
-      options: SessionDetailController.playbackSpeeds,
-      selected: controller.playbackSpeed,
-      label: _speedLabel,
-    );
-    if (mounted && speed != null) await controller.setPlaybackSpeed(speed);
-  }
-
-  Future<void> _openPlaybackSound() => showModalBottomSheet<void>(
-    context: context,
-    isScrollControlled: true,
-    showDragHandle: true,
-    builder: (_) => PlaybackSoundSheet(controller: widget.controller),
-  );
-
-  double _labelWidth(String text, TextStyle? style) => TextPainter.computeWidth(
-    text: TextSpan(text: text, style: style),
-    textScaler: MediaQuery.textScalerOf(context),
-    textDirection: Directionality.of(context),
-    locale: Localizations.maybeLocaleOf(context),
-  ).ceilToDouble();
-
-  Widget _progress(
-    int durationMs,
-    bool enabled,
-    double width,
-    Widget back,
-    Widget forward,
-  ) {
-    final controller = widget.controller;
-    final maximum = durationMs <= 0 ? 1.0 : durationMs.toDouble();
-    final value = (_dragPositionMs ?? controller.playbackPositionMs.toDouble())
-        .clamp(0.0, maximum);
-    String time(int ms) {
-      final full = formatDuration(ms);
-      return durationMs >= Duration.millisecondsPerHour
-          ? full
-          : full.substring(3);
-    }
-
-    final timeStyle = Theme.of(context).textTheme.labelSmall?.copyWith(
-      color: context.productColors.onSurfaceVariant,
-      fontFeatures: const [FontFeature.tabularFigures()],
-    );
-    const target = ProductMetrics.touchTarget;
-    const trackInset =
-        target + ProductMetrics.compactGap + ProductMetrics.inlineGap;
-    // On large type, let long timestamps use the space below the skip buttons.
-    final total = time(durationMs);
-    final timeWidth =
-        2 * _labelWidth(total, timeStyle) + ProductMetrics.inlineGap;
-    final inset = ((width - timeWidth) / 2).clamp(0.0, trackInset);
-    return Stack(
-      children: [
-        Row(
-          children: [
-            back,
-            const SizedBox(width: ProductMetrics.compactGap),
-            Expanded(
-              child: SizedBox(
-                height: target,
-                child: SliderTheme(
-                  data: SliderTheme.of(context).copyWith(
-                    trackHeight: 2,
-                    activeTrackColor: context.productColors.primary,
-                    inactiveTrackColor:
-                        context.productColors.surfaceContainerHighest,
-                    thumbShape: const RoundSliderThumbShape(
-                      enabledThumbRadius: 5,
-                    ),
-                    // Inset the painted track while keeping both ends draggable.
-                    overlayShape: const RoundSliderOverlayShape(
-                      overlayRadius: ProductMetrics.inlineGap,
-                    ),
-                  ),
-                  child: Slider(
-                    key: const Key('product-playback-slider'),
-                    value: value,
-                    max: maximum,
-                    semanticFormatterCallback: (v) =>
-                        l10n.playbackPositionOfDuration(
-                          formatDuration(v.round()),
-                          formatDuration(durationMs),
-                        ),
-                    onChanged: enabled
-                        ? (v) => setState(() => _dragPositionMs = v)
-                        : null,
-                    onChangeEnd: enabled
-                        ? (v) {
-                            setState(() => _dragPositionMs = null);
-                            unawaited(controller.seekToMs(v.round()));
-                          }
-                        : null,
-                  ),
-                ),
-              ),
-            ),
-            const SizedBox(width: ProductMetrics.compactGap),
-            forward,
-          ],
-        ),
-        Padding(
-          padding: EdgeInsets.only(
-            top: inset < target
-                ? target
-                : target / 2 + ProductMetrics.inlineGap,
-            left: inset,
-            right: inset,
-          ),
-          child: ExcludeSemantics(
-            child: IgnorePointer(
-              child: SizedBox(
-                width: double.infinity,
-                child: Wrap(
-                  alignment: WrapAlignment.spaceBetween,
-                  children: [
-                    Text(
-                      time(value.round()),
-                      key: const Key('product-playback-position'),
-                      style: timeStyle,
-                    ),
-                    Text(
-                      total,
-                      key: const Key('product-playback-status'),
-                      style: timeStyle,
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        ),
-      ],
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final strings = context.strings;
-    final controller = widget.controller;
-    final playback = controller.playback;
-    final durationMs = controller.playbackDurationMs;
-    final positionMs = controller.playbackPositionMs;
-    final hasAudio = controller.canPlay && durationMs > 0;
-    final ready = hasAudio && !controller.playbackBusy;
-    const target = ProductMetrics.touchTarget;
-    final iconStyle = IconButton.styleFrom(
-      fixedSize: Size.square(target),
-      minimumSize: Size.square(target),
-      foregroundColor: context.productColors.onSurface,
-      padding: EdgeInsets.zero,
-      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-    );
-    final play = IconButton.filled(
-      key: const Key('product-playback-toggle'),
-      style: iconStyle.copyWith(
-        fixedSize: const WidgetStatePropertyAll(
-          Size.square(ProductMetrics.rowHeight),
-        ),
-        backgroundColor: WidgetStateProperty.resolveWith(
-          (states) => states.contains(WidgetState.disabled)
-              ? null
-              : context.productColors.onSurface,
-        ),
-        foregroundColor: WidgetStateProperty.resolveWith(
-          (states) => states.contains(WidgetState.disabled)
-              ? null
-              : context.productColors.surface,
-        ),
-      ),
-      tooltip: playback.isPlaying
-          ? strings.pausePlayback
-          : positionMs <= 0 || positionMs >= durationMs || playback.isCompleted
-          ? strings.playRecordingFromStart
-          : strings.resumePlayback,
-      onPressed: ready ? controller.togglePlayback : null,
-      icon: Icon(
-        playback.isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
-        size: 32,
-      ),
-    );
-    Widget skip(bool forward) => IconButton(
-      key: Key(
-        forward ? 'product-playback-forward15' : 'product-playback-back15',
-      ),
-      style: iconStyle,
-      tooltip: forward ? strings.skipForward15 : strings.skipBack15,
-      onPressed: ready && (forward ? positionMs < durationMs : positionMs > 0)
-          ? () => controller.seekToMs(
-              controller.playbackPositionMs + (forward ? 15000 : -15000),
-            )
-          : null,
-      icon: _Skip15Icon(forward: forward),
-    );
-    final speedLabel = _speedLabel(controller.playbackSpeed);
-    final speedStyle = Theme.of(context).textTheme.bodySmall?.copyWith(
-      fontWeight: FontWeight.w500,
-      fontFeatures: const [FontFeature.tabularFigures()],
-    );
-    final askStyle = Theme.of(context).textTheme.titleSmall;
-    // Reserve enough space for fractional rates next to the rounded end.
-    const sideMinimum = 2 * target + ProductMetrics.itemGap;
-    final speedWidth = math.max(
-      sideMinimum - target - ProductMetrics.inlineGap,
-      _labelWidth(speedLabel, speedStyle) + ProductMetrics.inlineGap,
-    );
-    final settingsWidth = target + ProductMetrics.inlineGap + speedWidth;
-    final options = Stack(
-      alignment: Alignment.center,
-      children: [
-        Positioned.fill(
-          top: ProductMetrics.compactGap,
-          bottom: ProductMetrics.compactGap,
-          child: Ink(
-            decoration: ShapeDecoration(
-              color: context.productColors.surfaceContainerLow,
-              shape: const StadiumBorder(),
-            ),
-          ),
-        ),
-        Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            IconButton(
-              key: const Key('product-playback-sound'),
-              style: iconStyle,
-              tooltip: strings.playbackVolume,
-              onPressed: _openPlaybackSound,
-              icon: Icon(
-                controller.playbackSound.volume == 0
-                    ? Icons.volume_off_outlined
-                    : Icons.volume_up_outlined,
-                size: ProductMetrics.iconMedium,
-              ),
-            ),
-            SizedBox(
-              width: ProductMetrics.inlineGap,
-              height: ProductMetrics.iconSmall,
-              child: VerticalDivider(
-                thickness: 1,
-                color: context.productColors.outlineVariant,
-              ),
-            ),
-            Expanded(
-              child: TextButton(
-                key: const Key('product-playback-speed'),
-                style: TextButton.styleFrom(
-                  foregroundColor: context.productColors.onSurface,
-                  textStyle: speedStyle,
-                  minimumSize: const Size(target, target),
-                  padding: EdgeInsets.zero,
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                ),
-                onPressed: controller.playbackBusy ? null : _openPlaybackSpeed,
-                child: Semantics(
-                  label: '${strings.playbackSpeed}, $speedLabel',
-                  excludeSemantics: true,
-                  child: Text(speedLabel),
-                ),
-              ),
-            ),
-          ],
-        ),
-      ],
-    );
-    final askWidth = math.max(
-      sideMinimum,
-      ProductMetrics.icon +
-          ProductMetrics.inlineGap +
-          2 * ProductMetrics.itemGap +
-          _labelWidth(strings.homeAskAi, askStyle),
-    );
-    Widget ask({required bool showLabel, double minWidth = sideMinimum}) =>
-        widget.showAi
-        ? TextButton(
-            key: const Key('product-session-ai'),
-            onPressed: widget.onAi,
-            style: TextButton.styleFrom(
-              backgroundColor: context.productColors.primaryContainer,
-              foregroundColor: context.productColors.onPrimaryContainer,
-              textStyle: askStyle,
-              shape: const StadiumBorder(),
-              minimumSize: Size(
-                showLabel ? minWidth : target,
-                target - 2 * ProductMetrics.compactGap,
-              ),
-              visualDensity: VisualDensity.standard,
-              padding: EdgeInsets.symmetric(
-                horizontal: showLabel ? ProductMetrics.itemGap : 0,
-              ),
-              tapTargetSize: MaterialTapTargetSize.padded,
-            ),
-            child: showLabel
-                ? Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const Icon(
-                        Icons.auto_awesome_outlined,
-                        size: ProductMetrics.icon,
-                      ),
-                      const SizedBox(width: ProductMetrics.inlineGap),
-                      Text(strings.homeAskAi),
-                    ],
-                  )
-                : Tooltip(
-                    message: strings.homeAskAi,
-                    child: const Icon(Icons.auto_awesome_outlined),
-                  ),
-          )
-        : const SizedBox.shrink();
-    return Material(
-      color: context.productColors.surface,
-      shape: Border(
-        top: BorderSide(color: context.productColors.outlineVariant),
-      ),
-      child: SafeArea(
-        top: false,
-        minimum: const EdgeInsets.only(bottom: ProductMetrics.inlineGap),
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(
-            ProductMetrics.gutter,
-            ProductMetrics.itemGap,
-            ProductMetrics.gutter,
-            0,
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (controller.playbackError != null)
-                Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        strings.playbackFailedOriginalContentIsUnchanged,
-                        style: TextStyle(color: context.productColors.error),
-                      ),
-                    ),
-                    IconButton(
-                      onPressed: controller.clearPlaybackError,
-                      tooltip: strings.dismissPlaybackError,
-                      icon: const Icon(Icons.close_rounded),
-                    ),
-                  ],
-                ),
-              if (!hasAudio)
-                Row(
-                  children: [
-                    Expanded(child: Text(strings.playbackUnavailable)),
-                    ask(showLabel: true),
-                  ],
-                )
-              else
-                LayoutBuilder(
-                  builder: (context, constraints) {
-                    final sideWidth =
-                        (constraints.maxWidth - ProductMetrics.rowHeight) / 2;
-                    final separateOptions = sideWidth < settingsWidth;
-                    final showLabel =
-                        widget.showAi &&
-                        askWidth <=
-                            (separateOptions
-                                ? constraints.maxWidth -
-                                      settingsWidth -
-                                      ProductMetrics.inlineGap
-                                : sideWidth);
-                    final groupWidth = showLabel && !separateOptions
-                        ? math.max(settingsWidth, askWidth)
-                        : settingsWidth;
-                    final controls = SizedBox(
-                      width: groupWidth,
-                      child: options,
-                    );
-                    final askButton = ask(
-                      showLabel: showLabel,
-                      minWidth: separateOptions ? sideMinimum : groupWidth,
-                    );
-                    return Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        _progress(
-                          durationMs,
-                          ready,
-                          constraints.maxWidth,
-                          skip(false),
-                          skip(true),
-                        ),
-                        const SizedBox(height: ProductMetrics.itemGap),
-                        if (separateOptions) ...[
-                          Center(child: play),
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                            children: [controls, askButton],
-                          ),
-                        ] else
-                          Row(
-                            children: [
-                              Expanded(
-                                child: Align(
-                                  alignment: AlignmentDirectional.centerStart,
-                                  child: controls,
-                                ),
-                              ),
-                              play,
-                              Expanded(
-                                child: Align(
-                                  alignment: AlignmentDirectional.centerEnd,
-                                  child: askButton,
-                                ),
-                              ),
-                            ],
-                          ),
-                      ],
-                    );
-                  },
-                ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _ExportSheet extends StatelessWidget {
-  const _ExportSheet({required this.controller});
-
-  final SessionDetailController controller;
-
-  Future<void> _confirmShare(
-    BuildContext context,
-    SessionShareFormat format,
-    String label,
-  ) async {
-    final session = controller.session;
-    final scope = switch (format) {
-      SessionShareFormat.text ||
-      SessionShareFormat.markdown => l10n.shareRecordTextScope,
-      SessionShareFormat.audio => l10n.shareRecordAudioScope,
-      SessionShareFormat.original => l10n.shareRecordOriginalScope,
-    };
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dialog) => AlertDialog(
-        scrollable: true,
-        title: Text(l10n.shareRecordConfirm),
-        content: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            ListenableBuilder(
-              listenable: controller,
-              builder: (context, _) {
-                final title = controller.session.title;
-                return Text(title.isEmpty ? l10n.untitledRecording : title);
-              },
-            ),
-            Text(
-              format == SessionShareFormat.original
-                  ? session.originalAudioName
-                  : label,
-            ),
-            const SizedBox(height: 12),
-            Text(scope),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialog, false),
-            child: Text(l10n.cancel),
-          ),
-          FilledButton(
-            key: const Key('confirm-share-record'),
-            onPressed: () => Navigator.pop(dialog, true),
-            child: Text(l10n.shareRecordConfirm),
-          ),
-        ],
-      ),
-    );
-    if (confirmed == true && context.mounted) {
-      await controller.shareStandalone(format);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    context.strings; // Rebuild when the application language changes.
-    return AnimatedBuilder(
-      animation: controller,
-      builder: (context, _) {
-        final result = controller.exportResult;
-        return SingleChildScrollView(
-          padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                l10n.shareAndExport,
-                style: Theme.of(context).textTheme.headlineSmall?.copyWith(
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-              const SizedBox(height: ProductMetrics.inlineGap),
-              Text(
-                l10n.textSharingUsesValidRefinedTextWhen,
-                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                  color: context.productColors.onSurfaceVariant,
-                ),
-              ),
-              const SizedBox(height: ProductMetrics.gutter),
-              LayoutBuilder(
-                builder: (context, constraints) {
-                  final formats = {
-                    SessionShareFormat.text: l10n.plainTextTxt,
-                    SessionShareFormat.markdown: 'Markdown',
-                    SessionShareFormat.audio: l10n.continuousWav,
-                    if (controller.session.originalAudioName.isNotEmpty)
-                      SessionShareFormat.original: l10n.shareImportedOriginal,
-                  };
-                  const gap = ProductMetrics.inlineGap;
-                  final width = constraints.maxWidth;
-                  final half = (width - gap) / 2;
-                  final singleColumn =
-                      half < MediaQuery.textScalerOf(context).scale(130);
-                  final busy = controller.sharing || controller.exporting;
-                  return Wrap(
-                    spacing: gap,
-                    runSpacing: gap,
-                    children: [
-                      for (final entry in formats.entries)
-                        SizedBox(
-                          width: singleColumn ? width : half,
-                          child: OutlinedButton(
-                            key: Key('share-session-${entry.key.name}'),
-                            onPressed: busy
-                                ? null
-                                : () => _confirmShare(
-                                    context,
-                                    entry.key,
-                                    entry.value,
-                                  ),
-                            child: Text(
-                              entry.value,
-                              textAlign: TextAlign.center,
-                            ),
-                          ),
-                        ),
-                      SizedBox(
-                        width: singleColumn || formats.length.isEven
-                            ? width
-                            : half,
-                        child: OutlinedButton.icon(
-                          key: const Key('copy-session-text'),
-                          onPressed: busy ? null : controller.copyFullText,
-                          icon: const Icon(
-                            Icons.copy_rounded,
-                            size: ProductMetrics.icon,
-                          ),
-                          label: Text(l10n.copyFullText),
-                        ),
-                      ),
-                    ],
-                  );
-                },
-              ),
-              if (controller.exportNotice != null)
-                Padding(
-                  padding: const EdgeInsets.only(top: 8),
-                  child: Text(
-                    controller.exportNotice!,
-                    key: const Key('session-copy-notice'),
-                    semanticsLabel: controller.exportNotice,
-                  ),
-                ),
-              if (controller.session.hasConfirmedGaps)
-                Padding(
-                  padding: EdgeInsets.symmetric(vertical: 8),
-                  child: RecordGapNotice(
-                    l10n.thisRecordingHasGapsTextExportsInclude,
-                  ),
-                ),
-              if (controller.sharing) const LinearProgressIndicator(),
-              const Divider(height: 32),
-              Text(
-                l10n.completeRecording,
-                style: Theme.of(context).textTheme.titleMedium,
-              ),
-              const SizedBox(height: 8),
-              Text(
-                controller.session.isAudioImport
-                    ? l10n.audioImportArchiveContents
-                    : l10n.momentaiIncludesRefinedAndOriginalTranscriptsSpeaker,
-                style: TextStyle(
-                  color: context.productColors.onSurfaceVariant,
-                  height: 1.45,
-                ),
-              ),
-              const SizedBox(height: 20),
-              if (controller.exporting)
-                Center(
-                  child: Padding(
-                    padding: EdgeInsets.all(24),
-                    child: Column(
-                      children: [
-                        CircularProgressIndicator(),
-                        SizedBox(height: 12),
-                        Text(l10n.creatingAndVerifyingExport),
-                      ],
-                    ),
-                  ),
-                )
-              else if (result != null) ...[
-                Card(
-                  child: Padding(
-                    padding: const EdgeInsets.all(16),
-                    child: Column(
-                      children: [
-                        _ExportRow(
-                          label: l10n.exportSize,
-                          value: formatBytes(result.archiveByteCount),
-                        ),
-                        const Divider(height: 22),
-                        _ExportRow(
-                          label: l10n.timeline,
-                          value: l10n.items(
-                            (result.timelineItemCount).toString(),
-                          ),
-                        ),
-                        const Divider(height: 22),
-                        _ExportRow(
-                          label: l10n.transcript,
-                          value: l10n.entries(
-                            (result.transcriptCount).toString(),
-                          ),
-                        ),
-                        const Divider(height: 22),
-                        _ExportRow(
-                          label: l10n.text,
-                          value: _exportTextLabel(result),
-                        ),
-                        const Divider(height: 22),
-                        _ExportRow(
-                          label: l10n.images,
-                          value: l10n.photos((result.imageCount).toString()),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  'SHA-256 ${_shortHash(result.archiveSha256)}',
-                  style: TextStyle(
-                    color: context.productColors.onSurfaceVariant,
-                    fontSize: 12,
-                  ),
-                ),
-                const SizedBox(height: 18),
-                SizedBox(
-                  width: double.infinity,
-                  child: FilledButton.icon(
-                    key: const Key('share-product-export'),
-                    onPressed: controller.sharing
-                        ? null
-                        : controller.shareExport,
-                    icon: controller.sharing
-                        ? const SizedBox.square(
-                            dimension: 18,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
-                        : const Icon(Icons.ios_share_rounded),
-                    label: Text(
-                      controller.sharing
-                          ? l10n.openingShareSheet
-                          : l10n.shareMomentAI,
-                    ),
-                  ),
-                ),
-              ] else
-                SizedBox(
-                  width: double.infinity,
-                  child: FilledButton.icon(
-                    key: const Key('generate-product-export'),
-                    onPressed: controller.sharing
-                        ? null
-                        : controller.generateExport,
-                    icon: const Icon(Icons.archive_outlined),
-                    label: Text(l10n.createExport),
-                  ),
-                ),
-              if (controller.exportError != null) ...[
-                const SizedBox(height: 12),
-                Text(
-                  sessionTransferError(controller.exportError!),
-                  style: TextStyle(color: context.productColors.error),
-                ),
-              ],
-            ],
-          ),
-        );
-      },
-    );
-  }
-
-  static String _shortHash(String value) => value.length <= 16
-      ? value
-      : '${value.substring(0, 8)}…${value.substring(value.length - 8)}';
-
-  static String _exportTextLabel(SessionExportResult result) {
-    if (result.canonicalTextLayer == 'refined') {
-      final fallback = result.fallbackTranscriptCount;
-      return fallback == 0
-          ? l10n.refinedSegments((result.refinedTranscriptCount).toString())
-          : l10n.refinedOriginal(
-              (result.refinedTranscriptCount).toString(),
-              (fallback).toString(),
-            );
-    }
-    return l10n.originalTranscript;
-  }
-}
-
-class _ExportRow extends StatelessWidget {
-  const _ExportRow({required this.label, required this.value});
-
-  final String label;
-  final String value;
-
-  @override
-  Widget build(BuildContext context) {
-    context.strings; // Rebuild when the application language changes.
-    return Row(
-      children: [
-        Expanded(child: Text(label)),
-        Text(value, style: const TextStyle(fontWeight: FontWeight.w600)),
-      ],
     );
   }
 }

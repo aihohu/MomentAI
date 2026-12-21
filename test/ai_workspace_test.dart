@@ -8,6 +8,7 @@ import 'package:momentai/core/ai/ai_provider.dart';
 import 'package:momentai/core/ai/ai_request.dart';
 import 'package:momentai/core/ai/ai_session_engine.dart';
 import 'package:momentai/core/ai/ai_storage.dart';
+import 'package:momentai/l10n/app_localization.dart';
 import 'package:momentai/product/ai_services.dart';
 
 void main() {
@@ -36,6 +37,110 @@ void main() {
     engine = open();
     await engine.ensureLoaded();
   });
+
+  test(
+    'linked history survives a locale change only for the same ordered content',
+    () async {
+      final previous = applicationLocale;
+      addTearDown(() => setApplicationLocale(previous));
+      setApplicationLanguage('zh');
+      final zh = l10n;
+      setApplicationLanguage('en');
+      final en = l10n;
+
+      AiSourceSnapshot source(
+        AppLocalizations strings, {
+        String? title,
+        String text = 'Original words',
+        String? layer,
+        String speaker = 'Ada',
+        bool gaps = false,
+      }) => AiSourceSnapshot(
+        sessionId: 'a',
+        text: text,
+        title: title ?? strings.untitledRecording,
+        usesFallbackTitle: title == null,
+        textLayer: layer ?? strings.refinedTextWithSomeOriginalSegments,
+        hasGaps: gaps,
+        speakerText: {
+          'displayNames': [speaker],
+        },
+      );
+      AiSourceSnapshot second(AppLocalizations strings) => AiSourceSnapshot(
+        sessionId: 'b',
+        title: 'Both',
+        text: 'Other words',
+        textLayer: strings.originalTranscript,
+        hasGaps: false,
+      );
+      final id = await engine.createConversation(
+        records: {'a': zh.untitledRecording, 'b': 'Both'},
+      );
+      final initial = await engine.prepareChat(
+        conversationId: id,
+        question: 'Old question',
+        sources: [source(zh), second(zh)],
+      );
+      await engine.run(initial, consent: true);
+      Future<AiPreparedRequest> prepare(AiSourceSnapshot first) =>
+          engine.prepareChat(
+            conversationId: id,
+            question: 'Follow up',
+            sources: [first, second(en)],
+          );
+      final same = await prepare(source(en));
+      expect(same.historyCount, 1);
+      expect(same.sourceFingerprint, initial.sourceFingerprint);
+      String oldDigest(AiSourceSnapshot snapshot) =>
+          snapshot.fingerprintWithLabels(
+            title: snapshot.title,
+            textLayer: snapshot.textLayer,
+          );
+      String oldPair(AiSourceSnapshot a, AiSourceSnapshot b) =>
+          aiSourceSetFingerprint([oldDigest(a), oldDigest(b)]);
+      expect(
+        same.sourceVersions.matches(oldPair(source(zh), second(zh))),
+        isTrue,
+      );
+      expect(
+        same.sourceVersions.matches(oldPair(source(en), second(en))),
+        isTrue,
+      );
+      expect(
+        same.sourceVersions.matches(oldPair(source(zh), second(en))),
+        isFalse,
+      );
+      expect(
+        same.sourceVersions.matches(oldPair(second(en), source(en))),
+        isFalse,
+      );
+      for (final change in [
+        source(en, title: 'A new title'),
+        source(en, title: zh.untitledRecording),
+        source(en, text: 'Updated words'),
+        source(en, layer: en.originalTranscript),
+        source(en, layer: en.refinedText),
+        source(en, speaker: 'Grace'),
+        source(en, gaps: true),
+      ]) {
+        final next = await prepare(change);
+        expect(next.historyCount, 0);
+        expect(next.preview, isNot(contains('Old question')));
+        expect(next.sourceFingerprint, isNot(initial.sourceFingerprint));
+      }
+      final stored = engine.document.toMap();
+      final conversation = (stored['conversations'] as List).single as Map;
+      conversation['records'] = {'b': 'Both', 'a': zh.untitledRecording};
+      await engine.documentStore.save(
+        AiDocument.fromMap(stored, engine.sessionId),
+      );
+      await engine.load();
+      final reversed = await prepare(source(en));
+      expect(reversed.sources.map((s) => s.sessionId), ['b', 'a']);
+      expect(reversed.historyCount, 0);
+      expect(reversed.sourceFingerprint, isNot(initial.sourceFingerprint));
+    },
+  );
 
   test(
     'general chat sends only current question and its own accepted turns',
@@ -377,10 +482,140 @@ void main() {
       expect(provider.sent, hasLength(1));
       keys.catalog = _catalog(defaultModel: 'other');
       request = await engine.prepareChat(conversationId: id, question: 'next');
-      expect(request.credentials.configuration.modelProfileId, 'main');
+      expect(request.configuration.modelProfileId, 'main');
       expect(engine.requiresConsent(request), isTrue);
     },
   );
+  test(
+    'a manual switch keeps only the last six matching turns and cancels a pending send',
+    () async {
+      final id = await engine.createConversation(records: {'a': 'A', 'b': 'B'});
+      final a = _source('a', 'current');
+      final b = _source('b', 'body');
+      Future<AiPreparedRequest> prepare(
+        String question, {
+        bool edited = false,
+      }) => engine.prepareChat(
+        conversationId: id,
+        sources: [edited ? _source('a', 'edited') : a, b],
+        question: question,
+      );
+      final other = engine.catalog.resolve(
+        AiRunKind.chat,
+        serviceId: 's',
+        modelProfileId: 'other',
+      );
+      for (var i = 0; i < 8; i++) {
+        await engine.run(
+          await prepare('turn $i', edited: i == 4),
+          consent: true,
+        );
+      }
+      final stale = await prepare('unsent');
+      final previousTarget = stale.configuration.chatDestination;
+      final draft = engine.saveDraft(id, 'pending draft');
+      await engine.configureConversation(
+        id,
+        records: {'b': 'B', 'a': 'A'},
+        serviceId: other.serviceId,
+        modelProfileId: other.modelProfileId,
+        selectedModel: other,
+      );
+      await draft;
+      await expectLater(
+        engine.run(stale, consent: true),
+        throwsA(isA<AiFailure>()),
+      );
+      expect(provider.sent, hasLength(8));
+      final chat = engine.document.conversations.single;
+      expect(chat.recordIds, ['a', 'b']);
+      expect(chat.draft, 'pending draft');
+      expect(chat.sentTarget, previousTarget);
+      final next = await prepare('follow up');
+      expect(next.conversationId, id);
+      expect(next.configuration.modelProfileId, 'other');
+      expect(next.historyCount, 6);
+      expect(next.omittedHistoryCount, 2);
+      expect(
+        next.messages.where((m) => m.role == 'assistant').map((m) => m.content),
+        [
+          'answer 2',
+          'answer 3',
+          'answer 4',
+          'answer 6',
+          'answer 7',
+          'answer 8',
+        ],
+      );
+      await engine.run(next, consent: true);
+      final reopened = open();
+      await reopened.ensureLoaded();
+      final continued = await reopened.prepareChat(
+        conversationId: id,
+        sources: [a, b],
+        question: 'again',
+      );
+      expect(continued.historyCount, 6);
+      expect(continued.preview, isNot(contains('turn 1')));
+      expect(continued.preview, contains('follow up'));
+      expect((await prepare('edited', edited: true)).historyCount, 1);
+      final fresh = await reopened.createConversation(
+        records: chat.records,
+        serviceId: 's',
+        modelProfileId: 'other',
+      );
+      final empty = await reopened.prepareChat(
+        conversationId: fresh,
+        sources: [a, b],
+        question: 'different topic',
+      );
+      expect(empty.historyCount, 0);
+      expect(empty.preview, isNot(contains('follow up')));
+    },
+  );
+
+  test(
+    'following a default cannot transfer history to a later replacement',
+    () async {
+      final id = await engine.createConversation(
+        serviceId: 's',
+        modelProfileId: 'other',
+      );
+      await engine.run(
+        await engine.prepareChat(conversationId: id, question: 'private'),
+        consent: true,
+      );
+      final displayed = engine.catalog.resolve(AiRunKind.chat);
+      await engine.configureConversation(id, selectedModel: displayed);
+      expect(
+        (await engine.prepareChat(
+          conversationId: id,
+          question: 'next',
+        )).historyCount,
+        1,
+      );
+      keys.catalog = _catalog(endpoint: 'https://moved.example.test');
+      await expectLater(
+        engine.prepareChat(
+          conversationId: id,
+          question: 'next',
+          displayedTarget: displayed,
+        ),
+        throwsA(isA<AiFailure>()),
+      );
+      final replacement = engine.catalog.resolve(AiRunKind.chat);
+      final fresh = await engine.prepareChat(
+        conversationId: id,
+        question: 'next',
+        displayedTarget: replacement,
+      );
+      expect(fresh.forkedFrom, id);
+      expect(fresh.historyCount, 0);
+      expect(fresh.preview, isNot(contains('private')));
+      expect(provider.sent, hasLength(1));
+    },
+  );
+
   test(
     'changing the saved endpoint cannot send past turns to a new recipient',
     () async {

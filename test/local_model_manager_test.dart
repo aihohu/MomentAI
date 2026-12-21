@@ -477,6 +477,10 @@ void main() {
         throwsA(isA<StateError>()),
       );
       expect(
+        manager.snapshot.stateFor(balancedRealtimeModelId)?.message,
+        l10n.modelOperationFailed,
+      );
+      expect(
         manager.snapshot.activeRealtimeModelId,
         lightweightRealtimeModelId,
       );
@@ -526,6 +530,79 @@ void main() {
       await first;
       expect(manager.hasOperation, isFalse);
       expect(manager.snapshot.activeRealtimeModelId, balancedRealtimeModelId);
+    },
+  );
+
+  test(
+    'recording starting during verification blocks activation until retry',
+    () async {
+      var recording = false;
+      final switcher = _RecordingSwitcher();
+      final manager = _manager(
+        root: root,
+        catalog: catalog,
+        payloads: modelPayloads,
+        downloader: _Downloader(archiveBytes),
+        resourceBusy: () => recording,
+      )..attachRuntimeSwitcher(switcher);
+      await manager.download(balancedRealtimeModelId);
+      final pointer = File('${root.path}/active_realtime_v1.json');
+      final original = await pointer.readAsBytes();
+      void startRecording() {
+        if (manager.snapshot.stateFor(balancedRealtimeModelId)?.phase ==
+            LocalModelInstallPhase.verifying) {
+          recording = true;
+        }
+      }
+
+      manager.addListener(startRecording);
+      await expectLater(
+        manager.activateRealtime(balancedRealtimeModelId),
+        throwsA(isA<LocalModelOperationException>()),
+      );
+      expect(recording, isTrue);
+      expect(switcher.modelIds, isEmpty);
+      expect(manager.hasOperation, isFalse);
+      expect(await pointer.readAsBytes(), original);
+      manager.removeListener(startRecording);
+      recording = false;
+      await manager.activateRealtime(balancedRealtimeModelId);
+      expect(switcher.modelIds, [balancedRealtimeModelId]);
+      expect(manager.snapshot.activeRealtimeModelId, balancedRealtimeModelId);
+    },
+  );
+
+  test(
+    'a failed staged repair preserves the installation and can be retried',
+    () async {
+      final manager = _manager(
+        root: root,
+        catalog: catalog,
+        payloads: modelPayloads,
+        downloader: _Downloader(archiveBytes),
+      );
+      await manager.download(balancedRealtimeModelId);
+      final model = catalog[1];
+      final installed =
+          '${root.path}/installed/${model.id}/${model.installationName}';
+      final marker = File('$installed/install.json');
+      final original = await marker.readAsBytes();
+      final tokens = File('$installed/tokens.txt');
+      await tokens.writeAsBytes([0], flush: true);
+      final originalPayload = modelPayloads['tokens.txt']!;
+      modelPayloads['tokens.txt'] = [0, 0, 0, 0];
+      await expectLater(
+        manager.download(model.id),
+        throwsA(isA<LocalModelIntegrityException>()),
+      );
+      expect(await marker.readAsBytes(), original);
+      expect(await tokens.readAsBytes(), [0]);
+      expect(await Directory('${root.path}/staging').list().toList(), isEmpty);
+      expect(manager.hasOperation, isFalse);
+      modelPayloads['tokens.txt'] = originalPayload;
+      await manager.download(model.id);
+      expect(await tokens.readAsBytes(), originalPayload);
+      expect(manager.snapshot.stateFor(model.id)?.installed, isTrue);
     },
   );
 
@@ -871,6 +948,10 @@ void main() {
             contains('SHA-256'),
           ),
         ),
+      );
+      expect(
+        manager.snapshot.stateFor(balancedRealtimeModelId)?.message,
+        l10n.modelIntegrityFailed,
       );
       expect(
         manager.snapshot.stateFor(balancedRealtimeModelId)?.phase,

@@ -6,8 +6,8 @@ import 'package:momentai/l10n/app_localization.dart';
 import '../../core/asr/post_transcription.dart';
 import '../../core/models/local_model_manager.dart';
 import '../../core/session/session_experience_gateway.dart';
+import '../../domain/session/recovery.dart';
 import '../../domain/session/session_summary.dart';
-import '../../poc/poc_bridge.dart';
 import '../ai_services.dart';
 import '../app_coordinator.dart';
 import '../product_formatters.dart';
@@ -145,7 +145,11 @@ class _ProductRecoveryPageState extends State<ProductRecoveryPage> {
                       const Divider(height: 24),
                       _RecoveryFact(
                         label: l10n.maximumPossibleGap,
-                        value: !candidate.rpoKnown
+                        value:
+                            candidate.rpoHasGap &&
+                                (!candidate.rpoKnown || candidate.rpoMs == 0)
+                            ? l10n.recoveryConfirmedGapUnknown
+                            : !candidate.rpoKnown
                             ? l10n.unknownCheckAfterRecovery
                             : candidate.rpoMs <= 0
                             ? l10n.noneFoundYet

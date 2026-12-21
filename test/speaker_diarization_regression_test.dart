@@ -8,6 +8,7 @@ import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:momentai/core/models/local_model_manifest.dart';
 import 'package:momentai/core/models/local_model_runtime.dart';
+import 'package:momentai/core/session/recording_ports.dart';
 import 'package:momentai/core/session/session_experience_gateway.dart';
 import 'package:momentai/core/speaker/speaker_diarization_algorithms.dart';
 import 'package:momentai/core/speaker/speaker_diarization_service.dart';
@@ -15,7 +16,6 @@ import 'package:momentai/domain/audio/committed_audio_chunk.dart';
 import 'package:momentai/domain/session/session_summary.dart';
 import 'package:momentai/domain/speaker/speaker_diarization.dart';
 import 'package:momentai/domain/timeline/timeline_item.dart';
-import 'package:momentai/poc/poc_bridge.dart';
 import 'package:momentai/product/session_detail_controller.dart';
 
 void main() {
@@ -767,7 +767,7 @@ void main() {
       );
       final snapshot = await service.snapshot(directory.path);
       expect(snapshot.status, SpeakerDiarizationStatus.failed);
-      expect(snapshot.message, contains('已中断'));
+      expect(snapshot.issue, SpeakerIssue.interrupted);
       expect(snapshot.document?.toMap(), old.toMap());
       expect(service.hasActiveJobs, isFalse);
       await service.analyze(_request(directory));
@@ -843,10 +843,13 @@ void main() {
       await started.future;
       await Future<void>.delayed(const Duration(milliseconds: 10));
       expect(
-        (await service.snapshot(directory.path)).message,
+        (await service.snapshot(directory.path)).progressMessage,
         contains('2/19'),
       );
-      expect((await service.snapshot(directory.path)).message, contains('25%'));
+      expect(
+        (await service.snapshot(directory.path)).progressMessage,
+        contains('25%'),
+      );
       gate.complete();
       await failed;
       final restarted = SherpaSpeakerDiarizationService(
@@ -854,7 +857,8 @@ void main() {
       );
       final snapshot = await restarted.snapshot(directory.path);
       expect(snapshot.status, SpeakerDiarizationStatus.failed);
-      expect(snapshot.message, contains('native failure'));
+      expect(snapshot.issue, SpeakerIssue.analysisFailed);
+      expect(snapshot.progressMessage, isNull);
       expect(snapshot.document, isNotNull);
     },
   );
@@ -982,7 +986,7 @@ class _Resolver implements LocalModelRuntimeResolver {
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
-class _Bridge implements PoCBridge {
+class _Bridge implements SessionMediaPort {
   _Bridge(this.directory, {this.timelineEvents = const []});
   final String directory;
   final List<TimelineItem> timelineEvents;

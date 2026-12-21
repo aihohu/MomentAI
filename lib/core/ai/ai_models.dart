@@ -279,31 +279,81 @@ class AiCredentialCatalog {
             : 0,
       );
 
+  AiModelCatalog get models => AiModelCatalog._(this);
+
   AiCredentials resolve(
     AiRunKind kind, {
     String? serviceId,
     String? modelProfileId,
   }) {
-    final selectedService =
-        serviceId ??
-        (kind == AiRunKind.chat
-            ? defaultChatServiceId
-            : defaultSummaryServiceId);
-    final selectedModel =
-        modelProfileId ??
-        (kind == AiRunKind.chat ? defaultChatModelId : defaultSummaryModelId);
-    for (final entry in services) {
-      if (entry.service.id != selectedService) continue;
-      for (final model in entry.service.models) {
-        if (model.id == selectedModel && entry.service.allowsText(model)) {
-          return AiCredentials(
-            AiConfiguration.fromProfiles(entry.service, model),
-            entry.apiKey,
-          );
-        }
+    final configuration = models.resolve(
+      kind,
+      serviceId: serviceId,
+      modelProfileId: modelProfileId,
+    );
+    final entry = services.firstWhere(
+      (e) => e.service.id == configuration.serviceId,
+    );
+    return AiCredentials(configuration, entry.apiKey);
+  }
+}
+
+/// A detached snapshot for settings, model pickers and request previews.
+/// Materialize the profiles here so no lazy iterable retains the secure catalog.
+class AiModelCatalog {
+  AiModelCatalog._(AiCredentialCatalog catalog)
+    : services = List<AiServiceProfile>.unmodifiable(
+        catalog.services.map((entry) => entry.service),
+      ),
+      defaultChatServiceId = catalog.defaultChatServiceId,
+      defaultChatModelId = catalog.defaultChatModelId,
+      defaultSummaryServiceId = catalog.defaultSummaryServiceId,
+      defaultSummaryModelId = catalog.defaultSummaryModelId,
+      hasRemoteProcessingConsent = catalog.hasRemoteProcessingConsent;
+
+  factory AiModelCatalog.empty() => AiCredentialCatalog.empty().models;
+
+  final List<AiServiceProfile> services;
+  final String? defaultChatServiceId;
+  final String? defaultChatModelId;
+  final String? defaultSummaryServiceId;
+  final String? defaultSummaryModelId;
+  final bool hasRemoteProcessingConsent;
+
+  (String?, String?) defaults(AiRunKind kind) => kind == AiRunKind.chat
+      ? (defaultChatServiceId, defaultChatModelId)
+      : (defaultSummaryServiceId, defaultSummaryModelId);
+
+  ({AiServiceProfile service, AiModelProfile model})? findTextModel(
+    AiRunKind kind, {
+    String? serviceId,
+    String? modelProfileId,
+  }) {
+    final useDefault = serviceId == null && modelProfileId == null;
+    final (id, modelId) = useDefault
+        ? defaults(kind)
+        : (serviceId, modelProfileId);
+    for (final service in services) {
+      if (service.id != id) continue;
+      for (final model in service.textModels) {
+        if (model.id == modelId) return (service: service, model: model);
       }
     }
-    throw AiFailure(l10n.chatChooseAvailableModel);
+    return null;
+  }
+
+  AiConfiguration resolve(
+    AiRunKind kind, {
+    String? serviceId,
+    String? modelProfileId,
+  }) {
+    final selected = findTextModel(
+      kind,
+      serviceId: serviceId,
+      modelProfileId: modelProfileId,
+    );
+    if (selected == null) throw AiFailure(l10n.chatChooseAvailableModel);
+    return AiConfiguration.fromProfiles(selected.service, selected.model);
   }
 }
 
@@ -381,6 +431,22 @@ class AiConfiguration {
   final int serviceRevision;
   final String presetId;
 
+  // Keep the original workspace digest format. A display name cannot identify
+  // the wire model, and a profile can be edited without changing its ID.
+  late final String chatDestination = sha256
+      .convert(
+        utf8.encode(
+          jsonEncode([
+            apiKind.name,
+            serviceId,
+            modelProfileId,
+            endpoint.toString(),
+            model,
+          ]),
+        ),
+      )
+      .toString();
+
   Uri get endpoint {
     if (apiKind == AiApiKind.openAiCompatible) {
       return Uri.parse(
@@ -413,6 +479,25 @@ class AiCredentials {
   String toString() => 'AiCredentials([redacted])';
 }
 
+enum AiSourceLayer {
+  original,
+  refined,
+  partial;
+
+  String label(AppLocalizations strings) => switch (this) {
+    original => strings.originalTranscript,
+    refined => strings.refinedText,
+    partial => strings.refinedTextWithSomeOriginalSegments,
+  };
+
+  // Compatibility with callers that only supply the existing display string.
+  static final _known = {
+    for (final locale in AppLocalizations.supportedLocales)
+      for (final layer in values)
+        layer.label(lookupAppLocalizations(locale)): layer,
+  };
+}
+
 /// Input boundary: no native runtime, audio path, platform or playback dependency.
 class AiSourceSnapshot {
   AiSourceSnapshot({
@@ -421,10 +506,13 @@ class AiSourceSnapshot {
     required this.text,
     required this.textLayer,
     required this.hasGaps,
+    AiSourceLayer? layer,
     this.speakerText,
     this.usesFallbackTitle = false,
     Iterable<AiSourceSegment> segments = const [],
-  }) : segments = List.unmodifiable(segments);
+  }) : _layer = layer ?? AiSourceLayer._known[textLayer],
+       segments = List.unmodifiable(segments);
+  final AiSourceLayer? _layer;
   final String sessionId;
   final String title;
   final String text;
@@ -453,24 +541,54 @@ class AiSourceSnapshot {
     'text': text,
     'speakerText': ?speakerText,
   };
-  String get fingerprint =>
-      fingerprintWithLabels(title: title, textLayer: textLayer);
+  // Only the local identity changes. The service still receives the original
+  // localized payload, and older documents retain their stored digests.
+  String get fingerprint => _digest({
+    'version': 2,
+    'sessionId': sessionId,
+    ...payload,
+    'title': usesFallbackTitle ? null : title,
+    'textLayer': _layer?.name,
+    if (_layer == null) 'literalLayer': textLayer,
+  });
+
+  String? legacyFingerprint(AppLocalizations strings) {
+    final layer = _layer;
+    // A user-entered title identical to a fallback cannot be distinguished
+    // from the old automatic title in that locale.
+    if (layer == null ||
+        (!usesFallbackTitle && title == strings.untitledRecording)) {
+      return null;
+    }
+    return fingerprintWithLabels(
+      title: usesFallbackTitle ? strings.untitledRecording : title,
+      textLayer: layer.label(strings),
+    );
+  }
+
+  AiSourceSnapshot withTitle(String original) => AiSourceSnapshot(
+    sessionId: sessionId,
+    title: original,
+    text: text,
+    textLayer: textLayer,
+    layer: _layer,
+    hasGaps: hasGaps,
+    speakerText: speakerText,
+    segments: segments,
+  );
 
   String fingerprintWithLabels({
     required String title,
     required String textLayer,
-  }) => sha256
-      .convert(
-        utf8.encode(
-          jsonEncode({
-            'sessionId': sessionId,
-            ...payload,
-            'title': title,
-            'textLayer': textLayer,
-          }),
-        ),
-      )
-      .toString();
+  }) => _digest({
+    'sessionId': sessionId,
+    ...payload,
+    'title': title,
+    'textLayer': textLayer,
+  });
+
+  static String _digest(Map<String, Object?> values) =>
+      sha256.convert(utf8.encode(jsonEncode(values))).toString();
 }
 
 enum AiRunKind { summary, chat }
@@ -493,6 +611,7 @@ class AiRun {
     this.serviceId = 'legacy-service',
     this.modelProfileId = 'legacy-model',
     this.conversationId,
+    this.chatDestination,
     this.error,
     this.totalTokens,
     this.promptVersion = aiPromptVersion,
@@ -517,6 +636,7 @@ class AiRun {
     serviceId: map['serviceId'] as String? ?? 'legacy-service',
     modelProfileId: map['modelProfileId'] as String? ?? 'legacy-model',
     conversationId: map['conversationId'] as String?,
+    chatDestination: map['chatDestination'] as String?,
     error: map['error'] as String?,
     totalTokens: map['totalTokens'] as int?,
     promptVersion: map['promptVersion'] as int? ?? 1,
@@ -548,11 +668,21 @@ class AiRun {
   final String serviceId;
   final String modelProfileId;
   final String? conversationId;
+  // A retry must use the original wire model, even after switching back to a
+  // profile whose display name and endpoint have stayed the same.
+  final String? chatDestination;
   final DateTime createdAt;
   final String? error;
   final int? totalTokens;
   final int promptVersion;
   final List<AiCitation> citations;
+
+  bool matchesChatRoute(AiConfiguration target) =>
+      kind == AiRunKind.chat &&
+      serviceId == target.serviceId &&
+      modelProfileId == target.modelProfileId &&
+      endpoint == target.endpoint.toString() &&
+      (chatDestination == null || chatDestination == target.chatDestination);
 
   AiRun withResult({
     required AiRunStatus status,
@@ -574,6 +704,7 @@ class AiRun {
     serviceId: serviceId,
     modelProfileId: modelProfileId,
     conversationId: conversationId,
+    chatDestination: chatDestination,
     createdAt: createdAt,
     error: error,
     totalTokens: totalTokens,
@@ -595,6 +726,7 @@ class AiRun {
     'serviceId': serviceId,
     'modelProfileId': modelProfileId,
     'conversationId': conversationId,
+    'chatDestination': ?chatDestination,
     'createdAt': createdAt.toUtc().toIso8601String(),
     'error': error,
     'totalTokens': totalTokens,
@@ -615,6 +747,7 @@ class AiConversation {
     this.modelProfileId,
     this.draft = '',
     this.sentTarget,
+    this.continuationTarget,
   }) : records = Map.unmodifiable(records) {
     if (records.keys.any((key) => key.trim().isEmpty) ||
         (serviceId == null) != (modelProfileId == null)) {
@@ -632,6 +765,7 @@ class AiConversation {
     modelProfileId: map['modelProfileId'] as String?,
     draft: map['draft'] as String? ?? '',
     sentTarget: map['sentTarget'] as String?,
+    continuationTarget: map['continuationTarget'] as String?,
   );
   final String id, title, draft;
   final DateTime createdAt, updatedAt;
@@ -640,8 +774,30 @@ class AiConversation {
   String? get recordId => records.length == 1 ? records.keys.single : null;
   String? get recordTitle => records.length == 1 ? records.values.single : null;
   final String? serviceId, modelProfileId;
-  // First submitted endpoint, protocol and wire model of an independent chat.
+  // Older recording chats have no verifiable destination. Keep them readable
+  // without assigning their history to the next service the user selects.
   final String? sentTarget;
+
+  // Only a model picker action can continue a bound chat across destinations.
+  // Keep this separate from the last actual send, including across restarts.
+  final String? continuationTarget;
+
+  bool targets(AiConfiguration config) {
+    if (sentTarget == null) return false;
+    // Following the default has no saved IDs. Pin the exact default that was
+    // shown in the picker so a later settings change cannot inherit history.
+    if (serviceId == null) return continuationTarget == config.chatDestination;
+    return serviceId == config.serviceId &&
+        modelProfileId == config.modelProfileId &&
+        (continuationTarget ?? sentTarget) == config.chatDestination;
+  }
+
+  bool canRetry(AiRun run, AiConfiguration config) =>
+      run.conversationId == id &&
+      run.error != null &&
+      targets(config) &&
+      (run.chatDestination != null || continuationTarget == null) &&
+      run.matchesChatRoute(config);
 
   AiConversation copyWith({
     String? title,
@@ -658,6 +814,7 @@ class AiConversation {
     records: records,
     draft: draft ?? this.draft,
     sentTarget: sentTarget ?? this.sentTarget,
+    continuationTarget: continuationTarget,
     serviceId: serviceId ?? this.serviceId,
     modelProfileId: modelProfileId ?? this.modelProfileId,
   );
@@ -671,6 +828,7 @@ class AiConversation {
     'modelProfileId': ?modelProfileId,
     if (draft.isNotEmpty) 'draft': draft,
     'sentTarget': ?sentTarget,
+    'continuationTarget': ?continuationTarget,
   };
 }
 

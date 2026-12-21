@@ -366,7 +366,7 @@ class _LocalTranscriptionModelsPageState
       if (!mounted) return;
       ScaffoldMessenger.of(
         context,
-      ).showSnackBar(SnackBar(content: Text(_operationMessage(error))));
+      ).showSnackBar(SnackBar(content: Text(localModelFailureMessage(error))));
     }
   }
 }
@@ -825,11 +825,6 @@ String _downloadTransferLabel(LocalModelInstallState state) {
     (eta).toString(),
   );
 }
-
-String _operationMessage(Object error) => switch (error) {
-  LocalModelOperationException value => value.message,
-  _ => l10n.operationFailedTryAgain,
-};
 
 String productModelName(String modelId) {
   if (modelId.isEmpty) return l10n.loading;

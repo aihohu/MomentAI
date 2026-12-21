@@ -4,7 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:momentai/l10n/app_localization.dart';
 
 import '../../core/asr/bailian_recording.dart';
-import '../../poc/poc_bridge.dart';
+import '../../domain/session/capture_snapshot.dart';
 import '../app_coordinator.dart';
 import '../product_formatters.dart';
 import '../product_theme.dart';
@@ -642,7 +642,7 @@ class _ProductCapturePageState extends State<ProductCapturePage> {
 class _CaptureAppBarTitle extends StatelessWidget {
   const _CaptureAppBarTitle({required this.snapshot});
 
-  final PoCSnapshot snapshot;
+  final CaptureSnapshot snapshot;
 
   @override
   Widget build(BuildContext context) {
@@ -959,7 +959,7 @@ class _RecordingStatusPanel extends StatelessWidget {
   Future<void> _changeRoute(
     BuildContext context,
     BailianRecording cloud,
-    PoCSnapshot snapshot,
+    CaptureSnapshot snapshot,
     bool useLocal,
   ) async {
     try {

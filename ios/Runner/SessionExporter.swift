@@ -120,8 +120,7 @@ final class SessionExporter {
   func exportShare(directoryPath: String, format: String, readingText: String? = nil) throws -> URL
   {
     guard ["text", "markdown", "audio", "original"].contains(format) else {
-      throw SessionExportError.invalidArchive(
-        NativeStrings.text("native_unsupported_sharing_format_67"))
+      throw SessionTransferFailure.unsupported
     }
     let sessionURL = URL(fileURLWithPath: directoryPath, isDirectory: true)
     let store = try SessionStore(directoryURL: sessionURL, create: false)
@@ -144,14 +143,11 @@ final class SessionExporter {
     )
     if format == "original" {
       guard let original = ImportedAudioOriginal.read(sessionURL) else {
-        throw SessionExportError.invalidArchive(NativeStrings.text("share_original_unavailable"))
+        throw SessionTransferFailure.unavailable
       }
       let size = try fileSize(original.url)
-      guard size > 0, size <= free - 512 * 1_048_576 else {
-        throw SessionExportError.invalidArchive(
-          NativeStrings.text(
-            "native_not_enough_storage_leave_at_least_512_mib_free_and_try_again_65"))
-      }
+      guard size > 0 else { throw SessionTransferFailure.unavailable }
+      guard size <= free - 512 * 1_048_576 else { throw SessionTransferFailure.space }
       let job = root.appendingPathComponent(
         "\(safeName(store.sessionID))_original_\(UUID().uuidString)", isDirectory: true)
       try fileManager.createDirectory(at: job, withIntermediateDirectories: false)
@@ -164,8 +160,7 @@ final class SessionExporter {
           (try copy.resourceValues(forKeys: [.isRegularFileKey])).isRegularFile == true,
           try Self.sha256File(copy) == original.hash
         else {
-          throw SessionExportError.invalidArchive(
-            NativeStrings.text("native_the_source_file_changed_while_being_read_145"))
+          throw SessionTransferFailure.unavailable
         }
         return copy
       } catch {
@@ -180,9 +175,7 @@ final class SessionExporter {
     defer { try? fileManager.removeItem(at: partial) }
     let samples = (snapshot["lastCommittedSample"] as? NSNumber)?.int64Value ?? 0
     guard free >= (format == "audio" ? samples * 2 + 44 : 16 * 1_048_576) + 512 * 1_048_576 else {
-      throw SessionExportError.invalidArchive(
-        NativeStrings.text("native_not_enough_storage_leave_at_least_512_mib_free_and_try_again_65")
-      )
+      throw SessionTransferFailure.space
     }
     if format == "audio" {
       _ = try writeWAV(
@@ -252,6 +245,24 @@ final class SessionExporter {
       throw SessionExportError.invalidState(state)
     }
 
+    // Reject even the minimum possible archive if the WAV and photos alone
+    // exceed v1 limits. Text and manifest sizes are checked once serialized.
+    let samples = (snapshot["lastCommittedSample"] as? NSNumber)?.int64Value ?? 0
+    guard samples > 0 else { throw SessionExportError.invalidChunk("No committed audio.") }
+    guard samples <= (StoredZIPReader.maximumArchiveBytes - 44) / 2 else {
+      throw SessionTransferFailure.tooLarge
+    }
+    let rawTimeline = try store.timeline()
+    try validateArchiveTimeline(rawTimeline, samples: samples)
+    let images = try store.captureAssets().filter {
+      $0.type == "image" && $0.captureState == "committed" && $0.assetState == "committed"
+    }
+    let base = StoredZIPReader.requiredPaths.map {
+      ($0, $0 == "audio/session.wav" ? samples * 2 + 44 : 0)
+    }
+    _ = try StoredZIPReader.archiveByteCount(
+      base + images.map { (imagePath($0), $0.byteCount) })
+
     let sessionID = store.sessionID
     let exportedAt = ISO8601DateFormatter().string(from: now())
     let jobName = "\(safeName(sessionID))_\(timestamp(now()))"
@@ -282,14 +293,14 @@ final class SessionExporter {
       let audioArtifact = try artifact(path: "audio/session.wav", url: audioURL)
 
       let exportedImages = try copyImages(
-        from: store,
+        images,
         sessionURL: sessionURL,
         bundleURL: partialBundleURL
       )
       let imagePaths = Dictionary(
         uniqueKeysWithValues: exportedImages.map { ($0.eventID, $0.path) }
       )
-      let sourceTimeline = try store.timeline().map {
+      let sourceTimeline = rawTimeline.map {
         canonicalTimelineItem($0, imagePaths: imagePaths)
       }
       let textProjection = try exportTextProjection(
@@ -388,9 +399,21 @@ final class SessionExporter {
       let manifestArtifact = try artifact(path: "manifest.json", url: manifestURL)
       let archiveArtifacts = (payloadArtifacts + [manifestArtifact]).sorted { $0.path < $1.path }
 
+      let expectedSize = try StoredZIPReader.archiveByteCount(
+        archiveArtifacts.map { ($0.path, $0.byteCount) })
       try StoredZIPWriter().write(artifacts: archiveArtifacts, to: partialArchiveURL)
+      let verified = try StoredZIPReader(url: partialArchiveURL).verifiedArtifacts()
+      guard verified.count == archiveArtifacts.count,
+        archiveArtifacts.allSatisfy({ file in
+          guard let entry = verified[file.path] else { return false }
+          return entry.bytes == file.byteCount && entry.sha256 == file.sha256
+        })
+      else { throw SessionTransferFailure.invalid }
       let partialArchiveArtifact = try artifact(
         path: archiveURL.lastPathComponent, url: partialArchiveURL)
+      guard partialArchiveArtifact.byteCount == expectedSize else {
+        throw SessionTransferFailure.invalid
+      }
 
       guard !fileManager.fileExists(atPath: bundleURL.path),
         !fileManager.fileExists(atPath: archiveURL.path)
@@ -446,6 +469,42 @@ final class SessionExporter {
       try? fileManager.removeItem(at: partialBundleURL)
       try? fileManager.removeItem(at: partialArchiveURL)
       throw error
+    }
+  }
+
+  // Recovery can shorten the playable audio while preserving the original
+  // timeline. Validate the same rows we will serialize before creating files.
+  private func validateArchiveTimeline(_ timeline: [[String: Any]], samples: Int64) throws {
+    let bounds = 0...samples
+    var previousEnd: Int64 = 0
+    for item in timeline {
+      guard let offset = item["sampleOffset"] as? Int64, bounds.contains(offset) else {
+        throw SessionTransferFailure.audioBoundary
+      }
+      if item["kind"] as? String == "transcript" {
+        // SessionStore orders these by sample. v1 permits adjacent ranges.
+        guard item["startSample"] as? Int64 == offset, let end = item["endSample"] as? Int64,
+          offset >= previousEnd, end > offset, end <= samples
+        else { throw SessionTransferFailure.audioBoundary }
+        previousEnd = end
+      }
+      // Only these events carry additional playable ranges. Recovery counters
+      // such as observed samples may legitimately exceed the surviving audio.
+      guard let type = item["type"] as? String,
+        type == "bailian_transcription_gap" || type == "bailian_transcription_gap_filled",
+        let payload = item["payload"] as? [String: Any]
+      else { continue }
+      func checkAnchor(_ value: Any?) throws {
+        if let sample = value as? Int64, !bounds.contains(sample) {
+          throw SessionTransferFailure.audioBoundary
+        }
+      }
+      try checkAnchor(payload["fromSample"])
+      try checkAnchor(payload["toSample"])
+      for case let segment as [String: Any] in payload["segments"] as? [Any] ?? [] {
+        try checkAnchor(segment["startSample"])
+        try checkAnchor(segment["endSample"])
+      }
     }
   }
 
@@ -522,14 +581,17 @@ final class SessionExporter {
     return samples
   }
 
+  private func imagePath(_ asset: StoredCaptureAsset) -> String {
+    "images/\(safeName(asset.eventID)).jpg"
+  }
+
   private func copyImages(
-    from store: SessionStore,
+    _ images: [StoredCaptureAsset],
     sessionURL: URL,
     bundleURL: URL
   ) throws -> [ExportedImage] {
     var result: [ExportedImage] = []
-    for asset in try store.captureAssets() where asset.type == "image" {
-      guard asset.captureState == "committed", asset.assetState == "committed" else { continue }
+    for asset in images {
       guard isSafeRelativePath(asset.path) else {
         throw SessionExportError.invalidAsset(
           "Committed image \(asset.eventID) has an unsafe path.")
@@ -542,7 +604,7 @@ final class SessionExporter {
           "Committed image \(asset.eventID) does not match its SQLite integrity metadata."
         )
       }
-      let relativePath = "images/\(safeName(asset.eventID)).jpg"
+      let relativePath = imagePath(asset)
       let destinationURL = bundleURL.appendingPathComponent(relativePath)
       try fileManager.copyItem(at: sourceURL, to: destinationURL)
       result.append(

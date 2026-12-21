@@ -94,7 +94,7 @@ class NativeSessionTransferGateway implements SessionTransferGateway {
       'sessionId': sessionId,
       'readingText': ?readingText,
     });
-    if (text == null) throw StateError(l10n.noTextWasReturnedToCopy);
+    if (text == null) throw StateError('Missing transcript result.');
     return text;
   }
 
@@ -113,7 +113,7 @@ class NativeSessionTransferGateway implements SessionTransferGateway {
       'commitImport',
       {'token': token, 'asCopy': asCopy},
     );
-    if (raw == null) throw StateError(l10n.importDidNotReturnARecording);
+    if (raw == null) throw StateError('Missing imported recording.');
     return SessionSummary.fromMap(raw);
   }
 
@@ -121,6 +121,65 @@ class NativeSessionTransferGateway implements SessionTransferGateway {
   Future<void> cancelImport() => _channel.invokeMethod<void>('cancelImport');
 }
 
-String sessionTransferError(Object error) => error is PlatformException
-    ? error.message ?? l10n.operationFailedTryAgain
-    : l10n.operationFailedExistingRecordingsAreUnchangedSelect;
+// Keep the operation, never the platform message. It can contain a path,
+// exception text, or a message in a different language from the current UI.
+enum SessionTransferFailure {
+  busy,
+  recording,
+  cancelled,
+  space,
+  invalid,
+  unsupported,
+  tooLarge,
+  audioBoundary,
+  expired,
+  conflict,
+  unavailable,
+  importFile,
+  exportFile,
+  share,
+  readText,
+  copyText;
+
+  static SessionTransferFailure from(
+    Object error,
+    SessionTransferFailure operation,
+  ) {
+    if (error is! PlatformException) return operation;
+    return switch (error.code) {
+      'transfer_busy' => busy,
+      'recording_active' => recording,
+      'transfer_cancelled' || 'transfer_closed' => cancelled,
+      'transfer_space' => space,
+      'transfer_unavailable' => unavailable,
+      'transfer_too_large' => tooLarge,
+      'transfer_audio_boundary'
+          when operation == exportFile || operation == share =>
+        audioBoundary,
+      'transfer_invalid' when operation == importFile => invalid,
+      'transfer_unsupported' when operation == importFile => unsupported,
+      'transfer_expired' when operation == importFile => expired,
+      'transfer_conflict' when operation == importFile => conflict,
+      _ => operation,
+    };
+  }
+
+  String get message => switch (this) {
+    busy => l10n.transferBusy,
+    recording => l10n.transferRecordingActive,
+    cancelled => l10n.transferCancelled,
+    space => l10n.audioImportNoSpace,
+    invalid => l10n.transferInvalidArchive,
+    unsupported => l10n.transferUnsupportedArchive,
+    tooLarge => l10n.transferArchiveTooLarge,
+    audioBoundary => l10n.transferAudioBoundary,
+    expired => l10n.audioImportExpired,
+    conflict => l10n.transferConflict,
+    unavailable => l10n.transferUnavailable,
+    importFile => l10n.transferImportFailed,
+    exportFile => l10n.transferExportFailed,
+    share => l10n.homeShareFailed,
+    readText => l10n.transferReadFailed,
+    copyText => l10n.transferCopyFailed,
+  };
+}

@@ -7,13 +7,16 @@ import 'package:momentai/core/asr/sherpa_onnx_transcription_provider.dart';
 import 'package:momentai/core/asr/stage1_transcription_controller.dart';
 import 'package:momentai/core/asr/transcription_provider.dart';
 import 'package:momentai/core/models/local_model_runtime.dart';
+import 'package:momentai/core/session/recording_ports.dart';
 import 'package:momentai/core/session/session_experience_gateway.dart';
 import 'package:momentai/domain/audio/committed_audio_chunk.dart';
-import 'package:momentai/domain/audio/playback_snapshot.dart';
+import 'package:momentai/domain/session/capture_snapshot.dart';
+import 'package:momentai/domain/session/session_summary.dart';
 import 'package:momentai/domain/timeline/timeline_item.dart';
 import 'package:momentai/domain/transcript/refined_full_text.dart';
 import 'package:momentai/domain/transcript/transcript_segment.dart';
-import 'package:momentai/poc/poc_bridge.dart';
+import 'package:momentai/product/full_text_search.dart';
+import 'package:momentai/product/session_ai_source.dart';
 
 void main() {
   test(
@@ -50,6 +53,7 @@ void main() {
       }
       await controller.drainRuntimeEvents();
       expect(controller.activeSessionId, isNull);
+      expect(controller.hasActiveWork, isFalse);
       expect(provider.initializeCount, 0);
       expect(provider.startCount, 0);
       expect(provider.endCount, 0);
@@ -109,6 +113,239 @@ void main() {
       expect(bridge.requestedAfterSamples, isEmpty);
       controller.dispose();
       await bridge.close();
+    },
+  );
+
+  for (final locks in [0, 2, 3]) {
+    test(
+      'cloud finalization never reuses another timeline after $locks locks',
+      () async {
+        final bridge = _ControllerBridge();
+        final service = _SlowRefinement();
+        service.first.complete(
+          RefinedFullTextDocument.fromMap({'sessionId': 'b'}),
+        );
+        final controller = Stage1TranscriptionController(
+          bridge: bridge,
+          provider: _ControllerProvider(),
+          fullTextRefinementService: service,
+        );
+        addTearDown(bridge.close);
+        addTearDown(controller.dispose);
+        await controller.initialize();
+        for (final id in ['a', 'b']) {
+          bridge.timelineItems
+            ..clear()
+            ..add(_cloudSentence(id));
+          bridge.timelineFailuresRemaining = id == 'b' ? locks : 0;
+          bridge.emit(
+            _snapshot(state: 'recording', sessionId: id, cloud: true),
+          );
+          bridge.emit(
+            _snapshot(state: 'completed', sessionId: id, cloud: true),
+          );
+          if (id == 'b') {
+            bridge.emit(
+              _snapshot(state: 'recording', sessionId: 'c', cloud: true),
+            );
+          }
+          await controller.drainRuntimeEvents();
+        }
+        await controller.drainRefinements();
+        expect(bridge.timelineCallCount, locks == 0 ? 2 : 4);
+        expect(service.requests, isEmpty);
+        expect(controller.activeSessionId, 'c');
+        expect(controller.timeline, isEmpty);
+        expect(controller.textRevision('b'), 0);
+      },
+    );
+  }
+
+  test('cloud-to-local fallback uses B while C is already recording', () async {
+    final bridge = _ControllerBridge()..timelineItems.add(_cloudSentence('a'));
+    final service = _SlowRefinement();
+    final controller = Stage1TranscriptionController(
+      bridge: bridge,
+      provider: _ControllerProvider(),
+      fullTextRefinementService: service,
+    );
+    addTearDown(bridge.close);
+    addTearDown(controller.dispose);
+    await controller.initialize();
+    bridge.emit(_snapshot(state: 'recording', sessionId: 'a', cloud: true));
+    bridge.emit(_snapshot(state: 'completed', sessionId: 'a', cloud: true));
+    await controller.drainRuntimeEvents();
+    final saved = [_cloudSentence('b')];
+    bridge.timelineItems
+      ..clear()
+      ..addAll(saved);
+    bridge.emit(_snapshot(state: 'recording', sessionId: 'b', cloud: true));
+    for (final state in ['recording', 'completed']) {
+      bridge.emit(
+        _snapshot(state: state, sessionId: 'b', cloud: true, localFrom: 16000),
+      );
+    }
+    bridge.emit(_snapshot(state: 'recording', sessionId: 'c'));
+    await controller.drainRuntimeEvents();
+    expect(controller.activeSessionId, 'c');
+    final request = service.requests.single;
+    expect(request.sessionId, 'b');
+    expect(request.directory, '/tmp/b');
+    expect(request.timeline.single.eventId, 'segment_b');
+    expect(request.chunks.map((c) => c.sessionId), everyElement('b'));
+
+    // Exercise the real fallback projection without a model or actual audio.
+    final sources = refinementTimelineSources(request.timeline);
+    final projection = projectRefinedTimeline(
+      canonicalTokens: const [],
+      sources: sources,
+    );
+    final fullText = composeProjectedRefinedFullText(
+      projection: projection,
+      canonicalTokens: const [],
+      sources: sources,
+    );
+    final document = RefinedFullTextDocument.fromMap({
+      'sessionId': request.sessionId,
+      'sourceAudioSamples': request.chunks.last.endSample,
+      'sourceTimelineFingerprint': sourceTimelineFingerprint(sources),
+      'composerVersion': refinedTimelineComposerVersion,
+      'timelineProjection': projection.map((s) => s.toMap()).toList(),
+      'fullText': fullText,
+    });
+    service.first.complete(document);
+    await controller.drainRefinements();
+    expect(document.fullText, 'source-b');
+    expect(document.timelineProjection.single.fallback, isTrue);
+    expect(document.toMap().toString(), isNot(contains('source-a')));
+    final result = FullTextRefinementSnapshot(
+      status: FullTextRefinementStatus.ready,
+      document: RefinedFullTextDocument.fromMap(document.toMap()),
+    );
+    expect(
+      projectFullTextForSearch(
+        sessionId: 'b',
+        timeline: saved,
+        refinement: result,
+      ).text,
+      'source-b',
+    );
+    final ai = sessionAiSource(
+      session: SessionSummary.fromMap({
+        'state': 'completed',
+        'sessionId': 'b',
+        'directory': '/tmp/b',
+        'durationSamples': 48000,
+      }),
+      timeline: saved,
+      refinement: result,
+    );
+    expect(ai.text, 'source-b');
+    expect(ai.segments.single.text, 'source-b');
+    expect(controller.activeSessionId, 'c');
+  });
+
+  test(
+    'a late read, terminal event and partial cannot replace a newer session',
+    () async {
+      final bridge = _ControllerBridge()
+        ..timelineItems.add(_cloudSentence('a'));
+      final provider = _ControllerProvider();
+      final controller = Stage1TranscriptionController(
+        bridge: bridge,
+        provider: provider,
+      );
+      addTearDown(bridge.close);
+      addTearDown(controller.dispose);
+      await controller.initialize();
+      bridge.emit(_snapshot(state: 'recording', sessionId: 'a', cloud: true));
+      bridge.emit(_snapshot(state: 'completed', sessionId: 'a', cloud: true));
+      await controller.drainRuntimeEvents();
+      final delay = Completer<List<TimelineItem>>();
+      bridge.nextRead = delay;
+      final oldRead = controller.refreshTimeline('/tmp/a');
+      bridge.emit(_snapshot(state: 'recording', sessionId: 'b'));
+      await controller.drainRuntimeEvents();
+      bridge.emit(_snapshot(state: 'completed', sessionId: 'a'));
+      provider._partials.add(
+        const TranscriptPartial(
+          sessionId: 'a',
+          startSample: 0,
+          endSample: 10,
+          text: 'late partial',
+        ),
+      );
+      delay.complete([_cloudSentence('a')]);
+      await oldRead;
+      await controller.drainRuntimeEvents();
+      expect(controller.activeSessionId, 'b');
+      expect(controller.activeDirectory, '/tmp/b');
+      expect(controller.partial, isNull);
+      expect(controller.timeline, isEmpty);
+      expect(provider.endCount, 0);
+    },
+  );
+
+  test(
+    'repeated timeline read failures defer local refinement until a fresh read',
+    () async {
+      final bridge = _ControllerBridge()
+        ..timelineItems.add(_cloudSentence('a'));
+      final service = _SlowRefinement();
+      final controller = Stage1TranscriptionController(
+        bridge: bridge,
+        provider: _ControllerProvider(),
+        fullTextRefinementService: service,
+      );
+      addTearDown(bridge.close);
+      addTearDown(controller.dispose);
+      await controller.initialize();
+      bridge.emit(_snapshot(state: 'recording', sessionId: 'a', cloud: true));
+      bridge.emit(_snapshot(state: 'completed', sessionId: 'a', cloud: true));
+      await controller.drainRuntimeEvents();
+      bridge.timelineItems
+        ..clear()
+        ..add(_cloudSentence('b'));
+      bridge.timelineFailuresRemaining = 6;
+      bridge.emit(_snapshot(state: 'recording', sessionId: 'b', cloud: true));
+      bridge.emit(
+        _snapshot(
+          state: 'recording',
+          sessionId: 'b',
+          cloud: true,
+          localFrom: 16000,
+        ),
+      );
+      bridge.emit(
+        _snapshot(
+          state: 'completed',
+          sessionId: 'b',
+          cloud: true,
+          localFrom: 16000,
+        ),
+      );
+      await controller.drainRuntimeEvents();
+      expect(service.requests, isEmpty);
+      expect(controller.error, isNotNull);
+      expect(controller.isRefinementPending('b'), isFalse);
+      Future<void> retry() =>
+          controller.refineSavedSession(sessionId: 'b', directory: '/tmp/b');
+      await expectLater(retry(), throwsStateError);
+      expect(service.requests, isEmpty);
+      service.first.complete(
+        RefinedFullTextDocument.fromMap({'sessionId': 'b'}),
+      );
+      await retry();
+      final request = service.requests.single;
+      expect(request.sessionId, 'b');
+      expect(
+        request.chunks.every(
+          (c) => c.sessionId == 'b' && c.directory == '/tmp/b',
+        ),
+        isTrue,
+      );
+      expect(request.timeline.single.eventId, 'segment_b');
+      expect(request.timeline.single.text, 'source-b');
     },
   );
 
@@ -177,10 +414,11 @@ void main() {
       await controller.drainRuntimeEvents().timeout(const Duration(seconds: 2));
       expect(controller.activeSessionId, isNull);
       expect(controller.isSessionFinishing('session_stage1'), isTrue);
+      expect(controller.hasActiveWork, isTrue);
       await Future<void>.delayed(Duration.zero);
       expect(service.requests.single.sessionId, 'session_stage1');
       final gateway = ProductSessionExperienceGateway(
-        bridge,
+        _UnusedMedia(),
         transcriptionController: controller,
       );
       expect(
@@ -239,7 +477,7 @@ void main() {
         fullTextRefinementService: service,
       );
       final gateway = ProductSessionExperienceGateway(
-        bridge,
+        _UnusedMedia(),
         transcriptionController: controller,
       );
       await controller.initialize();
@@ -488,7 +726,7 @@ void main() {
       );
       await controller.initialize();
       bridge.emit(
-        PoCSnapshot.fromMap({
+        CaptureSnapshot.fromMap({
           'state': 'recording',
           'sessionId': 'session_stage1',
           'directory': '/tmp/session_stage1',
@@ -507,6 +745,242 @@ void main() {
       expect(controller.activeSessionId, isNull);
       controller.dispose();
       await bridge.close();
+    },
+  );
+
+  for (final failedStart in [16000, 24000, 32000, 40000]) {
+    test(
+      'stop-time catch-up cannot advance past a failed write at $failedStart',
+      () async {
+        final bridge = _ControllerBridge()
+          ..timelineItems.add(_cloudSentence('prefix'))
+          ..failCommitOnceAt = failedStart;
+        addTearDown(bridge.close);
+        final controller = Stage1TranscriptionController(
+          bridge: bridge,
+          provider: _MultiSegmentRecovery(),
+        );
+        await controller.initialize();
+        bridge.emit(_snapshot(state: 'recording'));
+        for (var i = 0; i < 3; i++) {
+          bridge.emit(_snapshot(state: 'recording', chunk: _chunk(i)));
+        }
+        bridge.emit(_snapshot(state: 'completed', event: 'session_stopped'));
+        await controller.drainRuntimeEvents();
+        expect(bridge.persistedEventTypes, ['asr_catchup_started']);
+        expect(bridge.writeAttempts, [
+          for (int p = 16000; p <= failedStart; p += 8000) p,
+        ]);
+        expect(controller.catchUpRequired, isTrue);
+        expect(controller.error, isNotNull);
+        expect(controller.hasIncompleteTranscript('session_stage1'), isTrue);
+        controller.dispose();
+
+        Future<RecoveryTranscriptionResult> restart() async {
+          final next = Stage1TranscriptionController(
+            bridge: bridge,
+            provider: _MultiSegmentRecovery(),
+          );
+          try {
+            return await next.recoverSessionTranscription(
+              sessionId: 'session_stage1',
+              directory: '/tmp/session_stage1',
+            );
+          } finally {
+            next.dispose();
+          }
+        }
+
+        bridge.failCommitOnceAt = failedStart;
+        await expectLater(restart(), throwsStateError);
+        expect(
+          bridge.persistedEventTypes,
+          isNot(contains('asr_recovery_catchup_completed')),
+        );
+        final recovered = await restart();
+        expect(recovered.fromSample, failedStart);
+        expect(recovered.toSample, 48000);
+        expect((await restart()).didCatchUp, isFalse);
+        expect(
+          bridge.timelineItems
+              .where((i) => i.isTranscript)
+              .map((i) => i.sampleOffset),
+          [0, 16000, 24000, 32000, 40000],
+        );
+        expect(bridge.requestedAfterSamples, [
+          16000,
+          failedStart,
+          failedStart,
+          48000,
+        ]);
+      },
+    );
+  }
+
+  test(
+    'a failed live write blocks later segments, refinement and catch-up completion',
+    () async {
+      final bridge = _ControllerBridge()..failCommitOnceAt = 0;
+      final provider = _ControllerProvider();
+      final refinement = _SlowRefinement();
+      final controller = Stage1TranscriptionController(
+        bridge: bridge,
+        provider: provider,
+        fullTextRefinementService: refinement,
+      );
+      addTearDown(bridge.close);
+      addTearDown(controller.dispose);
+      await controller.initialize();
+      bridge.emit(_snapshot(state: 'recording', chunk: _chunk(0)));
+      bridge.emit(_snapshot(state: 'recording', chunk: _chunk(1)));
+      await controller.drainRuntimeEvents();
+      for (final start in [0, 8000]) {
+        provider._segments.add(
+          TranscriptSegment(
+            sessionId: 'session_stage1',
+            directory: '/tmp/session_stage1',
+            segmentId: 'live_$start',
+            startSample: start,
+            endSample: start + 8000,
+            text: 'final',
+            rawText: 'final',
+            language: 'en',
+            source: 'sherpa_onnx',
+            modelId: 'test',
+            isFinal: true,
+          ),
+        );
+      }
+      bridge.emit(_snapshot(state: 'completed'));
+      await controller.drainRuntimeEvents();
+      expect(bridge.writeAttempts, [0]);
+      expect(bridge.persistedEventTypes, isEmpty);
+      expect(controller.catchUpRequired, isTrue);
+      expect(refinement.requests, isEmpty);
+    },
+  );
+
+  test(
+    'a partial live transcript is blocked until a full retry succeeds',
+    () async {
+      const id = 'session_stage1';
+      final bridge = _ControllerBridge()..failCommitOnceAt = 24000;
+      final provider = _MultiSegmentRecovery();
+      final service = _SlowRefinement();
+      final controller = Stage1TranscriptionController(
+        bridge: bridge,
+        provider: provider,
+        fullTextRefinementService: service,
+      );
+      final gateway = ProductSessionExperienceGateway(
+        _UnusedMedia(),
+        transcriptionController: controller,
+      );
+      addTearDown(bridge.close);
+      addTearDown(controller.dispose);
+      await controller.initialize();
+      bridge.emit(_snapshot(state: 'recording'));
+      await controller.drainRuntimeEvents();
+      await provider.transcribeCommittedChunks([_chunk(1), _chunk(2)]);
+      bridge.emit(_snapshot(state: 'completed'));
+      await controller.drainRuntimeEvents();
+      expect(bridge.writeAttempts, [16000, 24000]);
+      expect(bridge.timelineItems.single.text, 'segment 16000');
+      expect(gateway.transcriptionPhase(id), TranscriptionPhase.incomplete);
+      expect(gateway.isTranscriptionFinishing(id), isFalse);
+      expect(service.requests, isEmpty);
+
+      bridge.emit(
+        _snapshot(state: 'recording', sessionId: 'next', recordingOnly: true),
+      );
+      await controller.drainRuntimeEvents();
+      expect(
+        gateway.transcriptionPhase('next'),
+        TranscriptionPhase.transcribing,
+      );
+      expect(gateway.transcriptionPhase(id), TranscriptionPhase.incomplete);
+      bridge.emit(
+        _snapshot(state: 'completed', sessionId: 'next', recordingOnly: true),
+      );
+      await controller.drainRuntimeEvents();
+      expect(gateway.transcriptionPhase('next'), TranscriptionPhase.idle);
+
+      Future<void> retry(PostTranscriptionRun run) => gateway.refineFullText(
+        sessionId: id,
+        directory: '/tmp/$id',
+        run: run,
+      );
+      await expectLater(
+        retry(PostTranscriptionRun(PostLanguage.auto)..cancel()),
+        throwsA(isA<PostTranscriptionCancelled>()),
+      );
+      expect(gateway.transcriptionPhase(id), TranscriptionPhase.incomplete);
+      bridge.timelineFailuresRemaining = 3;
+      await expectLater(
+        retry(PostTranscriptionRun(PostLanguage.auto)),
+        throwsStateError,
+      );
+      expect(gateway.transcriptionPhase(id), TranscriptionPhase.incomplete);
+
+      final job = retry(PostTranscriptionRun(PostLanguage.auto));
+      expect(gateway.transcriptionPhase(id).isProcessing, isTrue);
+      service.first.complete(
+        RefinedFullTextDocument.fromMap({
+          'sessionId': id,
+          'fullText': 'Complete text',
+          'sourceAudioSamples': 48000,
+        }),
+      );
+      await job;
+      expect(service.requests.single.forceRebuild, isTrue);
+      expect(gateway.transcriptionPhase(id), TranscriptionPhase.idle);
+    },
+  );
+
+  test(
+    'successful recovery clears only the failed transcription it covers',
+    () async {
+      const id = 'session_stage1';
+      final bridge = _ControllerBridge()..failCommitOnceAt = 24000;
+      final controller = Stage1TranscriptionController(
+        bridge: bridge,
+        provider: _MultiSegmentRecovery(),
+      );
+      addTearDown(bridge.close);
+      addTearDown(controller.dispose);
+      Future<RecoveryTranscriptionResult> recover() => controller
+          .recoverSessionTranscription(sessionId: id, directory: '/tmp/$id');
+      await expectLater(recover(), throwsStateError);
+      expect(controller.hasIncompleteTranscript(id), isTrue);
+      expect((await recover()).fromSample, 24000);
+      expect(controller.hasIncompleteTranscript(id), isFalse);
+      expect(bridge.writeAttempts, [16000, 24000, 24000, 32000, 40000]);
+    },
+  );
+
+  test(
+    'a decoded silent tail needs no synthetic transcript and recovers only once',
+    () async {
+      final bridge = _ControllerBridge()
+        ..timelineItems.add(_cloudSentence('prefix'));
+      final provider = _ControllerProvider();
+      final controller = Stage1TranscriptionController(
+        bridge: bridge,
+        provider: provider,
+      );
+      addTearDown(bridge.close);
+      addTearDown(controller.dispose);
+      Future<RecoveryTranscriptionResult> recover() =>
+          controller.recoverSessionTranscription(
+            sessionId: 'session_stage1',
+            directory: '/tmp/session_stage1',
+          );
+      expect((await recover()).toSample, 48000);
+      expect((await recover()).didCatchUp, isFalse);
+      expect(bridge.requestedAfterSamples, [16000, 48000]);
+      expect(bridge.writeAttempts, isEmpty);
+      expect(bridge.timelineItems.where((i) => i.isTranscript), hasLength(1));
+      expect(controller.catchUpRequired, isFalse);
     },
   );
 
@@ -762,6 +1236,42 @@ void main() {
   });
 
   test(
+    'iOS terminal fallback releases the worker before the next recording',
+    () async {
+      final bridge = _ControllerBridge();
+      final provider = _ControllerProvider();
+      final controller = Stage1TranscriptionController(
+        bridge: bridge,
+        provider: provider,
+      );
+      addTearDown(bridge.close);
+      addTearDown(controller.dispose);
+      await controller.initialize();
+      bridge.emit(_snapshot(state: 'recording', sessionId: 'a'));
+      await controller.drainRuntimeEvents();
+      expect(controller.activeSessionId, 'a');
+
+      // The store may no longer be readable. Only in-memory fields remain.
+      bridge.emit(
+        CaptureSnapshot.fromMap({
+          'state': 'completed_with_gaps',
+          'sessionId': 'a',
+          'directory': '/tmp/a',
+          'error': 'Storage error',
+        }),
+      );
+      await controller.drainRuntimeEvents();
+      expect(provider.endCount, 1);
+      expect(controller.hasActiveWork, isFalse);
+
+      bridge.emit(_snapshot(state: 'recording', sessionId: 'b'));
+      await controller.drainRuntimeEvents();
+      expect(controller.activeSessionId, 'b');
+      expect(controller.activeDirectory, '/tmp/b');
+    },
+  );
+
+  test(
     'controlled terminal state ends ASR without session_stopped event',
     () async {
       final bridge = _ControllerBridge();
@@ -867,7 +1377,17 @@ void main() {
   );
 }
 
-PoCSnapshot _snapshot({
+TimelineItem _cloudSentence(String id) => TimelineItem.fromMap({
+  'kind': 'transcript',
+  'segmentId': 'segment_$id',
+  'source': 'bailian',
+  'isFinal': true,
+  'sampleOffset': 0,
+  'endSample': 16000,
+  'text': 'source-$id',
+});
+
+CaptureSnapshot _snapshot({
   required String state,
   String sessionId = 'session_stage1',
   String? event,
@@ -875,7 +1395,7 @@ PoCSnapshot _snapshot({
   bool cloud = false,
   bool recordingOnly = false,
   int? localFrom,
-}) => PoCSnapshot(
+}) => CaptureSnapshot(
   bailianRealtime: cloud,
   recordingOnly: recordingOnly,
   cloudStoppedAtSample: localFrom,
@@ -896,11 +1416,14 @@ PoCSnapshot _snapshot({
   committedChunk: chunk,
 );
 
-CommittedAudioChunk _chunk(int index) => CommittedAudioChunk(
-  sessionId: 'session_stage1',
-  directory: '/tmp/session_stage1',
+CommittedAudioChunk _chunk(
+  int index, [
+  String directory = '/tmp/session_stage1',
+]) => CommittedAudioChunk(
+  sessionId: directory.split('/').last,
+  directory: directory,
   index: index,
-  path: '/tmp/session_stage1/audio/chunk_$index.pcm',
+  path: '$directory/audio/chunk_$index.pcm',
   startSample: index * 16000,
   endSample: (index + 1) * 16000,
   sampleRate: 16000,
@@ -916,36 +1439,26 @@ class _UnavailableRealtimeFiles extends Fake
   }
 }
 
-class _ControllerBridge implements PoCBridge {
-  @override
-  Future<void> setPlaybackSpeed(double speed) async {}
+class _UnusedMedia extends Fake implements SessionMediaPort {}
 
-  @override
-  Future<PlaybackSoundSettings> getPlaybackSound() async =>
-      const PlaybackSoundSettings();
-  @override
-  Future<PlaybackSoundSettings> setPlaybackSound(
-    PlaybackSoundSettings settings,
-  ) async => settings;
-
-  final _events = StreamController<PoCSnapshot>.broadcast(sync: true);
+class _ControllerBridge implements TranscriptionRuntime {
+  final _events = StreamController<CaptureSnapshot>.broadcast(sync: true);
   int? requestedAfterSample;
   final requestedAfterSamples = <int>[];
   final persistedEventTypes = <String>[];
   final timelineItems = <TimelineItem>[];
   var timelineFailuresRemaining = 0;
   int? failCommitOnceAt;
+  final writeAttempts = <int>[];
+  Completer<List<TimelineItem>>? nextRead;
   var timelineCallCount = 0;
 
-  void emit(PoCSnapshot snapshot) => _events.add(snapshot);
+  void emit(CaptureSnapshot snapshot) => _events.add(snapshot);
 
   Future<void> close() => _events.close();
 
   @override
-  Stream<PoCSnapshot> get events => _events.stream;
-
-  @override
-  Stream<PlaybackSnapshot> get playbackEvents => const Stream.empty();
+  Stream<CaptureSnapshot> get events => _events.stream;
 
   @override
   Future<List<CommittedAudioChunk>> committedChunks(
@@ -955,13 +1468,14 @@ class _ControllerBridge implements PoCBridge {
     requestedAfterSample = afterSample;
     requestedAfterSamples.add(afterSample);
     return [
-      _chunk(1),
-      _chunk(2),
+      _chunk(1, directory),
+      _chunk(2, directory),
     ].where((chunk) => chunk.endSample > afterSample).toList(growable: false);
   }
 
   @override
   Future<void> commitTranscriptSegment(TranscriptSegment segment) async {
+    writeAttempts.add(segment.startSample);
     if (failCommitOnceAt == segment.startSample) {
       failCommitOnceAt = null;
       await Future<void>.delayed(Duration.zero);
@@ -1003,108 +1517,15 @@ class _ControllerBridge implements PoCBridge {
   @override
   Future<List<TimelineItem>> timeline(String directory) async {
     timelineCallCount += 1;
+    final delayed = nextRead;
+    nextRead = null;
+    if (delayed != null) return delayed.future;
     if (timelineFailuresRemaining > 0) {
       timelineFailuresRemaining -= 1;
       throw StateError('Database is locked');
     }
     return List<TimelineItem>.unmodifiable(timelineItems);
   }
-
-  @override
-  Future<SessionExportResult> exportSession(String directory) async =>
-      throw UnimplementedError();
-
-  @override
-  Future<void> shareExport(String archivePath) async {}
-
-  @override
-  Future<Map<Object?, Object?>> openCamera() async => const {};
-
-  @override
-  Future<Map<Object?, Object?>> addBookmark() async => const {
-    'eventId': 'evt_bookmark',
-    'atMs': 1000,
-  };
-
-  @override
-  Future<Map<Object?, Object?>> addThought(String text) async => {
-    'eventId': 'evt_thought',
-    'atMs': 1000,
-    'text': text,
-  };
-
-  @override
-  Future<PlaybackSnapshot> startPlayback(
-    String directory, {
-    required int sampleOffset,
-    required String anchorId,
-    required String anchorType,
-    double speed = 1,
-    int? endSample,
-    bool playImmediately = true,
-  }) async => PlaybackSnapshot.idle();
-
-  @override
-  Future<PlaybackSnapshot> pausePlayback() async => PlaybackSnapshot.idle();
-
-  @override
-  Future<PlaybackSnapshot> resumePlayback() async => PlaybackSnapshot.idle();
-
-  @override
-  Future<PlaybackSnapshot> seekPlayback(int sampleOffset) async =>
-      PlaybackSnapshot.idle();
-
-  @override
-  Future<PlaybackSnapshot> stopPlayback() async => PlaybackSnapshot.idle();
-
-  @override
-  Future<Map<Object?, Object?>> recover(String directory) async => const {};
-
-  @override
-  Future<List<RecoveryCandidate>> scanRecovery() async => const [];
-
-  @override
-  Future<void> injectAudioInterruptionForTest({int durationMs = 3000}) async {}
-
-  @override
-  Future<Map<Object?, Object?>> runInterruptionStressTest({
-    int count = 100,
-    int durationMs = 500,
-    int settleMs = 250,
-  }) async => const {};
-
-  @override
-  Future<PoCSnapshot> injectLowStorageForTest({
-    int simulatedAvailableBytes = 64 * 1024 * 1024,
-  }) async => PoCSnapshot.idle();
-
-  @override
-  Future<Map<Object?, Object?>> compatibilityReport() async => const {};
-
-  @override
-  Future<void> setASRMode(String mode) async {}
-
-  @override
-  Future<PoCSnapshot> snapshot() async => PoCSnapshot.idle();
-
-  @override
-  Future<PoCSnapshot> start({
-    String title = 'Stage 1 Capture Alpha',
-    bool bailianRealtime = false,
-    bool recordingOnly = false,
-  }) async => PoCSnapshot.idle();
-
-  @override
-  Future<PoCSnapshot> stop() async => PoCSnapshot.idle();
-
-  @override
-  Future<PoCSnapshot> pauseRecording() async => PoCSnapshot.idle();
-
-  @override
-  Future<PoCSnapshot> resumeRecording() async => PoCSnapshot.idle();
-
-  @override
-  Future<void> terminateForRecoveryTest() async {}
 }
 
 class _ControllerProvider implements TranscriptionProvider {

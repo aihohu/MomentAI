@@ -13,6 +13,39 @@ String aiSourceSetFingerprint(List<String> fingerprints) =>
       _ => sha256.convert(utf8.encode(jsonEncode(fingerprints))).toString(),
     };
 
+/// One version per ordered source list. Older messages used translated labels
+/// from a single interface language across all recordings in a request.
+class AiSourceVersions {
+  AiSourceVersions(List<AiSourceSnapshot> sources)
+    : sources = List.unmodifiable(sources),
+      current = aiSourceSetFingerprint([
+        for (final source in sources) source.fingerprint,
+      ]);
+
+  final List<AiSourceSnapshot> sources;
+  final String current;
+
+  bool matches(String version) => version == current || all.contains(version);
+
+  late final Set<String> all = Set.unmodifiable({current, ..._legacy()});
+
+  Iterable<String> _legacy() sync* {
+    if (sources.isEmpty) return;
+    for (final locale in AppLocalizations.supportedLocales) {
+      final strings = lookupAppLocalizations(locale);
+      final versions = <String>[];
+      for (final source in sources) {
+        final version = source.legacyFingerprint(strings);
+        if (version == null) break;
+        versions.add(version);
+      }
+      if (versions.length == sources.length) {
+        yield aiSourceSetFingerprint(versions);
+      }
+    }
+  }
+}
+
 class AiMessage {
   const AiMessage(this.role, this.content);
   final String role;
@@ -23,28 +56,31 @@ class AiMessage {
 /// Immutable request presented to the user before a single paid network call.
 class AiPreparedRequest {
   AiPreparedRequest._({
-    required this.credentials,
-    required this.sources,
+    required this.configuration,
+    required this.sourceVersions,
     required this.ownerRecordingId,
-    required this.sourceFingerprint,
     required this.kind,
     required this.question,
     required this.messages,
     required this.historyCount,
     required this.omittedHistoryCount,
     this.conversationId,
+    this.forkedFrom,
   });
-  final AiCredentials credentials;
+  final AiConfiguration configuration;
   final String? ownerRecordingId;
-  final List<AiSourceSnapshot> sources;
+  final AiSourceVersions sourceVersions;
+  List<AiSourceSnapshot> get sources => sourceVersions.sources;
   AiSourceSnapshot? get source => sources.length == 1 ? sources.single : null;
-  final String sourceFingerprint;
+  String get sourceFingerprint => sourceVersions.current;
   final AiRunKind kind;
   final String question;
   final List<AiMessage> messages;
   final int historyCount;
   final int omittedHistoryCount;
   final String? conversationId;
+  // Create the new thread only when the first send is actually committed.
+  final String? forkedFrom;
 
   // Check a bounded number of short verbatim quotes. Provider timestamps,
   // identifiers and links are never interpreted as navigation targets.
@@ -92,7 +128,7 @@ class AiPreparedRequest {
 
   /// Existing recording-specific summary and chat, including archived sessions.
   static AiPreparedRequest create({
-    required AiCredentials credentials,
+    required AiConfiguration configuration,
     required AiSourceSnapshot source,
     required AiRunKind kind,
     required AiDocument document,
@@ -103,7 +139,7 @@ class AiPreparedRequest {
       throw AiFailure(l10n.thisRecordingHasNoUsableTextFor);
     }
     return _build(
-      credentials,
+      configuration,
       [source],
       kind,
       document,
@@ -115,7 +151,7 @@ class AiPreparedRequest {
 
   /// Only explicit, exact scope matches are eligible. Never load source data here.
   static AiPreparedRequest chat({
-    required AiCredentials credentials,
+    required AiConfiguration configuration,
     required AiConversation conversation,
     required List<AiSourceSnapshot> sources,
     required AiDocument document,
@@ -128,7 +164,7 @@ class AiPreparedRequest {
       throw AiFailure(l10n.chatScopeMismatch);
     }
     return _build(
-      credentials,
+      configuration,
       [for (final id in conversation.recordIds) byId[id]!],
       AiRunKind.chat,
       document,
@@ -138,7 +174,7 @@ class AiPreparedRequest {
   }
 
   static AiPreparedRequest _build(
-    AiCredentials credentials,
+    AiConfiguration configuration,
     List<AiSourceSnapshot> sources,
     AiRunKind kind,
     AiDocument document,
@@ -157,13 +193,15 @@ class AiPreparedRequest {
         (question.isEmpty || question.length > 4000)) {
       throw AiFailure(l10n.enterAQuestionOfNoMoreThan);
     }
-    if (kind == AiRunKind.chat &&
-        !document.conversations.any((c) => c.id == conversationId)) {
+    final chat = kind == AiRunKind.chat
+        ? document.conversations
+              .where((c) => c.id == conversationId)
+              .firstOrNull
+        : null;
+    if (kind == AiRunKind.chat && chat == null) {
       throw AiFailure(l10n.thisConversationNoLongerExistsCreateOr);
     }
-    final fingerprint = aiSourceSetFingerprint([
-      for (final source in sources) source.fingerprint,
-    ]);
+    final versions = AiSourceVersions(sources);
     final allHistory = document.runs
         .where(
           (run) =>
@@ -171,16 +209,27 @@ class AiPreparedRequest {
               run.conversationId == conversationId,
         )
         .toList();
-    final eligible = allHistory
-        .where(
-          (run) =>
-              run.status == AiRunStatus.complete &&
-              run.sourceFingerprint == fingerprint,
-        )
-        .toList();
-    final recent = kind == AiRunKind.chat
-        ? eligible.skip(eligible.length > 6 ? eligible.length - 6 : 0).toList()
-        : <AiRun>[];
+    final canContinue = chat?.targets(configuration) ?? false;
+    final switched = chat?.continuationTarget != null;
+    final fork =
+        chat != null &&
+        !canContinue &&
+        (allHistory.isNotEmpty || chat.sentTarget != null);
+    if (fork && document.conversations.length >= aiMaximumConversations) {
+      throw AiFailure(l10n.theConversationLimitHasBeenReachedDelete);
+    }
+    final recent = canContinue
+        ? allHistory.reversed
+              .where(
+                (run) =>
+                    run.status == AiRunStatus.complete &&
+                    versions.matches(run.sourceFingerprint) &&
+                    (switched || run.matchesChatRoute(configuration)),
+              )
+              .take(6)
+              .toList()
+              .reversed
+        : const <AiRun>[];
     final messages = <AiMessage>[
       if (sources.isNotEmpty) ...[
         AiMessage(
@@ -209,10 +258,9 @@ class AiPreparedRequest {
       ),
     ];
     return AiPreparedRequest._(
-      credentials: credentials,
-      sources: List.unmodifiable(sources),
+      configuration: configuration,
+      sourceVersions: versions,
       ownerRecordingId: ownerRecordingId,
-      sourceFingerprint: fingerprint,
       kind: kind,
       question: kind == AiRunKind.chat ? question : '',
       messages: List.unmodifiable(messages),
@@ -220,7 +268,8 @@ class AiPreparedRequest {
       omittedHistoryCount: kind == AiRunKind.chat
           ? allHistory.length - recent.length
           : 0,
-      conversationId: kind == AiRunKind.chat ? conversationId : null,
+      conversationId: fork ? newAiId() : chat?.id,
+      forkedFrom: fork ? chat.id : null,
     );
   }
 }

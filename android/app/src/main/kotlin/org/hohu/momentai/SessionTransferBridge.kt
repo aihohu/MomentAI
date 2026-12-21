@@ -45,14 +45,8 @@ internal class SessionTransferBridge(private val activity: Activity, messenger: 
             result.success(null)
             return
         }
-        if (disposed ||
-            busy
-        ) {
-            result.error(
-                "transfer_busy",
-                NativeStrings.text(R.string.native_a_share_or_import_is_already_in_progress_50),
-                null
-            )
+        if (disposed || busy) {
+            result.error(TransferIssue.BUSY.code, null, null)
             return
         }
         if (call.method == "cancelImport") {
@@ -63,13 +57,7 @@ internal class SessionTransferBridge(private val activity: Activity, messenger: 
             return
         }
         if (runtime.active) {
-            result.error(
-                "recording_active",
-                NativeStrings.text(
-                    R.string.native_finish_the_current_recording_safely_before_sharing_or_importing_51
-                ),
-                null
-            )
+            result.error("recording_active", null, null)
             return
         }
         when (call.method) {
@@ -145,16 +133,10 @@ internal class SessionTransferBridge(private val activity: Activity, messenger: 
             "shareExport" -> {
                 try {
                     val file = File(call.argument<String>("archivePath") ?: "").canonicalFile
-                    require(
-                        file.parentFile == File(
-                            activity.cacheDir,
-                            "MomentAIExports"
-                        ).canonicalFile &&
-                            file.isFile && file.extension == "momentai"
+                    if (file.parentFile != File(activity.cacheDir, "MomentAIExports").canonicalFile ||
+                        !file.isFile || file.extension != "momentai"
                     ) {
-                        NativeStrings.text(
-                            R.string.native_the_export_is_no_longer_available_export_it_again_52
-                        )
+                        throw TransferFailure(TransferIssue.UNAVAILABLE)
                     }
                     busy = true
                     present(file, result)
@@ -170,7 +152,7 @@ internal class SessionTransferBridge(private val activity: Activity, messenger: 
     // A second share cannot publish new files between cache and session removal.
     fun deleteSession(result: MethodChannel.Result, database: Executor, validatedDirectory: () -> File) {
         if (busy || disposed) {
-            result.error("transfer_busy", NativeStrings.text(R.string.native_wait_for_sharing_or_importing_to_finish_104), null)
+            result.error(TransferIssue.BUSY.code, null, null)
             return
         }
         work(result, executor = database) {
@@ -246,23 +228,14 @@ internal class SessionTransferBridge(private val activity: Activity, messenger: 
         picker = null
         val uri = data?.data
         if (code != Activity.RESULT_OK || uri == null) {
-            queue.execute {
+            work(result) {
                 if (audioPicker) audio.discard() else archive.cancel()
-                main.post {
-                    if (!disposed) {
-                        busy = false
-                        result.success(null)
-                    }
-                }
+                null
             }
             return true
         }
         work(result) {
-            require(uri.scheme == "content") {
-                NativeStrings.text(
-                    R.string.native_select_a_recording_from_a_system_file_provider_54
-                )
-            }
+            if (uri.scheme != "content") throw TransferFailure(TransferIssue.UNAVAILABLE)
             val resolver = activity.contentResolver
             var expectedBytes = -1L
             val name =
@@ -273,37 +246,22 @@ internal class SessionTransferBridge(private val activity: Activity, messenger: 
                     } else {
                         null
                     }
-                } ?: error(NativeStrings.text(R.string.native_could_not_read_the_filename_55))
-            resolver.openInputStream(uri)?.use { if (audioPicker) audio.prepare(it, name, expectedBytes) else archive.prepare(it, name) }
-                ?: error(
-                    NativeStrings.text(R.string.native_the_file_provider_returned_no_content_56)
-                )
+                } ?: throw TransferFailure(TransferIssue.UNAVAILABLE)
+            resolver.openInputStream(uri)?.use {
+                if (audioPicker) audio.prepare(it, name, expectedBytes) else archive.prepare(it, name)
+            } ?: throw TransferFailure(TransferIssue.UNAVAILABLE)
         }
         return true
     }
     private fun fail(result: MethodChannel.Result, failure: Throwable) {
         busy = false
-        result.error(
-            (failure as? AudioImportException)?.kind ?: "session_transfer_failed",
-            failure.message
-                ?: NativeStrings.text(
-                    R.string.native_the_operation_failed_existing_recordings_are_unchanged_57
-                ),
-            null
-        )
+        result.reportTransferFailure(failure)
     }
     fun close() {
         disposed = true
         channel.setMethodCallHandler(null)
-        picker?.error(
-            "transfer_closed",
-            NativeStrings.text(
-                R.string.native_file_selection_was_cancelled_select_the_file_again_58
-            ),
-            null
-        )
-        picker =
-            null
+        picker?.error(TransferIssue.CANCELLED.code, null, null)
+        picker = null
         sharing?.success(null)
         sharing = null
         audio.cancelled = true
@@ -317,4 +275,9 @@ internal class SessionTransferBridge(private val activity: Activity, messenger: 
         private const val PICK = 7310
         private const val SHARE = 7311
     }
+}
+
+// Platform exceptions can include private file names and paths. Flutter localizes the code.
+internal fun MethodChannel.Result.reportTransferFailure(failure: Throwable) {
+    error(failure.transferCode(), null, null)
 }

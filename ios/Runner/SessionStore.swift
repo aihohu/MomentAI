@@ -38,6 +38,11 @@ struct StoredRecoveryReport {
   let rpoMs: Int64
   let quarantinedFiles: Int
   let corruptChunks: Int
+  var rpoKnown: Bool = false
+
+  var rpoHasGap: Bool {
+    corruptChunks > 0 || discardedSamples > 0 || observedSamples > lastCommittedSample
+  }
 }
 
 struct ClockSnapshot {
@@ -382,7 +387,7 @@ final class SessionStore {
       """
     )
     defer { sqlite3_finalize(statement) }
-    guard sqlite3_step(statement) == SQLITE_ROW else { return nil }
+    guard try stepRow(statement) else { return nil }
     let startedAtRaw = columnText(statement, 0)
     let payloadData = columnText(statement, 1).data(using: .utf8) ?? Data()
     let payload = (try? JSONSerialization.jsonObject(with: payloadData)) as? [String: Any]
@@ -410,7 +415,7 @@ final class SessionStore {
         )))
     let statement = try prepare("SELECT payload_json FROM events ORDER BY seq;")
     defer { sqlite3_finalize(statement) }
-    while sqlite3_step(statement) == SQLITE_ROW {
+    while try stepRow(statement) {
       let data = columnText(statement, 0).data(using: .utf8) ?? Data()
       let payload = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
       guard let value = payload?["monotonic_elapsed_ns"] as? NSNumber else { continue }
@@ -757,7 +762,7 @@ final class SessionStore {
     )
     defer { sqlite3_finalize(statement) }
     var result: [StoredCaptureAsset] = []
-    while sqlite3_step(statement) == SQLITE_ROW {
+    while try stepRow(statement) {
       result.append(storedCaptureAsset(statement))
     }
     return result
@@ -774,7 +779,7 @@ final class SessionStore {
     )
     defer { sqlite3_finalize(statement) }
     bindText(eventID, at: 1, in: statement)
-    guard sqlite3_step(statement) == SQLITE_ROW else { return nil }
+    guard try stepRow(statement) else { return nil }
     return storedCaptureAsset(statement)
   }
 
@@ -784,7 +789,7 @@ final class SessionStore {
     )
     defer { sqlite3_finalize(statement) }
     var result: [Int: StoredChunk] = [:]
-    while sqlite3_step(statement) == SQLITE_ROW {
+    while try stepRow(statement) {
       let index = Int(sqlite3_column_int64(statement, 0))
       result[index] = StoredChunk(
         index: index,
@@ -1007,13 +1012,20 @@ final class SessionStore {
     let statement = try prepare(
       """
       SELECT status, last_committed_sample, next_chunk_index, observed_samples,
-             discarded_samples, rpo_ms, quarantined_files, corrupt_chunks
+             discarded_samples, rpo_ms, quarantined_files, corrupt_chunks,
+             (SELECT payload_json FROM events
+              WHERE type = 'session_recovered' ORDER BY seq DESC LIMIT 1)
       FROM recovery_report WHERE session_id = ? LIMIT 1;
       """
     )
     defer { sqlite3_finalize(statement) }
     bindText(sessionID, at: 1, in: statement)
-    guard sqlite3_step(statement) == SQLITE_ROW else { return nil }
+    guard try stepRow(statement) else { return nil }
+    // Use evidence sealed with the report. Legacy reports cannot establish
+    // whether the capture probe was available at the time of recovery.
+    struct Evidence: Decodable { let rpoKnown: Bool }
+    let evidence = try? JSONDecoder().decode(
+      Evidence.self, from: Data(columnText(statement, 8).utf8))
     return StoredRecoveryReport(
       status: columnText(statement, 0),
       lastCommittedSample: sqlite3_column_int64(statement, 1),
@@ -1022,8 +1034,15 @@ final class SessionStore {
       discardedSamples: sqlite3_column_int64(statement, 4),
       rpoMs: sqlite3_column_int64(statement, 5),
       quarantinedFiles: Int(sqlite3_column_int64(statement, 6)),
-      corruptChunks: Int(sqlite3_column_int64(statement, 7))
+      corruptChunks: Int(sqlite3_column_int64(statement, 7)),
+      rpoKnown: evidence?.rpoKnown ?? false
     )
+  }
+
+  // Even when SQLite is unavailable, terminal events must identify the
+  // recording that owns the transcription worker. Explicit reads still throw.
+  func recordingEventMetadata() -> [String: Any] {
+    (try? snapshot()) ?? ["sessionId": sessionID, "directory": directoryURL.path]
   }
 
   func snapshot() throws -> [String: Any] {
@@ -1074,7 +1093,7 @@ final class SessionStore {
       ["completed", "completed_with_gaps"].contains(state)
       && durationSamples > 0
 
-    return [
+    var summary: [String: Any] = [
       "sessionId": snapshot["sessionId"] ?? sessionID,
       "directory": directoryURL.path,
       "title": snapshot["title"] ?? "",
@@ -1099,6 +1118,15 @@ final class SessionStore {
       "hasTranscriptionGaps": try hasPendingTranscriptionGaps(),
       "exportAvailable": exportAvailable,
     ]
+    // This is local recovery evidence only. Never reinterpret an imported
+    // session, an ordinary completion, or a confirmed loss as an unknown tail.
+    if state == "completed", (snapshot["recoveryCount"] as? Int64 ?? 0) > 0,
+      let report = try? recoveryReport(), report.status == state,
+      report.lastCommittedSample == durationSamples, !report.rpoKnown, !report.rpoHasGap
+    {
+      summary["recoveryGapUnconfirmed"] = true
+    }
+    return summary
   }
 
   private func hasPendingTranscriptionGaps() throws -> Bool {
@@ -1199,6 +1227,7 @@ final class SessionStore {
         sampleOffset: report.lastCommittedSample,
         payload: [
           "rpoMs": report.rpoMs,
+          "rpoKnown": report.rpoKnown,
           "observedSamples": report.observedSamples,
           "discardedSamples": report.discardedSamples,
           "quarantinedFiles": report.quarantinedFiles,
@@ -1482,6 +1511,15 @@ final class SessionStore {
   private func columnText(_ statement: OpaquePointer, _ index: Int32) -> String {
     guard let value = sqlite3_column_text(statement, index) else { return "" }
     return String(cString: value)
+  }
+
+  // A partial result must never be used as the inventory for recovery.
+  private func stepRow(_ statement: OpaquePointer) throws -> Bool {
+    switch sqlite3_step(statement) {
+    case SQLITE_ROW: return true
+    case SQLITE_DONE: return false
+    default: throw SessionStoreError.sqlite(lastError())
+    }
   }
 
   private func stepDone(_ statement: OpaquePointer) throws {

@@ -1,4 +1,32 @@
 {
+  "transferBusy": "正在处理其他文件，请稍后再试。",
+  "transferRecordingActive": "请先结束录音，再重试。",
+  "transferInvalidArchive": "文件已损坏或不完整，请重新选择。",
+  "transferUnsupportedArchive": "无法打开此文件，请选择支持的 .momentai 记录。",
+  "transferArchiveTooLarge": "归档大小或文件数量超出限制。",
+  "transferAudioBoundary": "部分内容超出可回听范围，无法完整导出。可单独分享音频。",
+  "recoveryInterrupted": "录音曾中断",
+  "recoveryEndingUnverified": "无法核实末尾是否完整。",
+  "recoveryConfirmedGapUnknown": "已确认有缺口，时长不明",
+  "transferConflict": "这条记录已存在，请重新选择文件并保存副本。",
+  "transferUnavailable": "无法访问文件，请检查文件位置和访问权限。",
+  "transferImportFailed": "导入失败，请重新选择文件。",
+  "transferExportFailed": "导出失败，请重试。",
+  "transferReadFailed": "无法读取文字，请重试。",
+  "transferCopyFailed": "复制失败，请重试。",
+  "transferCancelled": "操作已取消。",
+  "postRunFailed": "转写未完成，请稍后重试。",
+  "postGapFailed": "这段文字未能补齐，请稍后重试。",
+  "postMissingAudio": "没有可用于转写的音频。",
+  "postAudioIncomplete": "音频不完整，无法完成转写。",
+  "postMissingModel": "请先在本机语音模型中安装录后转写模型。",
+  "postNoSpeech": "未识别到语音，请回听原音后重试。",
+  "speakerReadFailed": "无法读取说话人结果，请重新分析。",
+  "speakerAudioIncomplete": "音频不完整，无法分析说话人。",
+  "speakerRemoveFailed": "未能删除说话人结果，请重试。",
+  "modelIntegrityFailed": "模型文件不完整或已损坏，请重新安装。",
+  "modelStorageFailed": "无法读写模型文件，请检查可用空间后重试。",
+  "modelOperationFailed": "模型操作未完成，请重试。",
   "speechStopCloudShort": "停止发送",
   "speechLocalShort": "改用本机",
   "recoveryNoPlayableAudio": "没有可回听的连续音频，原文件已保留。",
@@ -74,7 +102,6 @@
   "recordModelDownload": "下载模型",
   "recordOnlyOnce": "本次先录音",
   "recordOnlyLater": "原音保存在本机，保存后可在详情中转写。",
-  "recordOnlyAfterSave": "保存后可转写",
   "recordOnlyState": "本次仅录音",
   "recordOnlyNotes": "拍照、随想和重点会显示在这里。",
   "recordModelRepair": "修复本机模型",
@@ -88,15 +115,6 @@
   "@speakerAnalysisFailed": {
     "description": "Used in lib/core/speaker/speaker_diarization_service.dart"
   },
-  "couldNotReadSpeakerAnalysisResults": "说话人分割结果无法读取：{error}",
-  "@couldNotReadSpeakerAnalysisResults": {
-    "description": "Used in lib/core/speaker/speaker_diarization_service.dart",
-    "placeholders": {
-      "error": {
-        "type": "String"
-      }
-    }
-  },
   "anotherRecordingIsBeingAnalyzedTryAgain": "另一条记录正在分析说话人，请完成后再试。",
   "@anotherRecordingIsBeingAnalyzedTryAgain": {
     "description": "Used in lib/core/speaker/speaker_diarization_service.dart"
@@ -104,15 +122,6 @@
   "recordingOrAnotherLocalModelTaskIs": "录音或其他本地模型任务正在进行，请稍后再分析说话人。",
   "@recordingOrAnotherLocalModelTaskIs": {
     "description": "Used in lib/core/speaker/speaker_diarization_service.dart"
-  },
-  "theSpeakerCountMustBeBetweenAnd": "指定说话人数必须在 1 到 {maximumRequestedSpeakerCount} 之间。",
-  "@theSpeakerCountMustBeBetweenAnd": {
-    "description": "Used in lib/core/speaker/speaker_diarization_service.dart",
-    "placeholders": {
-      "maximumRequestedSpeakerCount": {
-        "type": "String"
-      }
-    }
   },
   "noSavedAudioIsAvailableForSpeaker": "没有可用于说话人分割的已提交音频。",
   "@noSavedAudioIsAvailableForSpeaker": {
@@ -133,27 +142,6 @@
   "speakerResultsAreBeingProcessedWaitBefore": "说话人结果正在处理，请完成后再修改。",
   "@speakerResultsAreBeingProcessedWaitBefore": {
     "description": "Used in lib/core/speaker/speaker_diarization_service.dart"
-  },
-  "incompletePcmDataForSpeakerAnalysis": "说话人分割 PCM 读取长度不完整：{path}",
-  "@incompletePcmDataForSpeakerAnalysis": {
-    "description": "Used in lib/core/speaker/speaker_diarization_service.dart",
-    "placeholders": {
-      "path": {
-        "type": "String"
-      }
-    }
-  },
-  "audioGapInSpeakerAnalysisExpectedGot": "说话人分割音频区间不连续：需要 {count}，实际 {writeOffset}。",
-  "@audioGapInSpeakerAnalysisExpectedGot": {
-    "description": "Used in lib/core/speaker/speaker_diarization_service.dart",
-    "placeholders": {
-      "count": {
-        "type": "String"
-      },
-      "writeOffset": {
-        "type": "String"
-      }
-    }
   },
   "theModelDownloadUrlMustBeA": "模型下载地址必须是有效的 HTTPS 地址。",
   "@theModelDownloadUrlMustBeA": {
@@ -456,26 +444,6 @@
   "archive": "归档",
   "@archive": {
     "description": "Used in lib/core/models/local_model_manager.dart, lib/product/pages/local_models_page.dart"
-  },
-  "duplicateFile": "重复文件",
-  "@duplicateFile": {
-    "description": "Used in lib/core/models/local_model_manager.dart"
-  },
-  "missingFile": "缺少文件",
-  "@missingFile": {
-    "description": "Used in lib/core/models/local_model_manager.dart"
-  },
-  "unsafePath": "不安全路径",
-  "@unsafePath": {
-    "description": "Used in lib/core/models/local_model_manager.dart"
-  },
-  "symbolicLink": "符号链接",
-  "@symbolicLink": {
-    "description": "Used in lib/core/models/local_model_manager.dart"
-  },
-  "exceedsManifest": "超过清单",
-  "@exceedsManifest": {
-    "description": "Used in lib/core/models/local_model_manager.dart"
   },
   "microphone": "麦克风",
   "@microphone": {
@@ -848,56 +816,6 @@
       }
     }
   },
-  "refinementFailed": "全文精修失败",
-  "@refinementFailed": {
-    "description": "Used in lib/core/asr/full_text_refinement_service.dart"
-  },
-  "couldNotReadTheRefinedTranscript": "全文精修结果无法读取：{error}",
-  "@couldNotReadTheRefinedTranscript": {
-    "description": "Used in lib/core/asr/full_text_refinement_service.dart",
-    "placeholders": {
-      "error": {
-        "type": "String"
-      }
-    }
-  },
-  "noSavedAudioIsAvailableForRefinement": "没有可用于全文精修的已提交音频。",
-  "@noSavedAudioIsAvailableForRefinement": {
-    "description": "Used in lib/core/asr/full_text_refinement_service.dart"
-  },
-  "sensevoiceIsNotInstalledYourLiveTranscript": "SenseVoice 尚未安装；已保留实时原文，可在模型中心下载后精修。",
-  "@sensevoiceIsNotInstalledYourLiveTranscript": {
-    "description": "Used in lib/core/asr/full_text_refinement_service.dart"
-  },
-  "theBundledSensevoiceFilesAreMissingReinstall": "SenseVoice 内置模型文件不存在，请重新安装完整应用。",
-  "@theBundledSensevoiceFilesAreMissingReinstall": {
-    "description": "Used in lib/core/asr/full_text_refinement_service.dart"
-  },
-  "sensevoiceDidNotProduceAUsableTranscript": "SenseVoice 未生成可用的全文内容。",
-  "@sensevoiceDidNotProduceAUsableTranscript": {
-    "description": "Used in lib/core/asr/full_text_refinement_service.dart"
-  },
-  "incompletePcmChunk": "PCM Chunk 读取长度不完整：{path}",
-  "@incompletePcmChunk": {
-    "description": "Used in lib/core/asr/full_text_refinement_service.dart",
-    "placeholders": {
-      "path": {
-        "type": "String"
-      }
-    }
-  },
-  "audioGapDuringRefinementExpectedGot": "全文精修音频区间不连续：需要 {count}，实际 {writeOffset}。",
-  "@audioGapDuringRefinementExpectedGot": {
-    "description": "Used in lib/core/asr/full_text_refinement_service.dart",
-    "placeholders": {
-      "count": {
-        "type": "String"
-      },
-      "writeOffset": {
-        "type": "String"
-      }
-    }
-  },
   "couldNotReadSecureStorageUnlockYour": "无法读取安全存储，请解锁设备后重试。",
   "@couldNotReadSecureStorageUnlockYour": {
     "description": "Used in lib/core/ai/ai_storage.dart"
@@ -936,10 +854,6 @@
   },
   "thisRecordingHasNoUsableTextFor": "这条记录暂时没有可用的转写文字。",
   "@thisRecordingHasNoUsableTextFor": {
-    "description": "Used in lib/core/ai/ai_request.dart"
-  },
-  "thisRecordingHasSavedAiResultsDelete": "本条记录已保存 100 次 AI 结果，请先清除不需要的总结或对话。",
-  "@thisRecordingHasSavedAiResultsDelete": {
     "description": "Used in lib/core/ai/ai_request.dart"
   },
   "enterAQuestionOfNoMoreThan": "问题不能为空，且不能超过 4000 字符。",
@@ -1147,10 +1061,6 @@
   "@generationStoppedTheProviderMayStillCharge": {
     "description": "Used in lib/core/ai/ai_models.dart"
   },
-  "theApiUrlMustUseHttpsAnd": "API 地址须为 HTTPS，不能包含账号、查询参数或片段。",
-  "@theApiUrlMustUseHttpsAnd": {
-    "description": "Used in lib/core/ai/ai_models.dart"
-  },
   "invalidModelConfigurationId": "模型配置 ID 无效。",
   "@invalidModelConfigurationId": {
     "description": "Used in lib/core/ai/ai_models.dart"
@@ -1203,10 +1113,6 @@
   "@invalidConsentVersionExistingSecureDataIs": {
     "description": "Used in lib/core/ai/ai_models.dart"
   },
-  "addAModelServiceAndApiKey": "请先在 AI 设置中添加模型服务和 API Key。",
-  "@addAModelServiceAndApiKey": {
-    "description": "Used in lib/core/ai/ai_models.dart"
-  },
   "anthropicMessagesRequiresAnOutputTokenBudget": "Anthropic Messages 要求填写输出 token 预算。",
   "@anthropicMessagesRequiresAnOutputTokenBudget": {
     "description": "Used in lib/core/ai/ai_models.dart"
@@ -1235,42 +1141,12 @@
   "@speakerResultsDoNotMatchTheCurrent": {
     "description": "Used in lib/core/session/session_experience_gateway.dart"
   },
-  "noTextWasReturnedToCopy": "未返回可复制的文字。",
-  "@noTextWasReturnedToCopy": {
-    "description": "Used in lib/core/session/session_transfer_gateway.dart"
-  },
-  "importDidNotReturnARecording": "导入未返回记录。",
-  "@importDidNotReturnARecording": {
-    "description": "Used in lib/core/session/session_transfer_gateway.dart"
-  },
   "operationFailedTryAgain": "操作失败，请重试。",
   "@operationFailedTryAgain": {
     "description": "Used in lib/core/session/session_transfer_gateway.dart"
   },
-  "operationFailedExistingRecordingsAreUnchangedSelect": "操作失败，原有记录保持不变；请重新选择文件或重试。",
-  "@operationFailedExistingRecordingsAreUnchangedSelect": {
-    "description": "Used in lib/core/session/session_transfer_gateway.dart"
-  },
   "message": "{month}月{day}日 {value}:{value4}",
   "@message": {
-    "description": "Used in lib/product/product_formatters.dart",
-    "placeholders": {
-      "month": {
-        "type": "String"
-      },
-      "day": {
-        "type": "String"
-      },
-      "value": {
-        "type": "String"
-      },
-      "value4": {
-        "type": "String"
-      }
-    }
-  },
-  "recordingOnAt": "{month}月{day}日 {value}:{value4} 的记录",
-  "@recordingOnAt": {
     "description": "Used in lib/product/product_formatters.dart",
     "placeholders": {
       "month": {
@@ -1426,7 +1302,7 @@
   },
   "untitledRecording": "未命名记录",
   "@untitledRecording": {
-    "description": "Used in lib/product/pages/session_ai_page.dart, lib/product/pages/session_detail_page.dart, lib/product/session_ai_source.dart, lib/product/widgets/session_summary_card.dart"
+    "description": "Used in lib/product/pages/session_ai_page.dart, lib/product/pages/session_detail_page.dart, lib/product/session_ai_source.dart"
   },
   "refinedTextWithSomeOriginalSegments": "精修文字（部分回退实时原文）",
   "@refinedTextWithSomeOriginalSegments": {
@@ -1472,22 +1348,6 @@
   "@couldNotSaveTryAgain": {
     "description": "Used in lib/product/pages/ai_settings_page.dart"
   },
-  "modelServiceAdded": "已添加模型服务。",
-  "@modelServiceAdded": {
-    "description": "Used in lib/product/pages/ai_settings_page.dart"
-  },
-  "modelServiceUpdated": "已更新模型服务。",
-  "@modelServiceUpdated": {
-    "description": "Used in lib/product/pages/ai_settings_page.dart"
-  },
-  "defaultSummaryModelUpdated": "已更新默认总结模型。",
-  "@defaultSummaryModelUpdated": {
-    "description": "Used in lib/product/pages/ai_settings_page.dart"
-  },
-  "defaultChatModelUpdated": "已更新默认对话模型。",
-  "@defaultChatModelUpdated": {
-    "description": "Used in lib/product/pages/ai_settings_page.dart"
-  },
   "delete": "删除“{name}”？",
   "@delete": {
     "description": "Used in lib/product/pages/ai_settings_page.dart, lib/product/pages/session_ai_page.dart",
@@ -1497,48 +1357,12 @@
       }
     }
   },
-  "deleteTheServiceSettingsAndApiKey": "将删除本机的连接配置和 API Key，已有总结和对话会保留。如需停用密钥，请前往服务商控制台。",
-  "@deleteTheServiceSettingsAndApiKey": {
-    "description": "Used in lib/product/pages/ai_settings_page.dart"
-  },
   "cancel": "取消",
   "@cancel": {
     "description": "Used in lib/product/pages/ai_settings_page.dart, lib/product/pages/capture_page.dart, lib/product/pages/local_models_page.dart, lib/product/pages/session_ai_page.dart, lib/product/pages/session_detail_page.dart, lib/product/pages/session_import_page.dart"
   },
-  "deleteService": "删除服务",
-  "@deleteService": {
-    "description": "Used in lib/product/pages/ai_settings_page.dart"
-  },
-  "modelServiceAndLocalCredentialsDeleted": "已删除模型服务及本机凭据。",
-  "@modelServiceAndLocalCredentialsDeleted": {
-    "description": "Used in lib/product/pages/ai_settings_page.dart"
-  },
   "notSet": "未设置",
   "@notSet": {
-    "description": "Used in lib/product/pages/ai_settings_page.dart"
-  },
-  "modelServices": "模型服务",
-  "@modelServices": {
-    "description": "Used in lib/product/pages/ai_settings_page.dart"
-  },
-  "addModelService": "添加模型服务",
-  "@addModelService": {
-    "description": "Used in lib/product/pages/ai_settings_page.dart"
-  },
-  "connectYourAiService": "连接你常用的 AI",
-  "@connectYourAiService": {
-    "description": "Used in lib/product/pages/ai_settings_page.dart"
-  },
-  "keysAreSavedOnlyOnThisDevice": "密钥仅保存在本机，可随时切换总结与对话使用的模型。",
-  "@keysAreSavedOnlyOnThisDevice": {
-    "description": "Used in lib/product/pages/ai_settings_page.dart"
-  },
-  "noModelServicesYet": "还没有模型服务。",
-  "@noModelServicesYet": {
-    "description": "Used in lib/product/pages/ai_settings_page.dart"
-  },
-  "addService": "添加服务",
-  "@addService": {
     "description": "Used in lib/product/pages/ai_settings_page.dart"
   },
   "aiSummary": "AI 总结",
@@ -1553,10 +1377,6 @@
   "@collapse": {
     "description": "Used in lib/product/pages/ai_settings_page.dart"
   },
-  "changeDefault": "更改默认",
-  "@changeDefault": {
-    "description": "Used in lib/product/pages/ai_settings_page.dart"
-  },
   "connected": "已连接",
   "@connected": {
     "description": "Used in lib/product/pages/ai_settings_page.dart"
@@ -1569,43 +1389,6 @@
         "type": "String"
       }
     }
-  },
-  "apiKeysUseSystemSecureStorageAnd": "API Key 使用系统安全存储，不会同步到迹录时刻服务器。",
-  "@apiKeysUseSystemSecureStorageAnd": {
-    "description": "Used in lib/product/pages/ai_settings_page.dart"
-  },
-  "editModelService": "编辑模型服务",
-  "@editModelService": {
-    "description": "Used in lib/product/pages/ai_settings_page.dart"
-  },
-  "deleteModelService": "删除模型服务",
-  "@deleteModelService": {
-    "description": "Used in lib/product/pages/ai_settings_page.dart"
-  },
-  "defaultForSummariesAndChat": "总结与对话默认",
-  "@defaultForSummariesAndChat": {
-    "description": "Used in lib/product/pages/ai_settings_page.dart"
-  },
-  "defaultForSummaries": "总结默认",
-  "@defaultForSummaries": {
-    "description": "Used in lib/product/pages/ai_settings_page.dart"
-  },
-  "defaultForChat": "对话默认",
-  "@defaultForChat": {
-    "description": "Used in lib/product/pages/ai_settings_page.dart"
-  },
-  "connectedModels": "已连接 · {count} 个模型",
-  "@connectedModels": {
-    "description": "Used in lib/product/pages/ai_settings_page.dart",
-    "placeholders": {
-      "count": {
-        "type": "String"
-      }
-    }
-  },
-  "addAtLeastOneModel": "请至少添加一个模型。",
-  "@addAtLeastOneModel": {
-    "description": "Used in lib/product/pages/ai_settings_page.dart"
   },
   "theServiceAddressOrProtocolChangedEnter": "服务地址或协议已改变，请重新输入 API Key。",
   "@theServiceAddressOrProtocolChangedEnter": {
@@ -1627,52 +1410,12 @@
   "@connectionTestFailedCheckYourSettings": {
     "description": "Used in lib/product/pages/ai_settings_page.dart"
   },
-  "invalidConfigurationCheckYourInput": "配置无效，请检查输入。",
-  "@invalidConfigurationCheckYourInput": {
-    "description": "Used in lib/product/pages/ai_settings_page.dart"
-  },
-  "newModelService": "新的模型服务",
-  "@newModelService": {
-    "description": "Used in lib/product/pages/ai_settings_page.dart"
-  },
-  "enterConnectionDetailsToTestTheService": "完成连接信息后可测试服务",
-  "@enterConnectionDetailsToTestTheService": {
-    "description": "Used in lib/product/pages/ai_settings_page.dart"
-  },
-  "savedOnThisDeviceYouCanTest": "已保存到本机 · 可重新测试连接",
-  "@savedOnThisDeviceYouCanTest": {
-    "description": "Used in lib/product/pages/ai_settings_page.dart"
-  },
-  "connectionDetails": "连接信息",
-  "@connectionDetails": {
-    "description": "Used in lib/product/pages/ai_settings_page.dart"
-  },
-  "usedToAccessTheModelService": "用于访问模型服务",
-  "@usedToAccessTheModelService": {
-    "description": "Used in lib/product/pages/ai_settings_page.dart"
-  },
   "serviceName": "服务名称",
   "@serviceName": {
     "description": "Used in lib/product/pages/ai_settings_page.dart"
   },
-  "forExampleOpenaiClaudeOrYourCompany": "例如 OpenAI、Claude 或公司网关",
-  "@forExampleOpenaiClaudeOrYourCompany": {
-    "description": "Used in lib/product/pages/ai_settings_page.dart"
-  },
   "apiProtocol": "API 协议",
   "@apiProtocol": {
-    "description": "Used in lib/product/pages/ai_settings_page.dart"
-  },
-  "httpsApiAddress": "HTTPS API 地址",
-  "@httpsApiAddress": {
-    "description": "Used in lib/product/pages/ai_settings_page.dart"
-  },
-  "forExampleHttpsApiAnthropicCom": "例如 https://api.anthropic.com",
-  "@forExampleHttpsApiAnthropicCom": {
-    "description": "Used in lib/product/pages/ai_settings_page.dart"
-  },
-  "forExampleHttpsApiOpenaiComV": "例如 https://api.openai.com/v1",
-  "@forExampleHttpsApiOpenaiComV": {
     "description": "Used in lib/product/pages/ai_settings_page.dart"
   },
   "savedOnlyInDeviceSecureStorage": "只存入设备安全存储。",
@@ -1683,33 +1426,13 @@
   "@alreadySavedLeaveBlankToKeepIt": {
     "description": "Used in lib/product/pages/ai_settings_page.dart"
   },
-  "availableModels": "可用模型",
-  "@availableModels": {
-    "description": "Used in lib/product/pages/ai_settings_page.dart"
-  },
-  "chooseSeparateDefaultsForSummariesAndChat": "总结与对话可独立选择默认模型",
-  "@chooseSeparateDefaultsForSummariesAndChat": {
-    "description": "Used in lib/product/pages/ai_settings_page.dart"
-  },
   "addModel": "添加模型",
   "@addModel": {
-    "description": "Used in lib/product/pages/ai_settings_page.dart"
-  },
-  "addAtLeastOneTextModelFor": "至少添加一个可用于总结或对话的文本模型。",
-  "@addAtLeastOneTextModelFor": {
     "description": "Used in lib/product/pages/ai_settings_page.dart"
   },
   "deleteModel": "删除模型",
   "@deleteModel": {
     "description": "Used in lib/product/pages/ai_settings_page.dart, lib/product/pages/local_models_page.dart"
-  },
-  "testConnectionSendsTheFixedMessageReply": "“测试连接”会使用列表中的第一个模型发送固定文字“请只回复 OK”，可能产生一次 API 费用，但不会发送录音或转写。",
-  "@testConnectionSendsTheFixedMessageReply": {
-    "description": "Used in lib/product/pages/ai_settings_page.dart"
-  },
-  "testConnection": "测试连接",
-  "@testConnection": {
-    "description": "Used in lib/product/pages/ai_settings_page.dart"
   },
   "saveService": "保存服务",
   "@saveService": {
@@ -1717,10 +1440,6 @@
   },
   "stopTest": "停止测试",
   "@stopTest": {
-    "description": "Used in lib/product/pages/ai_settings_page.dart"
-  },
-  "invalidModelConfiguration": "模型配置无效。",
-  "@invalidModelConfiguration": {
     "description": "Used in lib/product/pages/ai_settings_page.dart"
   },
   "editModel": "编辑模型",
@@ -1731,24 +1450,12 @@
   "@displayName": {
     "description": "Used in lib/product/pages/ai_settings_page.dart"
   },
-  "forExampleGptOrClaudeSonnet": "例如 GPT-5、Claude Sonnet",
-  "@forExampleGptOrClaudeSonnet": {
-    "description": "Used in lib/product/pages/ai_settings_page.dart"
-  },
   "modelId": "模型 ID",
   "@modelId": {
     "description": "Used in lib/product/pages/ai_settings_page.dart"
   },
-  "theExactModelValueRequiredByYour": "服务商要求的准确 model 值",
-  "@theExactModelValueRequiredByYour": {
-    "description": "Used in lib/product/pages/ai_settings_page.dart"
-  },
   "compatibility": "兼容设置",
   "@compatibility": {
-    "description": "Used in lib/product/pages/ai_settings_page.dart"
-  },
-  "outputParametersAndTokenUsageTheComplete": "输出参数与 Token 用量；不限制完整记录输入。",
-  "@outputParametersAndTokenUsageTheComplete": {
     "description": "Used in lib/product/pages/ai_settings_page.dart"
   },
   "responseTokenBudget": "单次回答 Token 预算",
@@ -1799,10 +1506,6 @@
   "@couldNotReadModelServiceSettingsTry": {
     "description": "Used in lib/product/pages/session_ai_page.dart"
   },
-  "configureASummaryModelFirst": "请先配置用于总结的模型。",
-  "@configureASummaryModelFirst": {
-    "description": "Used in lib/product/pages/session_ai_page.dart"
-  },
   "aiSummaryFailedTryAgain": "AI 总结失败，请重试。",
   "@aiSummaryFailedTryAgain": {
     "description": "Used in lib/product/pages/session_ai_page.dart"
@@ -1823,23 +1526,6 @@
   "summaryLocalMedia": "仅发送文字。录音、照片和随想留在本机。",
   "summaryReviewChanged": "文字或接收方已变更，请核对后重试。",
   "summaryModelMissing": "选择总结模型",
-  "summarySourceAndModel": "总结来源与模型",
-  "@summarySourceAndModel": {
-    "description": "Used in lib/product/pages/session_ai_page.dart"
-  },
-  "basedOnAudioImagesAndApiKeys": "基于{value}生成，不发送音频、图片或 API Key。",
-  "@basedOnAudioImagesAndApiKeys": {
-    "description": "Used in lib/product/pages/session_ai_page.dart",
-    "placeholders": {
-      "value": {
-        "type": "String"
-      }
-    }
-  },
-  "currentRecordingText": "当前记录文字",
-  "@currentRecordingText": {
-    "description": "Used in lib/product/pages/session_ai_page.dart"
-  },
   "manageModelServices": "管理模型服务",
   "@manageModelServices": {
     "description": "Used in lib/product/pages/session_ai_page.dart"
@@ -1854,19 +1540,6 @@
   },
   "delete353": "删除",
   "@delete353": {
-    "description": "Used in lib/product/pages/session_ai_page.dart"
-  },
-  "basedOn": "基于{value}",
-  "@basedOn": {
-    "description": "Used in lib/product/pages/session_ai_page.dart",
-    "placeholders": {
-      "value": {
-        "type": "String"
-      }
-    }
-  },
-  "recordingText": "记录文字",
-  "@recordingText": {
     "description": "Used in lib/product/pages/session_ai_page.dart"
   },
   "summaryActions": "总结操作",
@@ -1889,20 +1562,8 @@
   "@retrySavingNoModelCall": {
     "description": "Used in lib/product/pages/session_ai_page.dart"
   },
-  "noModelIsAvailableAddAService": "还没有可用模型。请先打开 AI 设置添加服务。",
-  "@noModelIsAvailableAddAService": {
-    "description": "Used in lib/product/pages/session_ai_page.dart"
-  },
-  "noAiSummaryYetGeneratedSummariesAre": "还没有 AI 总结。生成后会保存在本条记录中。",
-  "@noAiSummaryYetGeneratedSummariesAre": {
-    "description": "Used in lib/product/pages/session_ai_page.dart"
-  },
   "stopGenerating": "停止生成",
   "@stopGenerating": {
-    "description": "Used in lib/product/pages/session_ai_page.dart"
-  },
-  "generateSummary": "生成总结",
-  "@generateSummary": {
     "description": "Used in lib/product/pages/session_ai_page.dart"
   },
   "retry": "重试",
@@ -2043,11 +1704,11 @@
   "@useYourModelService": {
     "description": "Used in lib/product/pages/session_ai_page.dart"
   },
-  "aiFeaturesSendTheCurrentRecordingS": "使用 AI 功能时，当前记录文字会发送到你主动选择的第三方模型服务。本说明仅首次展示，之后可在发送位置随时查看具体去向。",
+  "aiFeaturesSendTheCurrentRecordingS": "你选择的模型会收到以下内容。切换模型后，下次发送会把这些内容交给新模型。若不想带入历史问答，请新建对话。",
   "@aiFeaturesSendTheCurrentRecordingS": {
     "description": "Used in lib/product/pages/session_ai_page.dart"
   },
-  "onlyThisRecordingSTextSpeakerLabels": "只发送当前记录文字、已有说话人标签、问题与有限对话历史",
+  "onlyThisRecordingSTextSpeakerLabels": "本次问题、当前记录的标题、转写、已有的说话人标注和最近的相关问答（最多 6 轮）",
   "@onlyThisRecordingSTextSpeakerLabels": {
     "description": "Used in lib/product/pages/session_ai_page.dart"
   },
@@ -2071,58 +1732,12 @@
   "@switchModel": {
     "description": "Used in lib/product/pages/local_models_page.dart, lib/product/pages/session_ai_page.dart"
   },
-  "whatWillBeSent": "发送范围",
-  "@whatWillBeSent": {
-    "description": "Used in lib/product/pages/session_ai_page.dart"
-  },
-  "serviceModelAddressOnlyRecordingTextSpeaker": "服务：{name}\n模型：{value2}\n地址：{endpoint}\n\n只发送记录文字、已有说话人标签、当前问题和同一对话的有限历史，不发送音频、图片或 API Key。",
-  "@serviceModelAddressOnlyRecordingTextSpeaker": {
-    "description": "Used in lib/product/pages/session_ai_page.dart",
-    "placeholders": {
-      "name": {
-        "type": "String"
-      },
-      "value2": {
-        "type": "String"
-      },
-      "endpoint": {
-        "type": "String"
-      }
-    }
-  },
   "close": "关闭",
   "@close": {
     "description": "Used in lib/product/pages/home_page.dart, lib/product/pages/session_ai_page.dart, lib/product/widgets/ai_markdown_view.dart"
   },
-  "noModelServiceIsConfigured": "尚未配置模型服务。",
-  "@noModelServiceIsConfigured": {
-    "description": "Used in lib/product/pages/session_ai_page.dart"
-  },
   "model": "模型",
   "@model": {
-    "description": "Used in lib/product/pages/session_ai_page.dart"
-  },
-  "sendingTo": "将发送至 {name} · {value2} · {value}",
-  "@sendingTo": {
-    "description": "Used in lib/product/pages/session_ai_page.dart",
-    "placeholders": {
-      "name": {
-        "type": "String"
-      },
-      "value2": {
-        "type": "String"
-      },
-      "value": {
-        "type": "String"
-      }
-    }
-  },
-  "dataSharingNoticeConfirmed": "已确认数据发送说明",
-  "@dataSharingNoticeConfirmed": {
-    "description": "Used in lib/product/pages/session_ai_page.dart"
-  },
-  "confirmationRequiredBeforeFirstUse": "首次使用需确认",
-  "@confirmationRequiredBeforeFirstUse": {
     "description": "Used in lib/product/pages/session_ai_page.dart"
   },
   "theRecordingTextOrSpeakersHaveChanged": "文字或说话人已变更。当前总结基于旧内容，可重新生成。",
@@ -2221,18 +1836,6 @@
   "@yesterday": {
     "description": "Used in lib/product/pages/session_ai_page.dart"
   },
-  "message432": "{month} 月 {day} 日",
-  "@message432": {
-    "description": "Used in lib/product/pages/session_ai_page.dart",
-    "placeholders": {
-      "month": {
-        "type": "String"
-      },
-      "day": {
-        "type": "String"
-      }
-    }
-  },
   "today": "今天 {time}",
   "@today": {
     "description": "Used in lib/product/pages/session_ai_page.dart",
@@ -2246,21 +1849,6 @@
   "@yesterday434": {
     "description": "Used in lib/product/pages/session_ai_page.dart",
     "placeholders": {
-      "time": {
-        "type": "String"
-      }
-    }
-  },
-  "message435": "{month} 月 {day} 日 {time}",
-  "@message435": {
-    "description": "Used in lib/product/pages/session_ai_page.dart",
-    "placeholders": {
-      "month": {
-        "type": "String"
-      },
-      "day": {
-        "type": "String"
-      },
       "time": {
         "type": "String"
       }
@@ -2372,18 +1960,6 @@
   "@playbackIsAvailableAfterRecording": {
     "description": "Used in lib/product/pages/capture_page.dart"
   },
-  "youCanAddNotesAfterResuming": "恢复后可继续添加",
-  "@youCanAddNotesAfterResuming": {
-    "description": "Used in lib/product/pages/capture_page.dart"
-  },
-  "photosNotesAndHighlightsCannotBeAdded": "系统音频恢复前不会创建照片、随想或重点；已经保存的内容不受影响。",
-  "@photosNotesAndHighlightsCannotBeAdded": {
-    "description": "Used in lib/product/pages/capture_page.dart"
-  },
-  "theMicrophoneIsStoppedAndTheAudio": "麦克风已停止，音频时间保持不变",
-  "@theMicrophoneIsStoppedAndTheAudio": {
-    "description": "Used in lib/product/pages/capture_page.dart"
-  },
   "youCanStillAddPhotosNotesAnd": "暂停时也可以拍照、写随想和标重点。",
   "@youCanStillAddPhotosNotesAnd": {
     "description": "Used in lib/product/pages/capture_page.dart"
@@ -2407,14 +1983,6 @@
   "pauseRecording": "暂停录音",
   "@pauseRecording": {
     "description": "Used in lib/product/pages/capture_page.dart, lib/product/widgets/product_timeline_card.dart"
-  },
-  "recordingResumedFromTheSameAudioPosition": "已继续录音。",
-  "@recordingResumedFromTheSameAudioPosition": {
-    "description": "Used in lib/product/pages/capture_page.dart"
-  },
-  "recordingPausedTheMicrophoneIsStopped": "录音已暂停，麦克风已停止。",
-  "@recordingPausedTheMicrophoneIsStopped": {
-    "description": "Used in lib/product/pages/capture_page.dart"
   },
   "cannotResumeRecordingRightNowCheckMicrophone": "暂时无法继续录音，请检查麦克风和可用空间。",
   "@cannotResumeRecordingRightNowCheckMicrophone": {
@@ -2591,22 +2159,6 @@
   "@recordingIsInterruptedWaitingForTheSystem": {
     "description": "Used in lib/product/pages/capture_page.dart"
   },
-  "savingTheFinalAudioAndStoppingThe": "正在提交尾部音频并停止麦克风",
-  "@savingTheFinalAudioAndStoppingThe": {
-    "description": "Used in lib/product/pages/capture_page.dart"
-  },
-  "reactivatingTheMicrophone": "正在重新启用麦克风",
-  "@reactivatingTheMicrophone": {
-    "description": "Used in lib/product/pages/capture_page.dart"
-  },
-  "recordingPausedAudioTimeIsNotAdvancing": "录音已暂停 · 音频时间不会前进",
-  "@recordingPausedAudioTimeIsNotAdvancing": {
-    "description": "Used in lib/product/pages/capture_page.dart"
-  },
-  "recordingContinuesInTheBackgroundAndWith": "正在录音 · 锁屏和后台可继续",
-  "@recordingContinuesInTheBackgroundAndWith": {
-    "description": "Used in lib/product/pages/capture_page.dart"
-  },
   "photo": "拍照",
   "@photo": {
     "description": "Used in lib/product/pages/capture_page.dart"
@@ -2614,10 +2166,6 @@
   "highlight": "重点",
   "@highlight": {
     "description": "Used in lib/product/pages/capture_page.dart, lib/product/widgets/product_timeline_card.dart"
-  },
-  "savedTranscript": "已提交转写",
-  "@savedTranscript": {
-    "description": "Used in lib/product/pages/capture_page.dart"
   },
   "segments": "{count} 段",
   "@segments": {
@@ -2628,67 +2176,12 @@
       }
     }
   },
-  "savedLocalTranscriptionAppearsHerePhotosNotes": "每段转写完成后会显示在这里。",
-  "@savedLocalTranscriptionAppearsHerePhotosNotes": {
-    "description": "Used in lib/product/pages/capture_page.dart"
-  },
-  "showingTheLatestSegmentsEarlierTextWill": "当前显示最新 {count} 段；更早内容会在结束记录后完整保留。",
-  "@showingTheLatestSegmentsEarlierTextWill": {
-    "description": "Used in lib/product/pages/capture_page.dart",
-    "placeholders": {
-      "count": {
-        "type": "String"
-      }
-    }
-  },
   "recording519": "正在录音",
   "@recording519": {
     "description": "Used in lib/product/pages/capture_page.dart, lib/product/pages/home_page.dart"
   },
-  "pausedTimesPausesAreExcludedFromAudio": "共暂停 {userPauseCount} 次，不计入音频时长",
-  "@pausedTimesPausesAreExcludedFromAudio": {
-    "description": "Used in lib/product/pages/capture_page.dart",
-    "placeholders": {
-      "userPauseCount": {
-        "type": "String"
-      }
-    }
-  },
-  "safelySavedThrough": "已安全保存到",
-  "@safelySavedThrough": {
-    "description": "Used in lib/product/pages/capture_page.dart"
-  },
-  "savingTheFirstAudioChunk": "首个分片写入中",
-  "@savingTheFirstAudioChunk": {
-    "description": "Used in lib/product/pages/capture_page.dart"
-  },
-  "pleaseWait": "请稍候",
-  "@pleaseWait": {
-    "description": "Used in lib/product/pages/capture_page.dart"
-  },
-  "aboutMsBehind": "约落后 {rpoMs} 毫秒",
-  "@aboutMsBehind": {
-    "description": "Used in lib/product/pages/capture_page.dart",
-    "placeholders": {
-      "rpoMs": {
-        "type": "String"
-      }
-    }
-  },
   "transcriptionUnavailable": "暂时无法转写",
   "@transcriptionUnavailable": {
-    "description": "Used in lib/product/pages/capture_page.dart"
-  },
-  "transcriptionIsSlightlyBehind": "转写稍有延迟",
-  "@transcriptionIsSlightlyBehind": {
-    "description": "Used in lib/product/pages/capture_page.dart"
-  },
-  "transcriptionIsLive": "转写实时",
-  "@transcriptionIsLive": {
-    "description": "Used in lib/product/pages/capture_page.dart"
-  },
-  "recordingIsUnaffected": "录音不受影响",
-  "@recordingIsUnaffected": {
     "description": "Used in lib/product/pages/capture_page.dart"
   },
   "liveTimeline": "实时记录",
@@ -2793,10 +2286,6 @@
   "@waitForTheCurrentModelOperationTo": {
     "description": "Used in lib/product/pages/local_models_page.dart"
   },
-  "transcriptRefinement": "全文精修",
-  "@transcriptRefinement": {
-    "description": "Used in lib/product/pages/local_models_page.dart"
-  },
   "afterRecordingAddPunctuationOrganizeParagraphsAnd": "从录音或导入的音频生成全文。",
   "@afterRecordingAddPunctuationOrganizeParagraphsAnd": {
     "description": "Used in lib/product/pages/local_models_page.dart"
@@ -2893,46 +2382,9 @@
   "@startOver": {
     "description": "Used in lib/product/pages/local_models_page.dart"
   },
-  "waitUntilRecordingRecoveryOrTranscriptionFinishes568": "请等录音、恢复或转写完成后再切换模型。",
-  "@waitUntilRecordingRecoveryOrTranscriptionFinishes568": {
-    "description": "Used in lib/product/pages/local_models_page.dart"
-  },
-  "theModelIsBeingVerifiedOrInstalled": "模型正在校验或安装，完成后即可切换。",
-  "@theModelIsBeingVerifiedOrInstalled": {
-    "description": "Used in lib/product/pages/local_models_page.dart"
-  },
-  "pauseDownloadFirst": "先暂停下载？",
-  "@pauseDownloadFirst": {
-    "description": "Used in lib/product/pages/local_models_page.dart"
-  },
-  "isDownloadingPauseToSaveYourProgress": "{name} 正在下载。暂停后会保留进度，再选择实时转写模型。",
-  "@isDownloadingPauseToSaveYourProgress": {
-    "description": "Used in lib/product/pages/local_models_page.dart",
-    "placeholders": {
-      "name": {
-        "type": "String"
-      }
-    }
-  },
   "resumeDownload": "继续下载",
   "@resumeDownload": {
     "description": "Used in lib/product/pages/home_page.dart, lib/product/pages/local_models_page.dart"
-  },
-  "pauseAndChoose": "暂停并选择",
-  "@pauseAndChoose": {
-    "description": "Used in lib/product/pages/local_models_page.dart"
-  },
-  "theDownloadIsStillStoppingTrySwitching": "下载仍在停止，请稍后再切换。",
-  "@theDownloadIsStillStoppingTrySwitching": {
-    "description": "Used in lib/product/pages/local_models_page.dart"
-  },
-  "switchLiveTranscriptionModel": "切换实时转写模型",
-  "@switchLiveTranscriptionModel": {
-    "description": "Used in lib/product/pages/local_models_page.dart"
-  },
-  "thisAffectsFutureLiveTranscriptionOnlyExisting": "只影响之后的实时转写，不改写已有录音和文字。",
-  "@thisAffectsFutureLiveTranscriptionOnlyExisting": {
-    "description": "Used in lib/product/pages/local_models_page.dart"
   },
   "modelCenterIsNotConnectedRecordingsAnd": "本机模型暂时不可用。",
   "@modelCenterIsNotConnectedRecordingsAnd": {
@@ -2957,10 +2409,6 @@
   },
   "loading": "正在读取",
   "@loading": {
-    "description": "Used in lib/product/pages/local_models_page.dart"
-  },
-  "checkingLocalModel": "正在检查本地模型",
-  "@checkingLocalModel": {
     "description": "Used in lib/product/pages/local_models_page.dart"
   },
   "localModelVerifiedOffline": "已校验 · 本机运行",
@@ -3239,10 +2687,6 @@
   "@couldNotDeleteOriginalContentIsPreserved": {
     "description": "Used in lib/product/pages/session_detail_page.dart"
   },
-  "notInstalled": "尚未安装",
-  "@notInstalled": {
-    "description": "Used in lib/product/pages/session_detail_page.dart"
-  },
   "distinguishSpeakersInTheRecording": "区分不同说话人的发言",
   "@distinguishSpeakersInTheRecording": {
     "description": "Used in lib/product/pages/session_detail_page.dart"
@@ -3306,15 +2750,6 @@
     "description": "Used in lib/product/pages/session_detail_page.dart",
     "placeholders": {
       "requestedSpeakerCount": {
-        "type": "String"
-      }
-    }
-  },
-  "changesWereNotSaved": "修改未保存。{editError}",
-  "@changesWereNotSaved": {
-    "description": "Used in lib/product/pages/session_detail_page.dart",
-    "placeholders": {
-      "editError": {
         "type": "String"
       }
     }
@@ -3498,10 +2933,6 @@
   "@thisRecordingHasConfirmedGapsTheTimeline": {
     "description": "Used in lib/product/pages/session_detail_page.dart"
   },
-  "completingLocalTranscriptionTheOriginalTimelineIs": "正在完成本地转写；已有原始时间线可以立即使用。",
-  "@completingLocalTranscriptionTheOriginalTimelineIs": {
-    "description": "Used in lib/product/pages/session_detail_page.dart"
-  },
   "couldNotRefreshTheTimelineCurrentContent": "无法刷新时间线，已保留当前内容。",
   "@couldNotRefreshTheTimelineCurrentContent": {
     "description": "Used in lib/product/pages/session_detail_page.dart"
@@ -3641,14 +3072,6 @@
   "@importRecording": {
     "description": "Used in lib/product/pages/records_page.dart, lib/product/pages/session_import_page.dart"
   },
-  "chooseAMomentAIExportFromFilesIt": "选择 .momentai 文件。确认预览后再导入，不会覆盖现有记录。",
-  "@chooseAMomentAIExportFromFilesIt": {
-    "description": "Used in lib/product/pages/session_import_page.dart"
-  },
-  "thisVersionSupportsOriginalUncompressedZipStore": "仅支持原始导出文件，最大 2 GiB。请勿重新压缩、加密或分卷。打开云盘文件可能需要下载，迹录时刻不会上传文件。",
-  "@thisVersionSupportsOriginalUncompressedZipStore": {
-    "description": "Used in lib/product/pages/session_import_page.dart"
-  },
   "rebuildingAndSafelySavingTheRecording": "正在重建并安全提交记录…",
   "@rebuildingAndSafelySavingTheRecording": {
     "description": "Used in lib/product/pages/session_import_page.dart"
@@ -3728,18 +3151,6 @@
   "@importAndOpen": {
     "description": "Used in lib/product/pages/session_import_page.dart"
   },
-  "captureTheMomentAnIdeaHappens": "边说，边拍，记录思想发生的时刻",
-  "@captureTheMomentAnIdeaHappens": {
-    "description": "Used in lib/product/pages/home_page.dart"
-  },
-  "recentRecordings": "最近记录",
-  "@recentRecordings": {
-    "description": "Used in lib/product/pages/home_page.dart"
-  },
-  "viewAll": "查看全部",
-  "@viewAll": {
-    "description": "Used in lib/product/pages/home_page.dart"
-  },
   "returnToRecording": "返回记录",
   "@returnToRecording": {
     "description": "Used in lib/product/pages/home_page.dart"
@@ -3768,10 +3179,6 @@
   "@later": {
     "description": "Used in lib/product/pages/home_page.dart"
   },
-  "viewRecordings": "查看记录",
-  "@viewRecordings": {
-    "description": "Used in lib/product/pages/home_page.dart"
-  },
   "aModelIsDownloadingVerifyingInstallingOr748": "模型正在下载、校验、安装或切换，请完成后再开始记录。",
   "@aModelIsDownloadingVerifyingInstallingOr748": {
     "description": "Used in lib/product/pages/home_page.dart"
@@ -3793,64 +3200,9 @@
   "@viewPermissions": {
     "description": "Used in lib/product/pages/home_page.dart"
   },
-  "couldNotSaveTheReminderPreferenceTry": "暂时无法保存“稍后”设置，请再试一次。",
-  "@couldNotSaveTheReminderPreferenceTry": {
-    "description": "Used in lib/product/pages/home_page.dart"
-  },
-  "continueInstallingRefinement": "继续安装全文精修",
-  "@continueInstallingRefinement": {
-    "description": "Used in lib/product/pages/home_page.dart"
-  },
-  "installTranscriptRefinement": "安装全文精修",
-  "@installTranscriptRefinement": {
-    "description": "Used in lib/product/pages/home_page.dart"
-  },
-  "downloadProgressSavedContinueInstallingMultilingualRefinement": "已保留 {size} 下载进度。继续安装多语种精修，可在设备本地补全标点并整理段落。",
-  "@downloadProgressSavedContinueInstallingMultilingualRefinement": {
-    "description": "Used in lib/product/pages/home_page.dart",
-    "placeholders": {
-      "size": {
-        "type": "String"
-      }
-    }
-  },
-  "installMultilingualRefinementToAddPunctuationAnd": "安装多语种精修，可在设备本地补全标点并整理段落。模型文件约 {size}。",
-  "@installMultilingualRefinementToAddPunctuationAnd": {
-    "description": "Used in lib/product/pages/home_page.dart",
-    "placeholders": {
-      "size": {
-        "type": "String"
-      }
-    }
-  },
   "momentai": "MomentAI",
   "@momentai": {
     "description": "Used in lib/main.dart, lib/product/pages/home_page.dart"
-  },
-  "localMode": "本地模式",
-  "@localMode": {
-    "description": "Used in lib/product/pages/home_page.dart"
-  },
-  "audioPositionMicrophoneStopped": "音频时间保持在 {duration} · 麦克风已停止",
-  "@audioPositionMicrophoneStopped": {
-    "description": "Used in lib/product/pages/home_page.dart",
-    "placeholders": {
-      "duration": {
-        "type": "String"
-      }
-    }
-  },
-  "safelySavedThroughAboutMsBehind": "已安全保存到 {duration} · 约落后 {rpoMs} 毫秒",
-  "@safelySavedThroughAboutMsBehind": {
-    "description": "Used in lib/product/pages/home_page.dart",
-    "placeholders": {
-      "duration": {
-        "type": "String"
-      },
-      "rpoMs": {
-        "type": "String"
-      }
-    }
   },
   "preserved762": "已保存 {duration}{value}",
   "@preserved762": {
@@ -3885,15 +3237,6 @@
   "@noRecordingsYet": {
     "description": "Used in lib/product/pages/home_page.dart"
   },
-  "yourFirstCompletedRecordingWillAppearHere": "完成第一条记录后，它会出现在这里。",
-  "@yourFirstCompletedRecordingWillAppearHere": {
-    "description": "Used in lib/product/pages/home_page.dart"
-  },
-  "couldNotUpdateDeviceStatusTryAgain": "暂时无法更新设备状态，请稍后重试。",
-  "@couldNotUpdateDeviceStatusTryAgain": {
-    "description": "Used in lib/product/pages/settings_page.dart"
-  },
-  "localStorage": "本地存储",
   "storageManagement": "存储管理",
   "storageManageRecordings": "管理本地记录",
   "storageSelectRecordings": "选择本地记录",
@@ -3902,9 +3245,6 @@
   "@storageDeleteCount": {"placeholders": {"count": {"type": "int"}}},
   "storageReadError": "暂时无法读取存储信息。",
   "storageChatKept": "独立 AI 对话中的消息会保留。",
-  "@localStorage": {
-    "description": "Used in lib/product/pages/settings_page.dart"
-  },
   "notEnoughSpaceForANewRecording": "空间不足，暂不能开始新记录",
   "@notEnoughSpaceForANewRecording": {
     "description": "Used in lib/product/pages/settings_page.dart"
@@ -3930,16 +3270,8 @@
   "@localRecordings": {
     "description": "Used in lib/product/pages/settings_page.dart"
   },
-  "speechTranscription": "语音转写",
-  "@speechTranscription": {
-    "description": "Used in lib/product/pages/settings_page.dart"
-  },
   "transcriptionModel": "转写模型",
   "@transcriptionModel": {
-    "description": "Used in lib/product/pages/settings_page.dart"
-  },
-  "transcriptionRunsOnThisDeviceWithoutUploading": "转写在本机完成，无需上传录音。",
-  "@transcriptionRunsOnThisDeviceWithoutUploading": {
     "description": "Used in lib/product/pages/settings_page.dart"
   },
   "assistant": "智能助手",
@@ -3948,10 +3280,6 @@
   },
   "aiServices": "AI 服务",
   "@aiServices": {
-    "description": "Used in lib/product/pages/settings_page.dart"
-  },
-  "connectYourAiServiceToSummarizeOr": "连接你的 AI 服务，生成总结或与记录对话。",
-  "@connectYourAiServiceToSummarizeOr": {
     "description": "Used in lib/product/pages/settings_page.dart"
   },
   "permissions": "权限",
@@ -3966,31 +3294,22 @@
   "@usedToTakePhotosAndAttachThem": {
     "description": "Used in lib/product/pages/settings_page.dart"
   },
-  "youCanChangePermissionsInSystemSettings": "可随时在系统设置中更改权限。相机未授权时仍可录音。",
-  "@youCanChangePermissionsInSystemSettings": {
-    "description": "Used in lib/product/pages/settings_page.dart"
-  },
   "privacyAndData": "隐私与数据",
   "privacyPermissions": "权限与隐私",
   "privacyDevicePermissions": "设备权限",
-  "privacyRecordingAndSending": "录音与发送",
+  "privacyRecordingAndSending": "录音与转写",
   "privacyOpenSystemSettings": "打开系统设置",
   "privacyMicrophoneDenied": "麦克风未允许",
   "privacyMicrophoneRestricted": "麦克风受限",
   "@privacyAndData": {
     "description": "Used in lib/product/pages/settings_page.dart"
   },
-  "youControlYourData": "数据由你掌控",
-  "@youControlYourData": {
-    "description": "Used in lib/product/pages/settings_page.dart"
-  },
-  "recordingsAreSavedOnThisDeviceBy": "录音和照片保存在本机，录后转写也在本机完成。选择百炼实时转写并确认后，本次录音的麦克风音频会发给百炼，暂停时停止发送。\n\nAI 对话会把消息和近期对话发给所选模型服务。关联记录时，还会附上所选记录的标题、转写和已有的说话人信息。生成总结使用当前记录的这些内容。",
+  "privacyAiSending": "AI 对话与总结",
+  "privacyAiContext": "点发送后，所选模型会收到你的问题和当前对话中最近的相关问答（最多 6 轮）。关联记录时，还会附上所选记录的标题、转写和已有的说话人标注。AI 总结使用当前记录的这些内容。",
+  "privacyModelSwitch": "切换模型时不会发送消息。下次发送时，新模型会收到上述内容，从本机切换到云端也一样。若不想带入之前的问答，请新建对话。",
+  "recordingsAreSavedOnThisDeviceBy": "录音和照片保存在本机，录后转写也在本机完成。选择百炼实时转写并确认后，本次录音的麦克风音频会发给百炼，暂停时停止发送。",
   "@recordingsAreSavedOnThisDeviceBy": {
-    "description": "Used in lib/product/pages/settings_page.dart"
-  },
-  "respectOthersPrivacy": "尊重他人隐私",
-  "@respectOthersPrivacy": {
-    "description": "Used in lib/product/pages/settings_page.dart"
+    "description": "Used in lib/product/pages/privacy_permissions_page.dart"
   },
   "informParticipantsAndObtainConsentBeforeRecording": "录音前，请告知参与者并征得同意。",
   "@informParticipantsAndObtainConsentBeforeRecording": {
@@ -4060,47 +3379,6 @@
   "@couldNotRead": {
     "description": "Used in lib/product/pages/settings_page.dart"
   },
-  "readyToUse": "可正常使用",
-  "@readyToUse": {
-    "description": "Used in lib/product/pages/settings_page.dart"
-  },
-  "theSystemWillAskWhenYouFirst": "首次主动使用时由系统询问",
-  "@theSystemWillAskWhenYouFirst": {
-    "description": "Used in lib/product/pages/settings_page.dart"
-  },
-  "notAllowedTapToGrantAccess": "未允许，{purpose}，点击授权",
-  "@notAllowedTapToGrantAccess": {
-    "description": "Used in lib/product/pages/settings_page.dart",
-    "placeholders": {
-      "purpose": {
-        "type": "String"
-      }
-    }
-  },
-  "existingContentIsUnaffectedChangeAccessIn": "已有资料不受影响，可在系统设置中更改",
-  "@existingContentIsUnaffectedChangeAccessIn": {
-    "description": "Used in lib/product/pages/settings_page.dart"
-  },
-  "thisPermissionIsRestrictedOnThisDevice": "此设备限制了该权限",
-  "@thisPermissionIsRestrictedOnThisDevice": {
-    "description": "Used in lib/product/pages/settings_page.dart"
-  },
-  "thisFeatureIsUnavailableOnThisDevice": "当前设备不提供此能力",
-  "@thisFeatureIsUnavailableOnThisDevice": {
-    "description": "Used in lib/product/pages/settings_page.dart"
-  },
-  "couldNotReadStatusPullDownTo": "暂时无法读取，请下拉刷新重试",
-  "@couldNotReadStatusPullDownTo": {
-    "description": "Used in lib/product/pages/settings_page.dart"
-  },
-  "readingSystemStatus": "正在读取系统状态",
-  "@readingSystemStatus": {
-    "description": "Used in lib/product/pages/settings_page.dart"
-  },
-  "couldNotCheckPermissionPullDownTo": "暂时无法确认权限，请下拉刷新重试",
-  "@couldNotCheckPermissionPullDownTo": {
-    "description": "Used in lib/product/pages/settings_page.dart"
-  },
   "importAfterRecordingEnds": "录音结束后可导入",
   "@importAfterRecordingEnds": {
     "description": "Used in lib/product/pages/records_page.dart"
@@ -4116,10 +3394,6 @@
   "clearSearch": "清空搜索",
   "@clearSearch": {
     "description": "Used in lib/product/pages/records_page.dart, lib/product/widgets/timeline_search_bar.dart"
-  },
-  "someLocalStatusCouldNotBeRefreshed": "部分本地状态暂时无法刷新，已有记录仍保留。",
-  "@someLocalStatusCouldNotBeRefreshed": {
-    "description": "Used in lib/product/pages/records_page.dart"
   },
   "searchingLocalText": "正在搜索本地文字（{scannedCount}/{count}）",
   "@searchingLocalText": {
@@ -4330,18 +3604,9 @@
   "@localRefinementIsNotCompleteShowingThe": {
     "description": "Used in lib/product/widgets/record_content_view.dart"
   },
-  "duration856": "时长 {duration}",
-  "@duration856": {
-    "description": "Used in lib/product/widgets/session_summary_card.dart",
-    "placeholders": {
-      "duration": {
-        "type": "String"
-      }
-    }
-  },
   "transcriptEntries": "转写 {transcriptCount} 条",
   "@transcriptEntries": {
-    "description": "Used in lib/product/widgets/session_summary_card.dart",
+    "description": "Used in lib/product/widgets/home_record_row.dart",
     "placeholders": {
       "transcriptCount": {
         "type": "String"
@@ -4350,7 +3615,7 @@
   },
   "photos858": "照片 {imageCount} 张",
   "@photos858": {
-    "description": "Used in lib/product/widgets/session_summary_card.dart",
+    "description": "Used in lib/product/widgets/home_record_row.dart",
     "placeholders": {
       "imageCount": {
         "type": "String"
@@ -4359,7 +3624,7 @@
   },
   "notes": "文字随想 {thoughtCount} 条",
   "@notes": {
-    "description": "Used in lib/product/widgets/session_summary_card.dart",
+    "description": "Used in lib/product/widgets/home_record_row.dart",
     "placeholders": {
       "thoughtCount": {
         "type": "String"
@@ -4368,7 +3633,7 @@
   },
   "highlights": "重点 {bookmarkCount} 个",
   "@highlights": {
-    "description": "Used in lib/product/widgets/session_summary_card.dart",
+    "description": "Used in lib/product/widgets/home_record_row.dart",
     "placeholders": {
       "bookmarkCount": {
         "type": "String"
@@ -4549,10 +3814,6 @@
   "@noChangesToUndo": {
     "description": "Used in lib/domain/speaker/speaker_diarization.dart"
   },
-  "speakersHaveChangedReopenBeforeEditing": "说话人已变化，请重新打开后再修改。",
-  "@speakersHaveChangedReopenBeforeEditing": {
-    "description": "Used in lib/domain/speaker/speaker_diarization.dart"
-  },
   "aSpeakerWithThisNameAlreadyExists": "已有同名说话人；如果是同一个人，请使用合并。",
   "@aSpeakerWithThisNameAlreadyExists": {
     "description": "Used in lib/domain/speaker/speaker_diarization.dart"
@@ -4568,15 +3829,6 @@
   "speaker": "说话人",
   "@speaker": {
     "description": "Used in lib/domain/speaker/speaker_diarization.dart"
-  },
-  "speaker902": "说话人 {number}",
-  "@speaker902": {
-    "description": "Used in lib/domain/speaker/speaker_diarization.dart",
-    "placeholders": {
-      "number": {
-        "type": "String"
-      }
-    }
   },
   "appLanguage": "应用语言",
   "@appLanguage": {
@@ -4600,10 +3852,6 @@
   },
   "languageSaveFailed": "语言设置未保存，请重试。",
   "@languageSaveFailed": {
-    "description": "Application language, model metadata, or localized formatting."
-  },
-  "languageDescription": "界面语言不会更改已有记录内容或转写语种。",
-  "@languageDescription": {
     "description": "Application language, model metadata, or localized formatting."
   },
   "mandarinLightweight": "普通话 · 轻量",
@@ -4695,10 +3943,6 @@
       }
     }
   },
-  "nativeOperationFailed": "操作未完成，已有资料仍保留，请重试。",
-  "@nativeOperationFailed": {
-    "description": "Application language, model metadata, or localized formatting."
-  },
   "playbackPositionOfDuration": "{duration}，共 {value2}",
   "@playbackPositionOfDuration": {
     "description": "Used in lib/product/pages/session_detail_page.dart",
@@ -4769,16 +4013,16 @@
   "@transcriptProcessingRefining": {
     "description": "Single recording detail status banner: refining"
   },
+  "transcriptWriteIncomplete": "部分转写未保存，仍可回听录音。",
+  "@transcriptWriteIncomplete": {
+    "description": "A transcript write failed. Audio playback and manual transcription remain available."
+  },
   "transcriptProcessingFailed": "全文整理未完成，已转写内容仍可使用",
   "@transcriptProcessingFailed": {
     "description": "Single recording detail status banner: failed"
   },
   "manualRefinementStart": "转写全文",
   "@manualRefinementStart": {
-    "description": "Manual full-text refinement action or confirmation."
-  },
-  "manualRefinementRebuild": "重新整理",
-  "@manualRefinementRebuild": {
     "description": "Manual full-text refinement action or confirmation."
   },
   "manualRefinementConfirm": "开始转写",
@@ -5009,7 +4253,6 @@
   "gapNoSpeech": "这段未识别到语音，可以回听原音或重试。",
   "gapSourceChanged": "缺口与当前录音不符，请重新打开记录核对。",
   "localRecordOption": "本次用本机转写",
-  "savedLocalSpeechScope": "已保存和导入的音频在本机转写。",
   "deviceSpeechModels": "本机语音模型",
   "@speechGap": {
     "placeholders": {
@@ -5040,7 +4283,6 @@
   "homeDeleteScope": "所选记录的录音、照片、随想、转写和本机导出副本将永久删除，无法恢复。",
   "homeDeletePartial": "已删除 {done} 条，剩余 {remaining} 条未删除，可重试。",
   "homeFloatingRecorder": "显示悬浮录音按钮",
-  "homeRecordOptions": "记录操作",
   "homeSavePreferenceError": "未能保存首页偏好，请重试。",
   "homeShareFailed": "分享失败，请重试。",
   "@homeSelectedCount": {
@@ -5099,7 +4341,7 @@
   "aiHubNoRecordings": "暂无可关联的记录",
   "aiHubNoModel": "未选择对话模型",
   "chatScopeMismatch": "关联记录已变化，请重新选择记录后发送。",
-  "chatStartNewForScope": "更换记录或模型时，请开始新对话。",
+  "chatStartNewForScope": "如需更换关联记录，请新建对话。",
   "chatChooseAvailableModel": "请选择可用的问答模型，再发送消息。",
   "chatTargetChanged": "模型或连接已更改。核对当前模型后点发送。",
   "chatHistoryChanged": "对话已在另一处更新，请重新打开后再试。",
@@ -5150,14 +4392,12 @@
   "svcOfficialDocs": "服务商官方说明",
   "svcCopyLink": "复制链接",
   "svcAddCustom": "添加自定义服务",
-  "svcConnections": "连接",
   "svcAddConnection": "添加连接",
   "svcEditConnection": "编辑连接",
   "svcTextConnection": "文本连接",
   "svcSpeechConnection": "百炼语音连接",
   "svcPickConnection": "当前连接",
   "svcRemoveConnection": "删除连接",
-  "svcSpeechNotConfigured": "尚未配置语音连接",
   "svcAlias": "显示名称（选填）",
   "svcConnectionAlias": "连接名称（选填）",
   "svcOptionalKey": "API Key（按服务端要求填写）",
@@ -5179,13 +4419,10 @@
   "svcRemoveConnectionBody": "从本机移除此连接、凭据和其下模型。此前保存的对话和记录仍可查看。",
   "svcTestText": "测试文本连接",
   "svcTestMessage": "仅向所选服务发送固定的测试文字，可能产生少量费用。",
-  "svcFileUnavailable": "此版本尚未接入该服务商的录后转写。",
-  "svcCredential": "凭据",
   "svcNoConfiguredModels": "尚未配置连接",
   "svcServerAddress": "服务地址",
   "svcModelTestWhich": "测试模型",
   "svcPickType": "选择连接用途",
-  "svcUseExisting": "沿用此连接",
   "svcManualModelAfterFailure": "模型列表读取失败，可手动输入模型 ID。",
   "svcDeleteSpeech": "删除语音连接",
   "homeImportedAudio": "导入音频",

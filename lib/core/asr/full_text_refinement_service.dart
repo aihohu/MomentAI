@@ -161,7 +161,7 @@ class SenseVoiceFullTextRefinementService implements FullTextRefinementService {
         : FullTextRefinementSnapshot(
             status: FullTextRefinementStatus.failed,
             document: saved.document,
-            message: "$failure",
+            message: postTranscriptionMessage(failure, gap: false),
           );
   }
 
@@ -230,13 +230,13 @@ class SenseVoiceFullTextRefinementService implements FullTextRefinementService {
       if (map['status'] == 'failed') {
         return FullTextRefinementSnapshot(
           status: FullTextRefinementStatus.failed,
-          message: map['message']?.toString() ?? l10n.refinementFailed,
+          message: l10n.postRunFailed,
         );
       }
-    } catch (error) {
+    } catch (_) {
       return FullTextRefinementSnapshot(
         status: FullTextRefinementStatus.failed,
-        message: l10n.couldNotReadTheRefinedTranscript((error).toString()),
+        message: l10n.postRunFailed,
       );
     }
     return const FullTextRefinementSnapshot.unavailable();
@@ -246,7 +246,9 @@ class SenseVoiceFullTextRefinementService implements FullTextRefinementService {
   Future<RefinedFullTextDocument> refine(FullTextRefinementRequest request) {
     final existing = _jobs[request.directory];
     if (existing != null) {
-      if (request.run?.gap != null) throw StateError(l10n.manualRefinementBusy);
+      if (request.run?.gap != null) {
+        throw PostTranscriptionError(PostTranscriptionIssue.busy);
+      }
       return existing;
     }
     late final Future<RefinedFullTextDocument> job;
@@ -275,7 +277,7 @@ class SenseVoiceFullTextRefinementService implements FullTextRefinementService {
       throw ArgumentError('Session id and directory are required.');
     }
     if (request.chunks.isEmpty) {
-      throw StateError(l10n.noSavedAudioIsAvailableForRefinement);
+      throw PostTranscriptionError(PostTranscriptionIssue.missingAudio);
     }
     final run = request.run;
     run?.checkCancelled();
@@ -309,8 +311,8 @@ class SenseVoiceFullTextRefinementService implements FullTextRefinementService {
     final modelFiles = runtimeFiles == null
         ? modelResolver == null
               ? _resolveBundledModelFiles()
-              : throw StateError(
-                  l10n.sensevoiceIsNotInstalledYourLiveTranscript,
+              : throw PostTranscriptionError(
+                  PostTranscriptionIssue.missingModel,
                 )
         : _BundledModelFiles(
             modelId: runtimeFiles.modelId,
@@ -379,7 +381,9 @@ class SenseVoiceFullTextRefinementService implements FullTextRefinementService {
             'modelId': senseVoiceFullTextModelId,
             'sourceAudioSamples': sourceAudioSamples,
             'createdAt': DateTime.now().toUtc().toIso8601String(),
-            'message': '$error',
+            'message': error is PostTranscriptionError
+                ? error.issue.name
+                : 'transcriptionFailed',
           },
         );
       }
@@ -407,13 +411,15 @@ List<FullTextRefinementRange> _gapRanges(
             chunk.directory != request.directory ||
             chunk.sampleRate != 16000,
       )) {
-    throw StateError(l10n.gapSourceChanged);
+    throw PostTranscriptionError(PostTranscriptionIssue.gapChanged);
   }
   final ranges = index
       .uncovered(gap, request.timeline)
       .expand((p) => _fixedRanges(p.start, p.end))
       .toList(growable: false);
-  if (ranges.isEmpty) throw StateError(l10n.gapSourceChanged);
+  if (ranges.isEmpty) {
+    throw PostTranscriptionError(PostTranscriptionIssue.gapChanged);
+  }
   return ranges;
 }
 
@@ -823,7 +829,7 @@ _BundledModelFiles _resolveBundledModelFiles() {
   final tokensPath =
       '${flutterAssets.path}/$_senseVoiceAssetDirectory/$_tokensFileName';
   if (!File(modelPath).existsSync() || !File(tokensPath).existsSync()) {
-    throw StateError(l10n.theBundledSensevoiceFilesAreMissingReinstall);
+    throw PostTranscriptionError(PostTranscriptionIssue.missingModel);
   }
   return _BundledModelFiles(
     modelId: senseVoiceFullTextModelId,
@@ -1013,10 +1019,10 @@ Future<Map<String, dynamic>> _runSenseVoiceWorker(
       ? canonicalFullText
       : composeRefinedFullText(segments);
   if (fullText.trim().isEmpty) {
-    throw StateError(
+    throw PostTranscriptionError(
       message['gapOnly'] == true
-          ? l10n.gapNoSpeech
-          : l10n.sensevoiceDidNotProduceAUsableTranscript,
+          ? PostTranscriptionIssue.noGapSpeech
+          : PostTranscriptionIssue.noSpeech,
     );
   }
   final decodedSamples = ranges.fold<int>(
@@ -1350,7 +1356,7 @@ Float32List _readPcmRange(List<_WorkerChunk> chunks, _WorkerRange range) {
       file.setPositionSync(fileSampleOffset * 2);
       final bytes = file.readSync(sampleCount * 2);
       if (bytes.length != sampleCount * 2) {
-        throw StateError(l10n.incompletePcmChunk((chunk.path).toString()));
+        throw PostTranscriptionError(PostTranscriptionIssue.incompleteAudio);
       }
       final data = ByteData.sublistView(bytes);
       for (var index = 0; index < sampleCount; index += 1) {
@@ -1363,12 +1369,7 @@ Float32List _readPcmRange(List<_WorkerChunk> chunks, _WorkerRange range) {
     }
   }
   if (writeOffset != result.length) {
-    throw StateError(
-      l10n.audioGapDuringRefinementExpectedGot(
-        (result.length).toString(),
-        (writeOffset).toString(),
-      ),
-    );
+    throw PostTranscriptionError(PostTranscriptionIssue.incompleteAudio);
   }
   return result;
 }

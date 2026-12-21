@@ -34,7 +34,7 @@ class AudioImportGateway {
       'commitAudioImport',
       {'token': token, 'title': title},
     );
-    if (map == null) throw StateError(l10n.importDidNotReturnARecording);
+    if (map == null) throw StateError('Missing imported recording.');
     return SessionSummary.fromMap(map);
   }
 
@@ -62,8 +62,17 @@ class AudioImportGateway {
 }
 
 String audioImportError(Object error) => switch (error) {
-  PlatformException(code: 'audioCancelled') => l10n.audioImportCancelled,
-  PlatformException(code: 'audioSpace') => l10n.audioImportNoSpace,
-  PlatformException(code: 'audioExpired') => l10n.audioImportExpired,
+  PlatformException(code: 'transfer_busy') => l10n.transferBusy,
+  PlatformException(code: 'recording_active') => l10n.transferRecordingActive,
+  PlatformException(code: 'transfer_unavailable') => l10n.transferUnavailable,
+  PlatformException(code: 'audioInvalidTitle') => l10n.audioInvalidTitle,
+  PlatformException(
+    code: 'audioCancelled' || 'transfer_closed' || 'transfer_cancelled',
+  ) =>
+    l10n.audioImportCancelled,
+  PlatformException(code: 'audioSpace' || 'transfer_space') =>
+    l10n.audioImportNoSpace,
+  PlatformException(code: 'audioExpired' || 'transfer_expired') =>
+    l10n.audioImportExpired,
   _ => l10n.audioImportUnreadable,
 };

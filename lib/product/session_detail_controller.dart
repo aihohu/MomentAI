@@ -8,12 +8,12 @@ import 'package:momentai/l10n/app_localization.dart';
 import '../core/session/session_experience_gateway.dart';
 import '../core/session/session_transfer_gateway.dart';
 import '../domain/audio/playback_snapshot.dart';
+import '../domain/session/session_export_result.dart';
 import '../domain/session/session_summary.dart';
 import '../domain/speaker/speaker_diarization.dart';
 import '../domain/timeline/timeline_item.dart';
 import '../domain/timeline/transcription_gap.dart';
 import '../domain/transcript/refined_full_text.dart';
-import '../poc/poc_bridge.dart';
 import 'full_text_search.dart';
 import 'timeline_display_item.dart';
 
@@ -83,7 +83,7 @@ class SessionDetailController extends ChangeNotifier {
       const SpeakerDiarizationSnapshot.unavailable();
   Object? timelineError;
   Object? playbackError;
-  Object? exportError;
+  SessionTransferFailure? exportError;
   String? exportNotice;
   String? _tappedTimelineId;
   String? currentPlaybackItemId;
@@ -92,7 +92,7 @@ class SessionDetailController extends ChangeNotifier {
   bool loadingSpeakerDiarization = true;
   bool speakerDiarizationBusy = false;
   bool speakerAnalysisWasCancelled = false;
-  String? speakerEditError;
+  SpeakerIssue? speakerEditError;
   bool playbackBusy = false;
   static const playbackSpeeds = [0.75, 1.0, 1.25, 1.5, 2.0];
   double playbackSpeed = 1;
@@ -223,7 +223,7 @@ class SessionDetailController extends ChangeNotifier {
       speakerDiarization = SpeakerDiarizationSnapshot(
         status: SpeakerDiarizationStatus.failed,
         document: previous,
-        message: '$error',
+        issue: SpeakerIssue.from(error, fallback: SpeakerIssue.unreadable),
       );
     } finally {
       _speakerProgressTimer?.cancel();
@@ -273,7 +273,7 @@ class SessionDetailController extends ChangeNotifier {
         status: SpeakerDiarizationStatus.failed,
         document: previousDocument,
         requestedSpeakerCount: requestedSpeakerCount,
-        message: '$error',
+        issue: SpeakerIssue.from(error, fallback: SpeakerIssue.analysisFailed),
       );
     } finally {
       _speakerProgressTimer?.cancel();
@@ -354,7 +354,7 @@ class SessionDetailController extends ChangeNotifier {
       speakerDiarization = SpeakerDiarizationSnapshot(
         status: SpeakerDiarizationStatus.failed,
         document: previous.document,
-        message: '$error',
+        issue: SpeakerIssue.from(error, fallback: SpeakerIssue.removeFailed),
       );
     } finally {
       speakerDiarizationBusy = false;
@@ -397,7 +397,10 @@ class SessionDetailController extends ChangeNotifier {
       );
       return true;
     } catch (error) {
-      speakerEditError = '$error';
+      speakerEditError = SpeakerIssue.from(
+        error,
+        fallback: SpeakerIssue.editFailed,
+      );
       try {
         final latest = await gateway.speakerDiarization(session.directory);
         if (latest.document != null) speakerDiarization = latest;
@@ -422,10 +425,10 @@ class SessionDetailController extends ChangeNotifier {
         next.document?.toMap,
       );
       fullTextRefinement = next;
-    } catch (error) {
+    } catch (_) {
       fullTextRefinement = FullTextRefinementSnapshot(
         status: FullTextRefinementStatus.failed,
-        message: '$error',
+        message: l10n.postRunFailed,
       );
     } finally {
       _resetProjection();
@@ -661,6 +664,7 @@ class SessionDetailController extends ChangeNotifier {
       return;
     }
     exporting = true;
+    exportResult = null;
     exportError = null;
     exportNotice = null;
     notifyListeners();
@@ -669,7 +673,10 @@ class SessionDetailController extends ChangeNotifier {
       final result = await gateway.exportSession(session.directory);
       if (!_disposed && version == _exportVersion) exportResult = result;
     } catch (error) {
-      exportError = error;
+      exportError = SessionTransferFailure.from(
+        error,
+        SessionTransferFailure.exportFile,
+      );
     } finally {
       exporting = false;
       if (!_disposed) notifyListeners();
@@ -692,7 +699,10 @@ class SessionDetailController extends ChangeNotifier {
     try {
       await gateway.shareExport(result.archivePath);
     } catch (error) {
-      exportError = error;
+      exportError = SessionTransferFailure.from(
+        error,
+        SessionTransferFailure.share,
+      );
     } finally {
       sharing = false;
       if (!_disposed) notifyListeners();
@@ -729,7 +739,10 @@ class SessionDetailController extends ChangeNotifier {
         readingText: readingText,
       );
     } catch (error) {
-      exportError = error;
+      exportError = SessionTransferFailure.from(
+        error,
+        SessionTransferFailure.share,
+      );
     } finally {
       sharing = false;
       if (!_disposed) notifyListeners();
@@ -749,6 +762,7 @@ class SessionDetailController extends ChangeNotifier {
     exportError = null;
     exportNotice = null;
     notifyListeners();
+    var operation = SessionTransferFailure.readText;
     try {
       await _awaitShareText();
       if (_disposed) return;
@@ -757,10 +771,11 @@ class SessionDetailController extends ChangeNotifier {
         readingText: _readingText,
       );
       if (_disposed) return;
+      operation = SessionTransferFailure.copyText;
       await Clipboard.setData(ClipboardData(text: text));
       exportNotice = l10n.transcriptCopiedPasteItIntoAnotherApp;
     } catch (error) {
-      exportError = error;
+      exportError = SessionTransferFailure.from(error, operation);
     } finally {
       sharing = false;
       if (!_disposed) notifyListeners();

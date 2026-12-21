@@ -9,6 +9,11 @@ python scripts/dev.py check
 python scripts/dev.py test
 ```
 
+Run `flutter test --no-pub test/product_*_test.dart` for the product suites.
+[Shell tests](../test/product_shell_test.dart) cover home and cross-page flows.
+The other suites group tests by feature. Native iOS recovery cases live in
+[RecoveryTests.swift](../ios/RunnerTests/RecoveryTests.swift).
+
 Shared tests exercise observable behavior with synthetic data and fake providers;
 they do not install apps, record audio, or call AI services. Generate deterministic
 archive fixtures with `python scripts/generate_m2_contract_fixtures.py` and review

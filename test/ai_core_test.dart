@@ -220,6 +220,7 @@ void main() {
       'uses complete current text and only six same-version successful turns',
       () {
         final source = _source('当前精修全文');
+        final target = _credentials().configuration;
         final runs = <AiRun>[
           _run('stale', sourceFingerprint: _source('旧文字').fingerprint),
           _run(
@@ -229,21 +230,32 @@ void main() {
           ),
           for (var index = 0; index < 8; index++)
             _run('$index', sourceFingerprint: source.fingerprint),
+          AiRun.fromMap({
+            ..._run('other', sourceFingerprint: source.fingerprint).toMap(),
+            'endpoint': 'https://other.example.test/v1/chat/completions',
+          }),
         ];
         final request = AiPreparedRequest.create(
-          credentials: _credentials(),
+          configuration: _credentials().configuration,
           source: source,
           kind: AiRunKind.chat,
           document: AiDocument(
             'session_1',
             runs,
-            conversations: [_conversation()],
+            conversations: [
+              _conversation().copyWith(
+                serviceId: target.serviceId,
+                modelProfileId: target.modelProfileId,
+                sentTarget: target.chatDestination,
+              ),
+            ],
           ),
           question: '现在的结论？',
           conversationId: 'conversation-1',
         );
         expect(request.historyCount, 6);
-        expect(request.omittedHistoryCount, 4);
+        expect(request.omittedHistoryCount, 5);
+        expect(request.preview, isNot(contains('问题 other')));
         expect(request.preview, contains('当前精修全文'));
         expect(request.preview, isNot(contains('旧文字')));
         expect(
@@ -261,7 +273,7 @@ void main() {
     test('keeps complete long input without an app context cap', () {
       final text = '${List.filled(130000, '字').join()}结束标记';
       final request = AiPreparedRequest.create(
-        credentials: _credentials(),
+        configuration: _credentials().configuration,
         source: _source(text),
         kind: AiRunKind.summary,
         document: AiDocument('session_1', const []),
@@ -275,7 +287,7 @@ void main() {
 
     test('summary requests the stable editorial Markdown structure', () {
       final request = AiPreparedRequest.create(
-        credentials: _credentials(),
+        configuration: _credentials().configuration,
         source: _source('待总结的记录'),
         kind: AiRunKind.summary,
         document: AiDocument('session_1', const []),
@@ -645,11 +657,7 @@ void main() {
         );
         expect(provider.calls, 0);
         expect(
-          engine.matchesSummaryPreview(
-            next,
-            source,
-            next.credentials.configuration,
-          ),
+          engine.matchesSummaryPreview(next, source, next.configuration),
           isTrue,
         );
         await engine.run(next, consent: true);
@@ -804,7 +812,7 @@ void main() {
         conversations: [_conversation()],
       );
       final chat = AiPreparedRequest.create(
-        credentials: _credentials(),
+        configuration: _credentials().configuration,
         source: snapshot,
         kind: AiRunKind.chat,
         document: document,
@@ -817,7 +825,7 @@ void main() {
       expect(citation.segmentId, 'post-6400-0');
       expect(chat.preview, isNot(contains('post-6400-0')));
       final summary = AiPreparedRequest.create(
-        credentials: _credentials(),
+        configuration: _credentials().configuration,
         source: snapshot,
         kind: AiRunKind.summary,
         document: document,

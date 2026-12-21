@@ -6,17 +6,23 @@ import 'package:flutter/material.dart';
 import '../../core/asr/stage1_transcription_controller.dart';
 import '../../core/asr/transcription_provider.dart';
 import '../../core/playback/stage1_playback_controller.dart';
+import '../../core/session/recording_ports.dart';
+import '../../core/session/session_transfer_gateway.dart';
+import '../../domain/session/session_export_result.dart';
 import '../../domain/timeline/timeline_item.dart';
-import '../../poc/poc_bridge.dart';
+import '../../l10n/app_localization.dart';
 
+/// Internal timeline diagnostics. Render typed state instead of worker logs.
 class Stage1TimelineCard extends StatefulWidget {
   const Stage1TimelineCard({
     super.key,
+    required this.exporter,
     required this.controller,
     this.playbackController,
     this.playbackEnabled = true,
   });
 
+  final SessionExportPort exporter;
   final Stage1TranscriptionController controller;
   final Stage1PlaybackController? playbackController;
   final bool playbackEnabled;
@@ -31,7 +37,7 @@ class _Stage1TimelineCardState extends State<Stage1TimelineCard> {
   String? _timelineDirectory;
   var _exporting = false;
   SessionExportResult? _export;
-  String? _exportError;
+  SessionTransferFailure? _exportError;
 
   @override
   void initState() {
@@ -100,7 +106,7 @@ class _Stage1TimelineCardState extends State<Stage1TimelineCard> {
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
-                    'Stage 1 · 本地转写',
+                    context.strings.onDeviceSpeech,
                     style: Theme.of(context).textTheme.titleMedium,
                   ),
                 ),
@@ -109,7 +115,7 @@ class _Stage1TimelineCardState extends State<Stage1TimelineCard> {
             ),
             const SizedBox(height: 8),
             Text(
-              state.message ?? _statusDescription(state.status),
+              _statusDescription(state.status),
               style: Theme.of(context).textTheme.bodySmall,
             ),
             const SizedBox(height: 8),
@@ -117,38 +123,36 @@ class _Stage1TimelineCardState extends State<Stage1TimelineCard> {
               spacing: 16,
               runSpacing: 6,
               children: [
-                Text('ASR 队列 ${state.pendingChunks}/4'),
-                Text('已转写 ${_duration(state.lastTranscribedSample ~/ 16)}'),
+                Text('ASR queue ${state.pendingChunks}/4'),
+                Text(
+                  'Transcribed ${_duration(state.lastTranscribedSample ~/ 16)}',
+                ),
                 if (controller.catchUpRequired)
                   const Text(
-                    '待离线补齐',
+                    'Catch-up needed',
                     style: TextStyle(color: Color(0xFFC98B35)),
                   ),
                 if (controller.recoveryCatchUpInProgress)
                   const Text(
-                    '恢复补转写中',
+                    'Recovery catch-up in progress',
                     style: TextStyle(color: Color(0xFFC98B35)),
                   ),
               ],
             ),
-            if (controller.recoveryStatus != null) ...[
-              const SizedBox(height: 8),
-              Text(
-                controller.recoveryStatus!,
-                style: Theme.of(context).textTheme.bodySmall,
-              ),
-            ],
             if (controller.partial?.text.isNotEmpty == true) ...[
               const Divider(height: 24),
-              Text('实时草稿', style: Theme.of(context).textTheme.labelLarge),
+              Text(
+                context.strings.liveTranscript,
+                style: Theme.of(context).textTheme.labelLarge,
+              ),
               const SizedBox(height: 4),
               Text(controller.partial!.text),
             ],
             if (controller.error != null) ...[
               const SizedBox(height: 10),
               Text(
-                controller.error!,
-                style: const TextStyle(color: Color(0xFF9B3A2D)),
+                context.strings.transcriptionUnavailable,
+                style: TextStyle(color: Theme.of(context).colorScheme.error),
               ),
             ],
             if (controller.faultControlsAvailable) ...[
@@ -173,7 +177,7 @@ class _Stage1TimelineCardState extends State<Stage1TimelineCard> {
                 onExport: () => _exportAndShare(timelineDirectory),
                 onShare: _export == null
                     ? null
-                    : () => _share(_export!.archivePath),
+                    : () => _share(timelineDirectory, _export!.archivePath),
               ),
             ],
             if (timeline.isNotEmpty) ...[
@@ -182,7 +186,7 @@ class _Stage1TimelineCardState extends State<Stage1TimelineCard> {
                 children: [
                   Expanded(
                     child: Text(
-                      '原始时间线',
+                      context.strings.liveTimeline,
                       style: Theme.of(context).textTheme.titleSmall,
                     ),
                   ),
@@ -217,7 +221,9 @@ class _Stage1TimelineCardState extends State<Stage1TimelineCard> {
                       _visibleItemCount += _pageSize;
                     }),
                     icon: const Icon(Icons.expand_more),
-                    label: Text('继续显示后续 ${timeline.length - shownCount} 项'),
+                    label: Text(
+                      'Show remaining items (${timeline.length - shownCount})',
+                    ),
                   ),
                 ),
             ],
@@ -231,31 +237,41 @@ class _Stage1TimelineCardState extends State<Stage1TimelineCard> {
     if (_exporting) return;
     setState(() {
       _exporting = true;
+      _export = null;
       _exportError = null;
     });
     try {
-      final exported = await widget.controller.bridge.exportSession(directory);
-      if (!mounted) return;
+      final exported = await widget.exporter.exportSession(directory);
+      if (!mounted || _timelineDirectory != directory) return;
       setState(() => _export = exported);
-      await _share(exported.archivePath, showFailureInline: false);
+      await _share(directory, exported.archivePath);
     } catch (error) {
-      if (mounted) setState(() => _exportError = '$error');
+      if (mounted && _timelineDirectory == directory) {
+        setState(
+          () => _exportError = SessionTransferFailure.from(
+            error,
+            SessionTransferFailure.exportFile,
+          ),
+        );
+      }
     } finally {
       if (mounted) setState(() => _exporting = false);
     }
   }
 
-  Future<void> _share(
-    String archivePath, {
-    bool showFailureInline = true,
-  }) async {
+  Future<void> _share(String directory, String archivePath) async {
+    if (_exportError != null) setState(() => _exportError = null);
     try {
-      await widget.controller.bridge.shareExport(archivePath);
+      await widget.exporter.shareExport(archivePath);
     } catch (error) {
-      if (mounted && showFailureInline) {
-        setState(() => _exportError = '分享失败：$error');
+      if (mounted && _timelineDirectory == directory) {
+        setState(
+          () => _exportError = SessionTransferFailure.from(
+            error,
+            SessionTransferFailure.share,
+          ),
+        );
       }
-      if (!showFailureInline) rethrow;
     }
   }
 }
@@ -273,7 +289,7 @@ class _ExportControls extends StatelessWidget {
   final bool exporting;
   final bool enabled;
   final SessionExportResult? result;
-  final String? error;
+  final SessionTransferFailure? error;
   final VoidCallback onExport;
   final VoidCallback? onShare;
 
@@ -288,18 +304,18 @@ class _ExportControls extends StatelessWidget {
           const SizedBox(width: 8),
           Expanded(
             child: Text(
-              'S1.4 · 可移植导出',
+              context.strings.shareAndExport,
               style: Theme.of(context).textTheme.titleSmall,
             ),
           ),
-          if (result != null) const Text('已生成'),
+          if (result != null) Text(context.strings.completed),
         ],
       ),
       const SizedBox(height: 6),
       Text(
         enabled
-            ? '生成 Markdown、JSON/JSONL、标准 WAV、原图和带完整性清单的 .momentai。'
-            : '正常停止并等待 ASR 收尾后才能导出；导出不会修改原始事实数据。',
+            ? 'Create a .momentai archive with Markdown, JSON/JSONL, WAV, original photos and an integrity manifest.'
+            : 'Stop recording and wait for ASR to finish before exporting.',
         style: Theme.of(context).textTheme.bodySmall,
       ),
       const SizedBox(height: 10),
@@ -316,14 +332,18 @@ class _ExportControls extends StatelessWidget {
                     child: CircularProgressIndicator(strokeWidth: 2),
                   )
                 : const Icon(Icons.inventory_2_outlined),
-            label: Text(exporting ? '正在校验并打包…' : '生成并分享 .momentai'),
+            label: Text(
+              exporting
+                  ? context.strings.creatingAndVerifyingExport
+                  : context.strings.shareMomentAI,
+            ),
           ),
           if (result != null)
             OutlinedButton.icon(
               key: const Key('stage1-share-export'),
               onPressed: exporting ? null : onShare,
               icon: const Icon(Icons.share_outlined),
-              label: const Text('再次分享'),
+              label: Text(context.strings.homeShare),
             ),
         ],
       ),
@@ -332,7 +352,7 @@ class _ExportControls extends StatelessWidget {
         Text(
           key: const Key('stage1-export-summary'),
           '${_duration(result!.durationMs)} · '
-          '${result!.transcriptCount} 条转写 · ${result!.imageCount} 张图片 · '
+          '${context.strings.entries(result!.transcriptCount.toString())} · ${context.strings.photos(result!.imageCount.toString())} · '
           '${_fileSize(result!.archiveByteCount)}',
           style: Theme.of(context).textTheme.bodySmall,
         ),
@@ -347,9 +367,9 @@ class _ExportControls extends StatelessWidget {
       if (error != null) ...[
         const SizedBox(height: 8),
         Text(
-          '导出失败：$error',
+          error!.message,
           key: const Key('stage1-export-error'),
-          style: const TextStyle(color: Color(0xFF9B3A2D)),
+          style: TextStyle(color: Theme.of(context).colorScheme.error),
         ),
       ],
     ],
@@ -373,15 +393,17 @@ class _ResilienceConsole extends StatelessWidget {
           children: [
             const Icon(Icons.science_outlined, size: 20),
             const SizedBox(width: 8),
-            Text(
-              'ASR 韧性测试 · Profile Only',
-              style: Theme.of(context).textTheme.titleSmall,
+            Expanded(
+              child: Text(
+                'ASR resilience tests',
+                style: Theme.of(context).textTheme.titleSmall,
+              ),
             ),
           ],
         ),
         const SizedBox(height: 6),
         Text(
-          '只终止或拖慢真实 sherpa Worker；录音持久化不会等待这些操作。请为三项测试分别新建 Session。',
+          'Each test affects the sherpa worker only. Use separate recordings for crash, missing model and delay tests.',
           style: Theme.of(context).textTheme.bodySmall,
         ),
         const SizedBox(height: 10),
@@ -395,7 +417,7 @@ class _ResilienceConsole extends StatelessWidget {
                   ? () => _run(context, controller.injectWorkerCrashForTest)
                   : null,
               icon: const Icon(Icons.power_settings_new),
-              label: const Text('终止真实 Worker'),
+              label: const Text('Terminate worker'),
             ),
             OutlinedButton.icon(
               key: const Key('stage1-missing-model'),
@@ -403,7 +425,7 @@ class _ResilienceConsole extends StatelessWidget {
                   ? () => _run(context, controller.injectMissingModelForTest)
                   : null,
               icon: const Icon(Icons.folder_off_outlined),
-              label: const Text('缺失模型重启'),
+              label: const Text('Restart without model'),
             ),
             OutlinedButton.icon(
               key: const Key('stage1-restore-model'),
@@ -411,7 +433,7 @@ class _ResilienceConsole extends StatelessWidget {
                   ? () => _run(context, controller.restoreModelForTest)
                   : null,
               icon: const Icon(Icons.settings_backup_restore),
-              label: const Text('恢复真实模型'),
+              label: const Text('Restore model'),
             ),
             OutlinedButton.icon(
               key: const Key('stage1-toggle-delay'),
@@ -419,20 +441,24 @@ class _ResilienceConsole extends StatelessWidget {
                   ? () => _run(context, controller.toggleForcedOverflowForTest)
                   : null,
               icon: Icon(delayActive ? Icons.speed : Icons.hourglass_bottom),
-              label: Text(delayActive ? '恢复正常速度' : '强制延迟 2.5 秒'),
+              label: Text(delayActive ? 'Reset speed' : 'Delay 2.5 s'),
             ),
           ],
         ),
         if (controller.faultStatus != null) ...[
           const SizedBox(height: 8),
           Text(
-            controller.faultStatus!,
+            controller.faultOperationInProgress
+                ? 'Applying ASR test…'
+                : 'Missing-model test ${modelFaultActive ? 'on' : 'off'} · delay ${controller.forcedProcessingDelayMs} ms',
             style: Theme.of(context).textTheme.bodySmall,
           ),
         ],
         if (controller.activeSessionId == null) ...[
           const SizedBox(height: 8),
-          const Text('先开始录音，按钮才会启用。'),
+          Text(
+            context.strings.startRecordingBeforeInjectingATranscriptionFault,
+          ),
         ],
       ],
     );
@@ -444,11 +470,11 @@ class _ResilienceConsole extends StatelessWidget {
   ) async {
     try {
       await operation();
-    } catch (error) {
+    } catch (_) {
       if (!context.mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('ASR 韧性操作失败：$error')));
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(context.strings.operationFailedTryAgain)),
+      );
     }
   }
 }
@@ -463,7 +489,9 @@ class _TimelineRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Semantics(
     button: onPlay != null,
-    label: onPlay == null ? null : '从 ${_duration(item.atMs)} 开始播放',
+    label: onPlay == null
+        ? null
+        : '${context.strings.playFromHere} · ${_duration(item.atMs)}',
     child: Padding(
       key: ValueKey('timeline-${item.playbackId}'),
       padding: const EdgeInsets.only(bottom: 10),
@@ -567,29 +595,30 @@ class _PlaybackControlsState extends State<_PlaybackControls> {
             const SizedBox(width: 8),
             Expanded(
               child: Text(
-                'S1.3 · 原始音频播放',
+                context.strings.originalAudio,
                 style: Theme.of(context).textTheme.titleSmall,
               ),
             ),
-            if (prepared) Text(_playbackStateLabel(snapshot.state)),
+            if (prepared)
+              Text(_playbackStateLabel(snapshot.state, context.strings)),
           ],
         ),
         const SizedBox(height: 6),
         Text(
           widget.enabled
               ? prepared
-                    ? '已选中 ${snapshot.anchorType} 锚点；拖动进度条以 sample clock 精确跳转。'
-                    : '点击任一转写、文字随想、图片或 Bookmark，从其事实锚点开始播放。'
-              : '录音进行中不启动回放；正常停止后可点击时间线。',
+                    ? 'Anchor ${snapshot.anchorType} · drag to seek by sample offset.'
+                    : 'Tap a transcript, note, photo or bookmark to play from its saved sample offset.'
+              : context.strings.playbackIsAvailableAfterRecording,
           style: Theme.of(context).textTheme.bodySmall,
         ),
         if (prepared) ...[
           const SizedBox(height: 8),
           Text(
             key: const Key('playback-output-route'),
-            '输出：${_playbackOutputLabel(snapshot.outputPortType, snapshot.outputPortName)}'
-            ' · 系统音量 ${(snapshot.outputVolume * 100).round()}%'
-            ' · 响度增强 +${snapshot.signalGainDb.toStringAsFixed(1)} dB',
+            'Output ${_playbackOutputLabel(snapshot.outputPortType, snapshot.outputPortName)}'
+            ' · volume ${(snapshot.outputVolume * 100).round()}%'
+            ' · gain +${snapshot.signalGainDb.toStringAsFixed(1)} dB',
             style: Theme.of(context).textTheme.labelMedium,
           ),
           const SizedBox(height: 4),
@@ -601,7 +630,9 @@ class _PlaybackControlsState extends State<_PlaybackControls> {
                     ? () => unawaited(controller.toggle())
                     : null,
                 icon: Icon(snapshot.isPlaying ? Icons.pause : Icons.play_arrow),
-                tooltip: snapshot.isPlaying ? '暂停' : '播放',
+                tooltip: snapshot.isPlaying
+                    ? context.strings.pausePlayback
+                    : context.strings.resumePlayback,
               ),
               const SizedBox(width: 6),
               Expanded(
@@ -631,7 +662,7 @@ class _PlaybackControlsState extends State<_PlaybackControls> {
                     ? () => unawaited(controller.stop())
                     : null,
                 icon: const Icon(Icons.stop),
-                tooltip: '停止播放',
+                tooltip: context.strings.stopPlayback,
               ),
             ],
           ),
@@ -646,8 +677,8 @@ class _PlaybackControlsState extends State<_PlaybackControls> {
         if (controller.error != null) ...[
           const SizedBox(height: 6),
           Text(
-            '播放失败：${controller.error}',
-            style: const TextStyle(color: Color(0xFF9B3A2D)),
+            context.strings.playbackFailedOriginalContentIsUnchanged,
+            style: TextStyle(color: Theme.of(context).colorScheme.error),
           ),
         ],
       ],
@@ -703,7 +734,7 @@ class _TimelineContent extends StatelessWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text(_eventLabel(item.type)),
+              Text(_eventLabel(item.type, context.strings)),
               if (item.isThought && item.text.isNotEmpty) ...[
                 const SizedBox(height: 4),
                 Text(item.text),
@@ -750,50 +781,55 @@ bool _isVisibleTimelineItem(TimelineItem item) =>
 bool _isPlayableItem(TimelineItem item) =>
     item.isTranscript || !item.isCaptureEvent || item.isCommitted;
 
-String _playbackStateLabel(String state) => switch (state) {
-  'playing' => '播放中',
-  'paused' => '已暂停',
-  'completed' => '已播完',
-  'failed' => '播放失败',
-  _ => '待播放',
-};
+String _playbackStateLabel(String state, AppLocalizations strings) =>
+    switch (state) {
+      'playing' => strings.playing,
+      'paused' => strings.paused,
+      'completed' => strings.completed,
+      'failed' => strings.failed,
+      _ => strings.tapToListen,
+    };
 
 String _playbackOutputLabel(String portType, String portName) {
   final normalized = portType.toLowerCase();
-  if (normalized.contains('speaker')) return '扬声器';
-  if (normalized.contains('receiver')) return '听筒';
+  if (normalized.contains('speaker')) return 'Speaker';
+  if (normalized.contains('receiver')) return 'Receiver';
   if (normalized.contains('headphone') || normalized.contains('headset')) {
-    return '耳机${portName.isEmpty ? '' : '（$portName）'}';
+    return 'Headphones${portName.isEmpty ? '' : ' ($portName)'}';
   }
   if (normalized.contains('bluetooth')) {
-    return '蓝牙${portName.isEmpty ? '' : '（$portName）'}';
+    return 'Bluetooth${portName.isEmpty ? '' : ' ($portName)'}';
   }
   if (normalized.contains('airplay')) {
-    return 'AirPlay${portName.isEmpty ? '' : '（$portName）'}';
+    return 'AirPlay${portName.isEmpty ? '' : ' ($portName)'}';
   }
   return portName.isNotEmpty
       ? portName
-      : (portType.isNotEmpty ? portType : '检测中');
+      : (portType.isNotEmpty ? portType : 'Detecting');
 }
 
 String _statusLabel(TranscriptionWorkerStatus status) => switch (status) {
-  TranscriptionWorkerStatus.uninitialized => '未初始化',
-  TranscriptionWorkerStatus.loadingModel => '加载模型',
-  TranscriptionWorkerStatus.ready => '已就绪',
-  TranscriptionWorkerStatus.transcribing => '转写中',
-  TranscriptionWorkerStatus.catchUpRequired => '待补齐',
-  TranscriptionWorkerStatus.failed => '转写失败',
-  TranscriptionWorkerStatus.disposed => '已关闭',
+  TranscriptionWorkerStatus.uninitialized => 'Idle',
+  TranscriptionWorkerStatus.loadingModel => 'Loading',
+  TranscriptionWorkerStatus.ready => 'Ready',
+  TranscriptionWorkerStatus.transcribing => 'Transcribing',
+  TranscriptionWorkerStatus.catchUpRequired => 'Catch-up',
+  TranscriptionWorkerStatus.failed => 'Failed',
+  TranscriptionWorkerStatus.disposed => 'Closed',
 };
 
 String _statusDescription(TranscriptionWorkerStatus status) => switch (status) {
-  TranscriptionWorkerStatus.uninitialized => '正在启动独立 ASR Worker。',
-  TranscriptionWorkerStatus.loadingModel => '首次启动会复制并加载本地普通话模型。',
-  TranscriptionWorkerStatus.ready => '本地普通话模型已就绪，录音不会等待 ASR。',
-  TranscriptionWorkerStatus.transcribing => '正在消费已提交 Chunk，录音持久化保持独立。',
-  TranscriptionWorkerStatus.catchUpRequired => '实时队列有缺口，音频安全，停止后需要补转写。',
-  TranscriptionWorkerStatus.failed => '本地转写不可用，录音与保存不受影响。',
-  TranscriptionWorkerStatus.disposed => 'ASR Worker 已释放。',
+  TranscriptionWorkerStatus.uninitialized => 'Starting the ASR worker.',
+  TranscriptionWorkerStatus.loadingModel => 'Loading the local speech model.',
+  TranscriptionWorkerStatus.ready =>
+    'Local model ready. Audio capture runs independently.',
+  TranscriptionWorkerStatus.transcribing =>
+    'Processing committed chunks without blocking capture.',
+  TranscriptionWorkerStatus.catchUpRequired =>
+    'ASR queue gap detected. Catch-up runs after recording.',
+  TranscriptionWorkerStatus.failed =>
+    'Local transcription unavailable. Audio capture is independent.',
+  TranscriptionWorkerStatus.disposed => 'ASR worker released.',
 };
 
 IconData _statusIcon(TranscriptionWorkerStatus status) => switch (status) {
@@ -804,40 +840,41 @@ IconData _statusIcon(TranscriptionWorkerStatus status) => switch (status) {
   _ => Icons.downloading_outlined,
 };
 
-String _eventLabel(String type) => switch (type) {
-  'photo' => '拍摄照片',
-  'image' => '图片锚点',
-  'bookmark' => '重点 Bookmark',
-  'thought' => '我的随想 · 用户原文',
-  'audio_interruption_began' => '系统音频中断开始',
-  'audio_interruption_ended' => '系统音频中断结束',
-  'user_pause_began' => '用户暂停录音',
-  'user_pause_ended' => '用户继续或结束录音',
-  'session_recovered' => '应用恢复 Session',
-  'asr_worker_crash_injected' => '测试：终止真实 ASR Worker',
-  'asr_worker_crashed' => '真实 ASR Worker 已退出',
-  'asr_worker_restarted' => '真实 ASR Worker 已重建',
-  'asr_model_missing_injected' => '测试：注入缺失模型',
-  'asr_model_unavailable' => '真实模型初始化失败',
-  'asr_model_restored' => '真实模型已恢复',
-  'asr_queue_overflow' => '真实 ASR 队列已满',
-  'asr_catchup_started' => 'ASR 补转写开始',
-  'asr_catchup_completed' => 'ASR 补转写完成',
-  'asr_recovery_catchup_started' => '恢复 Session：ASR 补转写开始',
-  'asr_recovery_catchup_completed' => '恢复 Session：ASR 补转写完成',
+String _eventLabel(String type, AppLocalizations strings) => switch (type) {
+  'photo' => strings.photo,
+  'image' => 'Image anchor',
+  'bookmark' => strings.highlight,
+  'thought' => strings.textNote,
+  'audio_interruption_began' => strings.systemAudioInterrupted,
+  'audio_interruption_ended' => strings.systemAudioRestored,
+  'user_pause_began' => strings.recordingPaused,
+  'user_pause_ended' => 'Recording resumed or stopped',
+  'session_recovered' => strings.unfinishedRecordingSafelyRecovered,
+  'asr_worker_crash_injected' => 'ASR termination injected',
+  'asr_worker_crashed' => 'ASR worker exited',
+  'asr_worker_restarted' => 'ASR worker restarted',
+  'asr_model_missing_injected' => 'Missing model injected',
+  'asr_model_unavailable' => 'Model initialization failed',
+  'asr_model_restored' => 'Model restored',
+  'asr_queue_overflow' => 'ASR queue full',
+  'asr_catchup_started' => 'ASR catch-up started',
+  'asr_catchup_completed' => 'ASR catch-up complete',
+  'asr_recovery_catchup_started' => 'Recovery catch-up started',
+  'asr_recovery_catchup_completed' => 'Recovery catch-up complete',
   _ => type,
 };
 
 String _captureStateLabel(TimelineItem item) => switch (item.captureState) {
   'committed' =>
     item.isImage
-        ? '图片与锚点已原子提交'
+        ? 'Image and anchor committed together'
         : item.isThought
-        ? '文字与锚点已原子提交'
-        : '锚点已提交',
-  'pending' => '正在持久化',
-  'failed' => '提交失败 · ${item.assetState.isEmpty ? '无有效资产' : item.assetState}',
-  'tombstoned' => '已删除',
+        ? 'Text and anchor committed together'
+        : 'Anchor committed',
+  'pending' => 'Saving',
+  'failed' =>
+    'Commit failed · ${item.assetState.isEmpty ? 'no valid asset' : item.assetState}',
+  'tombstoned' => 'Deleted',
   _ => item.captureState,
 };
 

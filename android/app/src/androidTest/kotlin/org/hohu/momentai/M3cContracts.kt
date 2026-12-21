@@ -17,6 +17,26 @@ internal class M3cContracts(private val instrumentation: Instrumentation, privat
         val exports = File(temp, "Exports")
         val transfer = SessionArchive(context, root, exports, { 10_000_000_000 })
         try {
+            // Optional fresh, synthetic v1 fixture from the peer platform.
+            val incoming = File(context.cacheDir, "m3c-public-ios-import.momentai")
+            if (incoming.isFile) {
+                val peer = SessionArchive(
+                    context,
+                    File(temp, "peer").apply { mkdirs() },
+                    File(temp, "peer exports"),
+                    { 10_000_000_000 }
+                )
+                val preview = incoming.inputStream().use { peer.prepare(it, incoming.name) }
+                val imported = peer.commit(preview.str("token"), false)
+                val exported = peer.export(imported.str("directory"))
+                val source = StoredSessionZip(incoming).use { it.extract(File(temp, "ios-source")) }
+                check(StoredSessionZip.sha(File(exported.str("audioPath"))) == source.getValue("audio/session.wav")["sha256"])
+                File(exported.str("archivePath")).copyTo(
+                    File(context.cacheDir, "m3c-public-ios-return.momentai"),
+                    overwrite = true
+                )
+                checks += "fresh_peer_export_import_preserves_audio"
+            }
             audioImportContracts(File(temp, "AudioSessions").apply { mkdirs() })
             val golden = fixture("speaker-text-v1.json").use {
                 SessionStore.jsonMap(org.json.JSONObject(it.bufferedReader().readText()))
@@ -40,13 +60,18 @@ internal class M3cContracts(private val instrumentation: Instrumentation, privat
             }
             check(SessionStore.list(root).isEmpty())
             checks += "invalid_zip_and_speaker_fixtures_never_create_session"
+            check(
+                runCatching {
+                    fixture("legacy-v1.momentai").use { transfer.prepare(it, "legacy.txt") }
+                }.exceptionOrNull()?.transferCode() == "transfer_unsupported"
+            )
             val legacy = fixture("legacy-v1.momentai").use {
                 transfer.prepare(it, "legacy.momentai")
             }
             check(legacy["conflict"] == false)
             transfer.cancel()
             check(
-                runCatching { transfer.commit(legacy.str("token"), false) }.isFailure &&
+                runCatching { transfer.commit(legacy.str("token"), false) }.exceptionOrNull()?.transferCode() == "transfer_expired" &&
                     SessionStore.list(root).isEmpty()
             )
             checks += "cancel_import_invalidates_token_without_creating_record"
@@ -82,7 +107,9 @@ internal class M3cContracts(private val instrumentation: Instrumentation, privat
                 transfer.prepare(it, "speaker.momentai")
             }
             check(conflict["conflict"] == true)
-            check(runCatching { transfer.commit(conflict.str("token"), false) }.isFailure)
+            check(
+                runCatching { transfer.commit(conflict.str("token"), false) }.exceptionOrNull()?.transferCode() == "transfer_conflict"
+            )
             check(StoredSessionZip.sha(File(directory, "session.sqlite")) == before)
             val copy = transfer.commit(conflict.str("token"), true)
             check(
@@ -177,9 +204,9 @@ internal class M3cContracts(private val instrumentation: Instrumentation, privat
             check(
                 runCatching {
                     fixture("speaker-v1.momentai").use { low.prepare(it, "speaker.momentai") }
-                }.isFailure
+                }.exceptionOrNull()?.transferCode() == "transfer_space"
             )
-            check(runCatching { low.export(directory.path) }.isFailure)
+            check(runCatching { low.export(directory.path) }.exceptionOrNull()?.transferCode() == "transfer_space")
             checks += "insufficient_space_rejects_transfer_before_publication"
             val failingRoot = File(temp, "Failing").apply { mkdirs() }
             val failing =
@@ -331,7 +358,7 @@ internal class M3cContracts(private val instrumentation: Instrumentation, privat
         check(
             runCatching {
                 damaged.inputStream().use { transfer.prepare(it, damaged.name) }
-            }.isFailure
+            }.exceptionOrNull()?.transferCode() == "transfer_invalid"
         )
         checks += "semantic_tampering_unknown_capabilities_and_crc_damage_rejected"
         val noncanonical = File(temp, "noncanonical.momentai")

@@ -42,14 +42,13 @@ Future<void> main() async {
   late final SenseVoiceFullTextRefinementService fullTextRefinementService;
   late final Stage1TranscriptionController transcriptionController;
   late final SherpaSpeakerDiarizationService speakerDiarizationService;
+  bool transcriptionBusy() =>
+      transcriptionController.hasActiveWork ||
+      fullTextRefinementService.hasActiveJobs;
+
   final localModelManager = LocalModelManager(
     resourceBusy: () =>
-        transcriptionController.activeSessionId != null ||
-        transcriptionController.hasPendingRefinements ||
-        transcriptionController.recoveryCatchUpInProgress ||
-        transcriptionController.faultOperationInProgress ||
-        fullTextRefinementService.hasActiveJobs ||
-        speakerDiarizationService.hasActiveJobs,
+        transcriptionBusy() || speakerDiarizationService.hasActiveJobs,
   );
   fullTextRefinementService = SenseVoiceFullTextRefinementService(
     modelResolver: localModelManager,
@@ -90,13 +89,7 @@ Future<void> main() async {
   );
   speakerDiarizationService = SherpaSpeakerDiarizationService(
     modelResolver: localModelManager,
-    resourceBusy: () =>
-        transcriptionController.activeSessionId != null ||
-        transcriptionController.hasPendingRefinements ||
-        transcriptionController.recoveryCatchUpInProgress ||
-        transcriptionController.faultOperationInProgress ||
-        fullTextRefinementService.hasActiveJobs ||
-        localModelManager.hasOperation,
+    resourceBusy: () => transcriptionBusy() || localModelManager.hasOperation,
   );
   final playbackController = Stage1PlaybackController(bridge: bridge);
   final sessionRepository = NativeSessionRepository();

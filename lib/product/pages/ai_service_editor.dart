@@ -299,7 +299,7 @@ class _EditorState extends State<_ServiceEditor> with WidgetsBindingObserver {
     );
   }
 
-  Future<void> _save() async {
+  Future<void> _submit({bool remove = false}) async {
     if (_working) return;
     setState(() {
       _working = true;
@@ -307,6 +307,10 @@ class _EditorState extends State<_ServiceEditor> with WidgetsBindingObserver {
       _notice = null;
     });
     try {
+      if (remove) {
+        if (await widget.onDelete!() && mounted) Navigator.pop(context, true);
+        return;
+      }
       if (_standalone) {
         Navigator.pop(context, _model());
         return;
@@ -526,11 +530,8 @@ class _EditorState extends State<_ServiceEditor> with WidgetsBindingObserver {
             if (widget.onDelete != null)
               PopupMenuButton<String>(
                 key: const Key('ai-model-actions'),
-                onSelected: (_) async {
-                  if (await widget.onDelete!() && context.mounted) {
-                    Navigator.pop(context, true);
-                  }
-                },
+                enabled: !_working,
+                onSelected: (_) => _submit(remove: true),
                 itemBuilder: (_) => [
                   PopupMenuItem(value: 'remove', child: Text(s.deleteModel)),
                 ],
@@ -820,7 +821,7 @@ class _EditorState extends State<_ServiceEditor> with WidgetsBindingObserver {
                 ),
           action: FilledButton(
             key: Key(widget.modelOnly ? 'ai-save-model' : 'ai-save-settings'),
-            onPressed: _working ? null : _save,
+            onPressed: _working ? null : _submit,
             child: Text(
               widget.modelOnly ? s.saveModel : s.saveService,
               textAlign: TextAlign.center,

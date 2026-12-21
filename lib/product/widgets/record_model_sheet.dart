@@ -53,9 +53,10 @@ class _RecordModelSheetState extends State<RecordModelSheet> {
     } catch (error) {
       if (mounted) {
         setState(
-          () => _error = error is LocalModelOperationException
-              ? error.message
-              : l10n.recordModelRepairFailed,
+          () => _error = localModelFailureMessage(
+            error,
+            fallback: l10n.recordModelRepairFailed,
+          ),
         );
       }
     } finally {

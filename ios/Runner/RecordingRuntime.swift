@@ -1325,6 +1325,10 @@ final class RecordingRuntime {
   }
 
   private func snapshotLocked() throws -> [String: Any] {
+    try runtimeSnapshot(metadata: store?.snapshot())
+  }
+
+  private func runtimeSnapshot(metadata: [String: Any]?) -> [String: Any] {
     var snapshot: [String: Any] = [
       "state": state,
       "bailianRealtime": bailianRealtime,
@@ -1352,8 +1356,8 @@ final class RecordingRuntime {
         status: "running"
       )
     }
-    if let store {
-      snapshot.merge(try store.snapshot()) { current, new in
+    if let metadata {
+      snapshot.merge(metadata) { current, new in
         if current is NSNumber && new is NSNumber { return current }
         return new
       }
@@ -1364,7 +1368,7 @@ final class RecordingRuntime {
 
   private func emitState(extra: [String: Any] = [:]) {
     stateQueue.async {
-      var payload = (try? self.snapshotLocked()) ?? ["state": self.state]
+      var payload = self.runtimeSnapshot(metadata: self.store?.recordingEventMetadata())
       payload.merge(extra) { _, new in new }
       guard let handler = self.eventHandler else { return }
       DispatchQueue.main.async { handler(payload) }

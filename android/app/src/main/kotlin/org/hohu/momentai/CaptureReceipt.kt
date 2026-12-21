@@ -3,6 +3,7 @@ package org.hohu.momentai
 import android.util.AtomicFile
 import java.io.File
 import org.json.JSONObject
+import org.json.JSONTokener
 
 /** Durable native receipt, separate from canonical facts. Never inferred from UI time. */
 class CaptureReceipt(directory: File, private val sessionId: String) {
@@ -40,19 +41,31 @@ class CaptureReceipt(directory: File, private val sessionId: String) {
 
         // At most one 1600-sample read can cross the 200 ms checkpoint interval.
         const val MAX_UNCHECKPOINTED_SAMPLES = 4800L
+        private fun JSONObject.counter(key: String): Long {
+            val value = get(key)
+            require(value is Int || value is Long)
+            return (value as Number).toLong()
+        }
+
         fun read(directory: File): JSONObject? = runCatching {
-            val json =
-                JSONObject(
-                    AtomicFile(
-                        File(directory, "capture_receipt.json")
-                    ).openRead().bufferedReader().use {
-                        it.readText()
-                    }
+            val text = AtomicFile(File(directory, "capture_receipt.json")).openRead().use { input ->
+                require(input.channel.size() in 1..4096L)
+                input.bufferedReader().readText()
+            }
+            val parser = JSONTokener(text)
+            val json = parser.nextValue() as JSONObject
+            require(parser.nextClean().code == 0)
+            require(json.counter("version") == 1L && json.get("sessionId") == directory.name)
+            val received = json.counter("receivedSamples")
+            require(received in 0..9_007_199_254_740_991L)
+            require(json.counter("committedSamples") in 0..received)
+            require(json.counter("maxUncheckpointedSamples") == MAX_UNCHECKPOINTED_SAMPLES)
+            require(
+                json.optString("state") in setOf(
+                    "preparing", "recording", "pausing", "paused", "resuming",
+                    "interrupted", "finalizing", "completed", "completed_with_gaps"
                 )
-            require(json.getInt("version") == 1 && json.getString("sessionId") == directory.name)
-            require(json.getLong("receivedSamples") >= json.getLong("committedSamples"))
-            require(json.getLong("committedSamples") >= 0)
-            require(json.getLong("maxUncheckpointedSamples") == MAX_UNCHECKPOINTED_SAMPLES)
+            )
             json
         }.getOrNull()
     }

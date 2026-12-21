@@ -6,7 +6,6 @@ import 'package:momentai/core/ai/ai_models.dart';
 import 'package:momentai/core/ai/ai_ports.dart';
 import 'package:momentai/core/ai/ai_provider.dart';
 import 'package:momentai/core/ai/ai_request.dart';
-import 'package:momentai/core/ai/ai_session_engine.dart';
 import 'package:momentai/l10n/app_localization.dart';
 import 'package:momentai/product/ai_services.dart';
 import 'package:momentai/product/pages/ai_settings_page.dart';
@@ -89,12 +88,7 @@ void main() {
         provider: _Provider(),
         documentStore: (_) => store,
       );
-      final engine = AiSessionEngine(
-        sessionId: 'session_1',
-        provider: services.provider,
-        credentialStore: services.credentials,
-        documentStore: store,
-      );
+      final engine = services.createDetailEngine('session_1', store);
       addTearDown(engine.dispose);
       final navigator = GlobalKey<NavigatorState>();
       await tester.pumpWidget(

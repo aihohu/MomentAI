@@ -9,13 +9,19 @@
 | 依赖构造与应用入口 | [main.dart](../lib/main.dart) |
 | 产品导航与记录详情所有权 | [协调器](../lib/product/app_coordinator.dart)、[详情控制器](../lib/product/session_detail_controller.dart) |
 | 领域数据 | [domain](../lib/domain) |
-| 录音和播放方法及事件契约 | [PoCBridge](../lib/poc/poc_bridge.dart) |
+| 录音、转写和播放 | [业务接口](../lib/core/session/recording_ports.dart)、[原生适配器](../lib/poc/poc_bridge.dart) |
+| 本机语音模型 | [任务与切换](../lib/core/models/local_model_manager.dart)、[文件校验与安装](../lib/core/models/local_model_installer.dart) |
 | 记录增删改查和交换 | [repository](../lib/core/session/session_repository.dart)、[transfer gateway](../lib/core/session/session_transfer_gateway.dart) |
 | 原生持久化 | [Swift store](../ios/Runner/SessionStore.swift)、[Kotlin store](../android/app/src/main/kotlin/org/hohu/momentai/SessionStore.kt) |
 | AI 服务、凭据及文档存储 | [服务接线](../lib/product/ai_services.dart)、[AI core](../lib/core/ai) |
 
-历史命名 `PoCBridge` 仍被产品使用，并不是无用示例。沿产品控制器、Dart gateway、两端原生处理器追踪功能；
-只增加 Dart 方法不会实现平台能力。
+应用入口将 `NativePoCBridge` 注入各业务模块。控制器只依赖所需接口，例如转写通过
+`TranscriptionRuntime` 监听录音事件、读取已保存音频和读写时间线。故障注入归入 `RecordingDiagnostics`。
+更改平台能力时，同步核对 Dart 接口、适配器及两端原生处理器的通道名、字段和旧数据解析。
+
+[记录详情](../lib/product/pages/session_detail_page.dart)统一管理搜索、滚动定位和播放跟随。
+播放条、说话人分析和分享导出分别放在[独立组件](../lib/product/widgets)中。
+独立 AI 和记录对话共用[对话展示逻辑](../lib/product/ai_chat_presentation.dart)，各自管理页面状态。
 
 ## 持久化与音频边界
 
@@ -37,7 +43,7 @@ Android 录音在私有 no-backup 存储；iOS 录音使用 Application Support�
 详见[使用隐私说明](USAGE.zh-CN.md#功能与隐私)。
 
 - [百炼实时转写](../lib/core/asr/bailian_recording.dart)经用户授权后将麦克风音频发往所选 WSS 地址。暂停录音或撤销授权会停止后续发送。[录后转写](../lib/core/asr/post_transcription.dart)在设备上处理已保存的音频。
-- [文本请求](../lib/core/ai/ai_request.dart)只使用所选上下文。普通对话不附加记录库。启用自动总结后，符合条件的新录音使用保存时选定的总结模型。
+- [文本请求](../lib/core/ai/ai_request.dart)只使用所选上下文。对话仅附加用户明确关联的记录。用户主动切换模型或服务商后，下次发送仍可带上同一对话中最近的有效问答（最多 6 轮）。发送前重新核对目标配置。启用自动总结后，符合条件的新录音使用保存时选定的总结模型。
 - [模型连接](../lib/core/ai/ai_presets.dart)访问远程服务时使用 HTTPS。本地连接允许使用无密钥的明文 HTTP。凭据应保存在安全存储中，携带用户数据的请求应禁用重定向。
 
 服务商和文件分享目标是独立的信任边界。下载哈希用于核对模型文件，转写质量需另行验证。

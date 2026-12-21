@@ -63,6 +63,7 @@ class SessionSummary {
     this.isAudioImport = false,
     this.originalAudioName = '',
     this.hasTranscriptionGaps = false,
+    this.recoveryGapUnconfirmed = false,
     this.importedFromSessionId = '',
   });
 
@@ -85,6 +86,7 @@ class SessionSummary {
       bookmarkCount: _integer(map['bookmarkCount']),
       recoveryCount: _integer(map['recoveryCount']),
       hasConfirmedGaps: map['hasConfirmedGaps'] == true,
+      recoveryGapUnconfirmed: map['recoveryGapUnconfirmed'] == true,
       exportAvailable: map['exportAvailable'] == true,
       isAudioImport: map['isAudioImport'] == true,
       originalAudioName: map['originalAudioName']?.toString() ?? '',
@@ -108,6 +110,12 @@ class SessionSummary {
   final int bookmarkCount;
   final int recoveryCount;
   final bool hasConfirmedGaps;
+  // Local recovery evidence refines the label only. Portable status and the
+  // existing conservative processing and export rules remain unchanged.
+  final bool recoveryGapUnconfirmed;
+  bool get showAudioGapWarning =>
+      !recoveryGapUnconfirmed &&
+      (hasConfirmedGaps || status == SessionStatus.completedWithGaps);
   final bool hasTranscriptionGaps;
   final bool exportAvailable;
   final String importedFromSessionId;

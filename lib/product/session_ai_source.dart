@@ -77,6 +77,11 @@ AiSourceSnapshot sessionAiSource({
     preference: TimelineTextPreference.refined,
     includePostSegments: true,
   );
+  final layer = canonical.defaultTextLayer == TimelineTextLayer.refined
+      ? (canonical.availability == TimelineDisplayAvailability.partial
+            ? AiSourceLayer.partial
+            : AiSourceLayer.refined)
+      : AiSourceLayer.original;
   return AiSourceSnapshot(
     sessionId: session.sessionId,
     title: session.title.isEmpty ? l10n.untitledRecording : session.title,
@@ -94,11 +99,8 @@ AiSourceSnapshot sessionAiSource({
     speakerText: speakers == null
         ? null
         : speakerSessionText(canonical: canonical, document: speakers),
-    textLayer: canonical.defaultTextLayer == TimelineTextLayer.refined
-        ? (canonical.availability == TimelineDisplayAvailability.partial
-              ? l10n.refinedTextWithSomeOriginalSegments
-              : l10n.refinedText)
-        : l10n.originalTranscript,
+    layer: layer,
+    textLayer: layer.label(l10n),
     hasGaps:
         session.hasConfirmedGaps ||
         session.status == SessionStatus.completedWithGaps ||
@@ -131,35 +133,5 @@ bool canCiteTimelineItem(
       document.sourceAudioSamples == session.durationSamples;
 }
 
-/// Saved versions include translated layer labels and, for untitled records,
-/// the display title. A change of interface language alone is not an edit.
-Set<String> displayVersionsForAiSources(
-  List<AiSourceSnapshot> sources, {
-  Set<String> untitledIds = const {},
-}) {
-  final versions = <String>{};
-  final current = l10n;
-  for (final locale in AppLocalizations.supportedLocales) {
-    final strings = lookupAppLocalizations(locale);
-    final layers = {
-      current.originalTranscript: strings.originalTranscript,
-      current.refinedText: strings.refinedText,
-      current.refinedTextWithSomeOriginalSegments:
-          strings.refinedTextWithSomeOriginalSegments,
-    };
-    versions.add(
-      aiSourceSetFingerprint([
-        for (final source in sources)
-          source.fingerprintWithLabels(
-            title:
-                source.usesFallbackTitle ||
-                    untitledIds.contains(source.sessionId)
-                ? strings.untitledRecording
-                : source.title,
-            textLayer: layers[source.textLayer] ?? source.textLayer,
-          ),
-      ]),
-    );
-  }
-  return versions;
-}
+Set<String> displayVersionsForAiSources(List<AiSourceSnapshot> sources) =>
+    AiSourceVersions(sources).all;

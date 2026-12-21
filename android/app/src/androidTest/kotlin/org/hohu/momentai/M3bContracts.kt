@@ -126,6 +126,7 @@ class M3bContracts(private val instrumentation: Instrumentation, private val che
                 File(store.directory, "audio/chunk_000001.pcm").writeBytes(ByteArray(1000))
                 val outcome = SessionRecovery.recover(store)
                 check(outcome["rpoKnown"] == true && outcome["rpoPass"] == true)
+                check(outcome["rpoHasGap"] == true && outcome["rpoIsUpperBound"] == true)
                 check(outcome["rpoMs"] == 363L && outcome["quarantinedFiles"] == 1)
                 check(outcome["imageCommittedCount"] == 2 && outcome["imageFailedCount"] == 2)
                 check(outcome["capturePendingCount"] == 0)
@@ -157,9 +158,71 @@ class M3bContracts(private val instrumentation: Instrumentation, private val che
             SessionStore(File(root, "session_legacy"), schema, "legacy").use { store ->
                 store.setStatus("recording")
                 store.commitPcm(ByteArray(320))
+                val receipt = File(store.directory, "capture_receipt.json")
+                val evidence = CaptureReceipt(store.directory, store.id)
                 check(SessionRecovery.preview(store)["rpoKnown"] == false)
-                check(SessionRecovery.recover(store)["rpoPass"] == false)
+                evidence.save(160, 160, "recording", true)
+                val estimated = SessionRecovery.preview(store)
+                check(estimated["rpoKnown"] == true && estimated["rpoHasGap"] == false)
+                check(estimated["rpoMs"] == 300L && estimated["rpoPass"] == true)
+                val valid = receipt.readText()
+                for (invalid in listOf(
+                    "{",
+                    valid + "trailing",
+                    valid.replace("session_legacy", "other"),
+                    valid.replace("160", "160.5"),
+                    valid.replace("160", "999999999999999999")
+                )) {
+                    receipt.writeText(invalid)
+                    val preview = SessionRecovery.preview(store)
+                    check(preview["rpoKnown"] == false && preview["rpoPass"] == false)
+                    check(preview["rpoHasGap"] == false && preview["rpoIsUpperBound"] == false)
+                }
+                for (n in 1..2) {
+                    val result = SessionRecovery.recover(store)
+                    check(result["rpoKnown"] == false && result["rpoPass"] == false)
+                    check(result["rpoHasGap"] == false && result["rpoIsUpperBound"] == false)
+                }
                 checks += "missing_receipt_never_claims_zero_loss"
+            }
+            SessionStore(File(root, "session_checkpoint"), schema, "checkpoint").use { store ->
+                store.setStatus("recording")
+                store.commitPcm(ByteArray(320))
+                CaptureReceipt(store.directory, store.id).save(160, 160, "recording", true)
+                val report = SessionRecovery.recover(store)
+                check(report["rpoKnown"] == true && report["rpoMs"] == 300L)
+                check(report["rpoHasGap"] == false)
+            }
+            SessionStore(File(root, "session_interrupted"), schema, "interrupted").use { store ->
+                store.setStatus("recording")
+                store.commitPcm(ByteArray(320))
+                store.setStatus("completed_with_gaps", stopped = true)
+            }
+            SessionStore(File(root, "session_missing_receipt_orphan"), schema, "orphan").use { store ->
+                store.setStatus("recording")
+                store.commitPcm(ByteArray(320))
+                val orphan = File(store.directory, "audio/extra.pcm")
+                orphan.writeBytes(ByteArray(322))
+                val preview = SessionRecovery.preview(store)
+                check(orphan.isFile && preview["rpoKnown"] == false && preview["rpoHasGap"] == true)
+                check(preview["rpoPass"] == false && preview["rpoMs"] == 11L)
+                repeat(2) {
+                    val report = SessionRecovery.recover(store)
+                    check(report["rpoKnown"] == false && report["rpoHasGap"] == true)
+                    check(report["discardedSamples"] == 161L && report["rpoMs"] == 11L)
+                }
+                checks += "missing_receipt_preserves_orphan_audio_lower_bound"
+            }
+            SessionStore(File(root, "session_receipt_limit"), schema, "receipt").use { store ->
+                store.setStatus("recording")
+                val receipt = CaptureReceipt(store.directory, store.id)
+                receipt.save(32000, 0, "paused", true)
+                check(SessionRecovery.preview(store)["rpoPass"] == true)
+                receipt.save(32001, 0, "paused", true)
+                val report = SessionRecovery.recover(store)
+                check(report["rpoKnown"] == true && report["rpoHasGap"] == true)
+                check(report["rpoPass"] == false && report["rpoMs"] == 2001L)
+                checks += "receipt_boundary_rounds_up_positive_fraction"
             }
             SessionStore(File(root, "session_stopping"), schema, "stopping").use { store ->
                 store.setStatus("recording")
@@ -189,13 +252,35 @@ class M3bContracts(private val instrumentation: Instrumentation, private val che
                 File(pcm["path"].toString()).writeBytes(byteArrayOf(1, 2))
                 val report = SessionRecovery.recover(store)
                 check(report["corruptChunks"] == 1 && report["rpoPass"] == false)
+                check(report["rpoKnown"] == false && report["rpoHasGap"] == true)
+                check(report["discardedSamples"] == 160L && report["rpoMs"] == 10L)
+                check(SessionRecovery.recover(store)["rpoHasGap"] == true)
                 check(File(pcm["path"].toString()).readBytes().contentEquals(byteArrayOf(1, 2)))
                 check(store.highWater() == 0L && store.status() == "completed_with_gaps")
                 check(store.chunks().isEmpty() && store.summary()["exportAvailable"] == false)
                 check(store.number("SELECT COUNT(*) FROM chunks") == 1L)
                 checks += "corrupt_first_block_retained_no_playable_audio"
             }
+            val list = SessionStore.list(root).associateBy { it["sessionId"] }
+            val unconfirmed = setOf("session_legacy", "session_checkpoint")
+            val confirmed = setOf(
+                "session_interrupted",
+                "session_missing_receipt_orphan",
+                "session_receipt_limit",
+                "session_corrupt"
+            )
+            for (id in unconfirmed + confirmed) {
+                SessionStore(SessionStore.resolve(root, File(root, id).path)).use { reopened ->
+                    val facts = reopened.summary()
+                    check(facts["hasConfirmedGaps"] == true && "recoveryGapUnconfirmed" !in facts)
+                    val expected = if (id in unconfirmed) facts + ("recoveryGapUnconfirmed" to true) else facts
+                    check(reopened.productSummary() == expected) { "Unexpected local recovery summary for $id" }
+                    check(list.getValue(id) == expected) { "Unexpected recording list summary for $id" }
+                }
+            }
+            checks += "reopened_and_listed_recovery_distinguish_evidence_without_changing_exports"
             verifyDamagedAudio(root, schema)
+            verifyArchiveBounds(root, schema, jpeg)
         } finally {
             root.deleteRecursively()
         }
@@ -250,12 +335,10 @@ class M3bContracts(private val instrumentation: Instrumentation, private val che
                     )
                 )
             }
-            val exported = transfer.export(directory.path)
-            val wav = File(exported.str("audioPath")).readBytes()
+            val failure = runCatching { transfer.export(directory.path) }.exceptionOrNull()
+            check(failure?.transferCode() == "transfer_audio_boundary")
+            val wav = transfer.share(directory.name, "audio").readBytes()
             check(wav.copyOfRange(44, wav.size).contentEquals(audio[0]))
-            val archive = File(exported.str("archivePath"))
-            archive.inputStream().use { transfer.prepare(it, archive.name) }
-            transfer.cancel()
             check(files[0].readBytes().contentEquals(audio[0]) && files[2].readBytes().contentEquals(audio[2]))
             when (fault) {
                 "missing" -> check(!files[1].exists())
@@ -263,6 +346,72 @@ class M3bContracts(private val instrumentation: Instrumentation, private val che
                 "checksum" -> check(files[1].readBytes().contentEquals(ByteArray(32000)))
             }
             checks += "recovery_verified_prefix_$fault"
+        }
+    }
+
+    private fun verifyArchiveBounds(root: File, schema: String, jpeg: ByteArray) {
+        val exports = File(root, "bounded_exports")
+        val transfer = SessionArchive(context, root, exports, { 10_000_000_000 })
+        for (kind in listOf("bookmark", "thought", "image", "crossing", "gap", "fill", "boundary")) {
+            val directory = File(root, "session_bound_$kind")
+            SessionStore(directory, schema, kind).use { store ->
+                store.setStatus("recording")
+                store.commitPcm(ByteArray(32000))
+                if (kind == "boundary") store.addCapture("bookmark", elapsedNs = 10, epoch = "test")
+                val damaged = File(store.commitPcm(ByteArray(32000)).str("path"))
+                store.event("audio_route_changed")
+                when (kind) {
+                    "bookmark", "thought", "image" -> {
+                        val row = store.addCapture(kind, "note", 20, "test")
+                        if (kind == "image") store.commitImage(row.str("eventId"), jpeg)
+                    }
+                    "crossing", "boundary" -> store.commitTranscript(
+                        mapOf(
+                            "sessionId" to store.id,
+                            "segmentId" to "final",
+                            "startSample" to 8000L,
+                            "endSample" to if (kind == "boundary") 16000L else 16001L,
+                            "text" to "test"
+                        )
+                    )
+                    "gap" -> store.event(
+                        "bailian_transcription_gap",
+                        8000L,
+                        mapOf("fromSample" to 8000L, "toSample" to 16001L)
+                    )
+                    "fill" -> store.event(
+                        "bailian_transcription_gap_filled",
+                        8000L,
+                        mapOf(
+                            "fromSample" to 8000L,
+                            "toSample" to 16000L,
+                            "modelId" to "test",
+                            "segments" to listOf(mapOf("startSample" to 8000L, "endSample" to 16001L, "text" to "test"))
+                        )
+                    )
+                }
+                check(damaged.delete())
+                check(SessionRecovery.recover(store)["lastCommittedSample"] == 16000L)
+            }
+            if (kind == "boundary") {
+                val archive = File(transfer.export(directory.path).str("archivePath"))
+                val preview = archive.inputStream().use { transfer.prepare(it, archive.name) }
+                val copy = transfer.commit(preview.str("token"), true)
+                SessionStore(File(copy.str("directory"))).use { store ->
+                    val timeline = store.timeline()
+                    check(store.highWater() == 16000L && timeline.none { it["type"] == "audio_route_changed" })
+                    check(timeline.single { it["type"] == "bookmark" }.num("sampleOffset") == 16000L)
+                    check(timeline.single { it["kind"] == "transcript" }.num("endSample") == 16000L)
+                }
+            } else {
+                val database = File(directory, "session.sqlite")
+                val before = StoredSessionZip.sha(database)
+                val failure = runCatching { transfer.export(directory.path) }.exceptionOrNull()
+                check(failure?.transferCode() == "transfer_audio_boundary") { "Expected boundary failure for $kind" }
+                check(exports.listFiles().isNullOrEmpty() && StoredSessionZip.sha(database) == before)
+                if (kind == "image") check(File(directory, "assets").listFiles()!!.single().readBytes().contentEquals(jpeg))
+            }
+            checks += "recovered_archive_$kind"
         }
     }
 

@@ -603,29 +603,38 @@ void main() {
     'switching interface language keeps existing linked answer versions',
     () {
       final en = lookupAppLocalizations(const Locale('en'));
-      AiSourceSnapshot sample(String title, String layer, String text) =>
-          AiSourceSnapshot(
-            sessionId: 'a',
-            title: title,
-            textLayer: layer,
-            text: text,
-            hasGaps: false,
-          );
-      final previous = sample(
-        en.untitledRecording,
-        en.refinedText,
-        '同一份访谈',
-      ).fingerprint;
+      AiSourceSnapshot sample(
+        String title,
+        String layer,
+        String text, {
+        bool fallback = true,
+      }) => AiSourceSnapshot(
+        sessionId: 'a',
+        title: title,
+        usesFallbackTitle: fallback,
+        textLayer: layer,
+        text: text,
+        hasGaps: false,
+      );
+      final previous = sample(en.untitledRecording, en.refinedText, '同一份访谈');
       final current = sample(l10n.untitledRecording, l10n.refinedText, '同一份访谈');
-      expect(
-        displayVersionsForAiSources([current], untitledIds: {'a'}),
-        contains(previous),
+      final legacy = previous.fingerprintWithLabels(
+        title: previous.title,
+        textLayer: previous.textLayer,
       );
+      expect(current.fingerprint, previous.fingerprint);
+      expect(current.fingerprint, isNot(legacy));
+      expect(displayVersionsForAiSources([current]), contains(legacy));
       final changed = sample(l10n.untitledRecording, l10n.refinedText, '访谈已更新');
-      expect(
-        displayVersionsForAiSources([changed], untitledIds: {'a'}),
-        isNot(contains(previous)),
+      expect(displayVersionsForAiSources([changed]), isNot(contains(legacy)));
+      final literal = sample(
+        en.untitledRecording,
+        l10n.refinedText,
+        '同一份访谈',
+        fallback: false,
       );
+      expect(literal.fingerprint, isNot(current.fingerprint));
+      expect(displayVersionsForAiSources([literal]), isNot(contains(legacy)));
     },
   );
   testWidgets('older answers keep record links without invented times', (
@@ -718,9 +727,64 @@ void main() {
     await tester.pumpAndSettle();
     expect(h.doc.saved!.runs.single.status, AiRunStatus.interrupted);
     expect(h.doc.saved!.runs.single.text, '流式片段');
+    expect(_input(tester), '你好\n第二行');
+    expect(h.doc.saved!.conversations.single.draft, '你好\n第二行');
   });
 
-  testWidgets('explicit scope, cancel, fork and history restore each draft', (
+  testWidgets(
+    'ordinary chat carries only its own turns between cloud and local models',
+    (tester) async {
+      final h = _Harness(includeLocalModel: true);
+      await tester.pumpWidget(h.app());
+      await tester.pumpAndSettle();
+      await tester.enterText(_key('ai-hub-input'), 'First question');
+      await _tap(tester, 'ai-hub-send');
+      final id = h.doc.saved!.conversations.single.id;
+
+      Future<void> switchWithDraft(String choice, String question) async {
+        final count = h.provider.calls.length;
+        await tester.enterText(_key('ai-hub-input'), question);
+        await _tap(tester, 'ai-hub-model');
+        await tester.tap(
+          find.widgetWithText(CheckedPopupMenuItem<Object>, choice),
+        );
+        await tester.pumpAndSettle();
+        expect(h.provider.calls, hasLength(count));
+        expect(_input(tester), question);
+        expect(h.doc.saved!.conversations.single.id, id);
+        await _tap(tester, 'ai-hub-send');
+        expect(h.provider.calls, hasLength(count + 1));
+      }
+
+      await switchWithDraft('Ollama · 本机模型', 'Local follow-up');
+      expect(h.provider.calls.last.map((m) => m.content), [
+        'First question',
+        '收到',
+        'Local follow-up',
+      ]);
+      await switchWithDraft(l10n.aiHubFollowDefault, 'Cloud follow-up');
+      expect(h.provider.calls.last.map((m) => m.content), [
+        'First question',
+        '收到',
+        'Local follow-up',
+        '收到',
+        'Cloud follow-up',
+      ]);
+      expect(h.doc.saved!.runs.map((r) => r.modelProfileId), [
+        'one',
+        'offline',
+        'one',
+      ]);
+      expect(h.doc.saved!.conversations.single.id, id);
+      await _tap(tester, 'ai-hub-new');
+      await tester.enterText(_key('ai-hub-input'), 'New topic');
+      await _tap(tester, 'ai-hub-send');
+      expect(h.provider.calls.last.single.content, 'New topic');
+      expect(h.sources, isEmpty);
+    },
+  );
+
+  testWidgets('only a scope change forks chat and keeps the draft', (
     tester,
   ) async {
     final h = _Harness()..withSpeakers.add('a');
@@ -758,12 +822,34 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(_input(tester), '下一个问题');
-    expect(find.text(l10n.aiHubScopedGreeting), findsOneWidget);
+    expect(find.text('比较记录'), findsOneWidget);
+    expect(h.provider.calls, hasLength(1));
+    expect(h.doc.saved!.conversations, hasLength(2));
+    expect(h.doc.saved!.conversations.last.id, sent.id);
+    expect(h.doc.saved!.conversations.last.recordIds, ['a', 'b']);
     expect(h.doc.saved!.conversations.last.modelProfileId, 'two');
+    await _tap(tester, 'ai-hub-send');
+    expect(h.provider.calls, hasLength(2));
+    final followUp = h.provider.calls.last;
+    expect(followUp[1].content, contains('文字 a'));
+    expect(followUp[2].content, contains('文字 b'));
+    expect(followUp.skip(3).map((m) => m.content), ['比较记录', '收到', '下一个问题']);
+    expect(h.doc.saved!.runs.map((r) => r.modelProfileId), ['one', 'two']);
+    expect(
+      h.doc.saved!.runs.map((r) => r.conversationId),
+      everyElement(sent.id),
+    );
+    await tester.enterText(_key('ai-hub-input'), 'Only the second recording');
     await _tap(tester, 'ai-hub-attach');
     await _tap(tester, 'ai-scope-a');
     await _tap(tester, 'ai-scope-apply');
     expect(h.doc.saved!.conversations.last.recordIds, ['b']);
+    expect(h.doc.saved!.conversations.last.id, isNot(sent.id));
+    expect(_input(tester), 'Only the second recording');
+    await _tap(tester, 'ai-hub-send');
+    expect(h.provider.calls.last, hasLength(3));
+    expect(h.provider.calls.last[1].content, contains('文字 b'));
+    expect(h.provider.calls.last.last.content, 'Only the second recording');
     await _tap(tester, 'ai-hub-history');
     final ordinary = h.doc.saved!.conversations.singleWhere(
       (c) => c.records.isEmpty,
@@ -818,7 +904,7 @@ void main() {
       final h = _Harness();
       await tester.pumpWidget(h.app());
       await tester.pumpAndSettle();
-      final credentials = h.services.credentials as _Credentials;
+      final credentials = h.credentials;
       credentials.value = AiCredentialCatalog(
         services: credentials.value.services,
         defaultChatServiceId: 'test',
@@ -1068,7 +1154,7 @@ void main() {
 }
 
 class _Harness {
-  _Harness({bool defaultModel = true}) {
+  _Harness({bool defaultModel = true, bool includeLocalModel = false}) {
     final service = AiServiceProfile(
       id: 'test',
       name: '测试服务',
@@ -1079,14 +1165,35 @@ class _Harness {
         AiModelProfile(id: 'two', name: '模型二', modelId: 'two'),
       ],
     );
-    services = AiServices(
-      credentials: _Credentials(
-        AiCredentialCatalog(
-          services: [AiServiceCredentials(service, 'test-key')],
-          defaultChatServiceId: defaultModel ? 'test' : null,
-          defaultChatModelId: defaultModel ? 'one' : null,
-        ),
+    credentials = _Credentials(
+      AiCredentialCatalog(
+        services: [
+          AiServiceCredentials(service, 'test-key'),
+          if (includeLocalModel)
+            AiServiceCredentials(
+              AiServiceProfile(
+                id: 'local',
+                presetId: 'ollama',
+                name: 'Ollama',
+                apiKind: AiApiKind.openAiCompatible,
+                baseUrl: 'http://127.0.0.1:11434/v1',
+                models: [
+                  AiModelProfile(
+                    id: 'offline',
+                    name: '本机模型',
+                    modelId: 'offline',
+                  ),
+                ],
+              ),
+              '',
+            ),
+        ],
+        defaultChatServiceId: defaultModel ? 'test' : null,
+        defaultChatModelId: defaultModel ? 'one' : null,
       ),
+    );
+    services = AiServices(
+      credentials: credentials,
       provider: provider,
       documentStore: (_) => doc,
       chatDocumentStore: doc,
@@ -1103,6 +1210,7 @@ class _Harness {
   ];
   final doc = _Store();
   final provider = _Provider();
+  late final _Credentials credentials;
   late final AiServices services;
   final sources = <String>[];
   final empty = <String>{};

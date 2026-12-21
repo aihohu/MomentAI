@@ -9,14 +9,22 @@ For developers extending existing behavior after [build setup](BUILDING.md).
 | Dependency construction and app entry | [main.dart](../lib/main.dart) |
 | Product navigation and session detail ownership | [app coordinator](../lib/product/app_coordinator.dart), [detail controller](../lib/product/session_detail_controller.dart) |
 | Domain data | [domain](../lib/domain) |
-| Capture/playback method and event contracts | [PoCBridge](../lib/poc/poc_bridge.dart) |
+| Recording, transcription and playback | [Dart interfaces](../lib/core/session/recording_ports.dart), [native adapter](../lib/poc/poc_bridge.dart) |
+| Local speech models | [Tasks and activation](../lib/core/models/local_model_manager.dart), [file verification and installation](../lib/core/models/local_model_installer.dart) |
 | Session CRUD and exchange | [repository](../lib/core/session/session_repository.dart), [transfer gateway](../lib/core/session/session_transfer_gateway.dart) |
 | Native persistence | [Swift store](../ios/Runner/SessionStore.swift), [Kotlin store](../android/app/src/main/kotlin/org/hohu/momentai/SessionStore.kt) |
 | AI provider, credentials and document storage | [service wiring](../lib/product/ai_services.dart), [AI core](../lib/core/ai) |
 
-The historical `PoCBridge` name is used by the product. It is not an unused example.
-Follow a feature from its product controller to the Dart gateway, then both native
-handlers; adding a Dart method alone does not implement a platform capability.
+The app entry point injects `NativePoCBridge` through the interfaces each controller
+needs. For example, `TranscriptionRuntime` provides recording events, committed audio
+and timeline access. Fault injection belongs to `RecordingDiagnostics`. For platform
+changes, check channel names, fields and legacy payloads across the Dart interfaces,
+the adapter and both native handlers.
+
+[Session detail](../lib/product/pages/session_detail_page.dart) coordinates search,
+scroll anchors and playback tracking. The player, speaker analysis and export sheet
+are [separate widgets](../lib/product/widgets). Standalone and recording chats share
+[presentation logic](../lib/product/ai_chat_presentation.dart) and own their page state.
 
 ## Persistence and audio boundaries
 
@@ -41,7 +49,7 @@ access. Android uses private no-backup recording storage; iOS uses Application
 Support for recordings and Documents for exchange. See [user privacy](USAGE.md#features-and-privacy).
 
 - [Real-time Bailian transcription](../lib/core/asr/bailian_recording.dart) sends microphone audio to the selected WSS endpoint with the user's permission. Pause and revocation stop further transmission. [Post-recording transcription](../lib/core/asr/post_transcription.dart) processes saved audio on the device.
-- [Text requests](../lib/core/ai/ai_request.dart) use the selected context. Ordinary chat does not attach the recording library. When automatic summaries are enabled, eligible new recordings use the summary model selected at save time.
+- [Text requests](../lib/core/ai/ai_request.dart) use the selected context. Chat includes recordings only when explicitly linked. When the user selects another model or provider, the next message can include up to 6 recent eligible exchanges from the same conversation. The app rechecks the destination before sending. When automatic summaries are enabled, eligible new recordings use the summary model selected at save time.
 - [Model connections](../lib/core/ai/ai_presets.dart) use HTTPS for remote services. A local connection can use unencrypted HTTP without a key. Keep credentials in secure storage and disable redirects for requests that carry user data.
 
 Providers and file-sharing destinations are separate trust boundaries. Model download hashes verify the pinned input. Evaluate transcript quality separately.

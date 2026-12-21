@@ -8,10 +8,12 @@ internal typealias JsonMap = Map<String, Any?>
 /** The portable v1 text contract, shared with the Swift/Dart golden fixtures. */
 internal object PortableText {
     const val SPEAKER_CAPABILITY = "speakerDiarizationV1"
+
+    // These labels are part of the portable speaker projection checked on both platforms.
     const val NOTICE = "说话人按整段音频估计，不是逐字对齐；多人、重叠或归属不确定的段落不能确定每句话由谁说。"
     const val METADATA_LIMIT = 20L * 1024 * 1024
     fun read(file: File): JsonMap {
-        require(file.length() <= METADATA_LIMIT) { "元数据文件过大。" }
+        require(file.length() <= METADATA_LIMIT) { "Metadata file exceeds the size limit." }
         return SessionStore.jsonMap(JSONObject(file.readText(Charsets.UTF_8)))
     }
 
@@ -25,7 +27,7 @@ internal object PortableText {
         }
         is Iterable<*> -> value.joinToString(",", "[", "]") { encode(it) }
         is Boolean, is Number -> value.toString()
-        else -> error("无效 JSON 值。")
+        else -> error("Invalid JSON value.")
     }
     fun hash(text: String) = "sha256:" + SessionStore.sha256(text.toByteArray(Charsets.UTF_8))
     fun fingerprint(timeline: List<JsonMap>): String = hash(
@@ -79,7 +81,7 @@ internal object PortableText {
                         val seen = mutableSetOf<String>()
                         for (row in payload.rows("timelineProjection")) {
                             val key = row.str("segmentId")
-                            val source = sources[key] ?: error("未知精修段。")
+                            val source = sources[key] ?: error("Unknown refined segment.")
                             require(
                                 seen.add(
                                     key
@@ -176,7 +178,7 @@ internal object PortableText {
     fun validateCanonical(doc: JsonMap, timeline: List<JsonMap>, samples: Long) {
         val canonical = doc["canonicalText"]?.jsonMap()
         if (canonical == null) {
-            require(timeline.none { it["textLayer"] == "refined" }) { "精修来源声明缺失。" }
+            require(timeline.none { it["textLayer"] == "refined" }) { "Missing refinement provenance." }
             return
         }
         val transcripts = timeline.filter { it["kind"] == "transcript" }
@@ -195,12 +197,12 @@ internal object PortableText {
                 segments.size == transcripts.size &&
                 canonical.num("segmentCount") == transcripts.size.toLong() &&
                 canonical["fullText"] is String
-        ) { "文字来源或段落映射无效。" }
+        ) { "Invalid text source or segment mapping." }
         val status = canonical.str("status")
-        require(status in setOf("ready", "partial", "live", "stale", "failed"))
+        if (status !in setOf("ready", "partial", "live", "stale", "failed")) throw TransferFailure(TransferIssue.UNSUPPORTED)
         val refined = status in setOf("ready", "partial")
         require(canonical["defaultTextLayer"] == if (refined) "refined" else "live")
-        require(!refined || canonical.num("composerVersion") == 4L)
+        if (refined && canonical.num("composerVersion") != 4L) throw TransferFailure(TransferIssue.UNSUPPORTED)
         var refinedCount = 0L
         var fallbackCount = 0L
         for ((segment, item) in segments.zip(transcripts)) {
@@ -211,7 +213,7 @@ internal object PortableText {
                     segment.num("endSample") == item.num("endSample") &&
                     segment["liveText"] == item["text"] && segment["text"] == item["displayText"] &&
                     segment["textLayer"] == layer
-            ) { "精修段与实时原文不对应。" }
+            ) { "Refined segment does not match the live transcript." }
             if (layer == "refined" && refined) {
                 require(
                     item.str("refinedText") == item["displayText"] &&
@@ -230,7 +232,7 @@ internal object PortableText {
                 (status != "ready" || fallbackCount == 0L) &&
                 (status != "partial" || fallbackCount > 0)
         ) {
-            "精修计数或状态不一致。"
+            "Inconsistent refinement counts or status."
         }
     }
 
@@ -247,10 +249,11 @@ internal object PortableText {
                 doc.num("sampleRate") == 16000L && doc.num("sourceAudioSamples") == samples &&
                 samples > 0 &&
                 Regex("sha256:[0-9a-f]{64}").matches(doc.str("sourceChunkFingerprint"))
-        ) { "说话人来源无效。" }
-        require((doc["algorithmVersion"]?.let { doc.num("algorithmVersion") } ?: 1L) in 1..5)
+        ) { "Invalid speaker analysis source." }
+        val algorithm = doc["algorithmVersion"]?.let { doc.num("algorithmVersion") } ?: 1L
+        if (algorithm !in 1..5) throw TransferFailure(TransferIssue.UNSUPPORTED)
         listOf("processingMs", "peakRssBytes", "windowCount").forEach { doc.num(it) }
-        val rtf = doc["realTimeFactor"] as? Number ?: error("无效耗时。")
+        val rtf = requireNotNull(doc["realTimeFactor"] as? Number) { "Invalid real-time factor." }
         require(rtf.toDouble().isFinite() && rtf.toDouble() >= 0)
         if (doc["requestedSpeakerCount"] != null) require(doc.num("requestedSpeakerCount") in 1..12)
         val segments = doc.rows("segments")
@@ -296,7 +299,7 @@ internal object PortableText {
                     group.none {
                         it.key != raw && it.value > s.num("startSample")
                     }
-                ) { "不能合并同时发言的说话人。" }
+                ) { "Cannot merge speakers with overlapping speech." }
                 group[raw] = maxOf(group[raw] ?: 0, s.num("endSample"))
             }
         }
@@ -480,14 +483,14 @@ internal object PortableText {
 }
 
 internal fun Any?.jsonMap(): JsonMap {
-    require(this is Map<*, *> && keys.all { it is String }) { "无效的对象。" }
+    require(this is Map<*, *> && keys.all { it is String }) { "Invalid JSON object." }
     @Suppress("UNCHECKED_CAST")
     return this as JsonMap
 }
 internal fun JsonMap.obj(key: String) = get(key).jsonMap()
 internal fun JsonMap.rows(key: String): List<JsonMap> {
     val list = get(key)
-    require(list is List<*>) { "无效的列表：$key" }
+    require(list is List<*>) { "Invalid list field: $key" }
     return list.map { it.jsonMap() }
 }
 internal fun JsonMap.num(key: String): Long {
@@ -496,14 +499,14 @@ internal fun JsonMap.num(key: String): Long {
         value is Number && value.toDouble().isFinite() && value.toDouble() >= 0 &&
             value.toDouble() <= 9007199254740991.0 && value.toDouble() == value.toLong().toDouble()
     ) {
-        "无效的整数：$key"
+        "Invalid integer field: $key"
     }
     return value.toLong()
 }
 internal fun JsonMap.str(key: String): String {
     val value = get(key)
     require(value is String && value.isNotBlank() && value.toByteArray().size <= 1048576) {
-        "无效的文字：$key"
+        "Invalid text field: $key"
     }
     return value
 }

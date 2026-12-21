@@ -113,7 +113,7 @@ class SherpaSpeakerDiarizationService implements SpeakerDiarizationService {
       return SpeakerDiarizationSnapshot.processing(
         requestedSpeakerCount: activeJob.requestedSpeakerCount,
         document: activeJob.document,
-        message: activeJob.progressMessage,
+        progressMessage: activeJob.progressMessage,
         cancelling: activeJob.cancelled,
       );
     }
@@ -148,9 +148,10 @@ class SherpaSpeakerDiarizationService implements SpeakerDiarizationService {
       status: SpeakerDiarizationStatus.failed,
       document: result.document,
       requestedSpeakerCount: task['requestedSpeakerCount'] as int?,
-      message: task['status'] == 'failed'
-          ? task['message'] as String?
-          : l10n.speakerAnalysisInterrupted,
+      // Older task files can carry raw platform errors. Only the status is public.
+      issue: task['status'] == 'failed'
+          ? SpeakerIssue.analysisFailed
+          : SpeakerIssue.interrupted,
     );
   }
 
@@ -162,9 +163,7 @@ class SherpaSpeakerDiarizationService implements SpeakerDiarizationService {
     if (!await file.exists()) {
       final model = await modelResolver.speakerDiarizationModelFiles();
       return SpeakerDiarizationSnapshot.unavailable(
-        message: model == null
-            ? l10n.installTheSpeakerAnalysisModelInModel
-            : null,
+        issue: model == null ? SpeakerIssue.missingModel : null,
       );
     }
     try {
@@ -184,17 +183,17 @@ class SherpaSpeakerDiarizationService implements SpeakerDiarizationService {
       if (decoded['status'] == 'failed') {
         return SpeakerDiarizationSnapshot(
           status: SpeakerDiarizationStatus.failed,
-          message: decoded['message']?.toString() ?? l10n.speakerAnalysisFailed,
+          issue: SpeakerIssue.analysisFailed,
           requestedSpeakerCount: _positiveInteger(
             decoded['requestedSpeakerCount'],
           ),
         );
       }
       return const SpeakerDiarizationSnapshot.unavailable();
-    } catch (error) {
-      return SpeakerDiarizationSnapshot(
+    } catch (_) {
+      return const SpeakerDiarizationSnapshot(
         status: SpeakerDiarizationStatus.failed,
-        message: l10n.couldNotReadSpeakerAnalysisResults((error).toString()),
+        issue: SpeakerIssue.unreadable,
       );
     }
   }
@@ -206,12 +205,10 @@ class SherpaSpeakerDiarizationService implements SpeakerDiarizationService {
     final existing = _jobs[request.directory];
     if (existing != null) return existing.future;
     if (hasActiveJobs) {
-      return Future.error(
-        StateError(l10n.anotherRecordingIsBeingAnalyzedTryAgain),
-      );
+      return Future.error(SpeakerOperationError(SpeakerIssue.otherAnalysis));
     }
     if (resourceBusy?.call() == true) {
-      return Future.error(StateError(l10n.recordingOrAnotherLocalModelTaskIs));
+      return Future.error(SpeakerOperationError(SpeakerIssue.busy));
     }
     late final Future<SpeakerDiarizationDocument> job;
     late final _SpeakerDiarizationJob jobState;
@@ -242,14 +239,15 @@ class SherpaSpeakerDiarizationService implements SpeakerDiarizationService {
     if (requestedSpeakerCount != null &&
         (requestedSpeakerCount < 1 ||
             requestedSpeakerCount > maximumRequestedSpeakerCount)) {
-      throw ArgumentError(
-        l10n.theSpeakerCountMustBeBetweenAnd(
-          (maximumRequestedSpeakerCount).toString(),
-        ),
+      throw RangeError.range(
+        requestedSpeakerCount,
+        1,
+        maximumRequestedSpeakerCount,
+        'requestedSpeakerCount',
       );
     }
     if (resourceBusy?.call() == true) {
-      throw StateError(l10n.recordingOrAnotherLocalModelTaskIs);
+      throw SpeakerOperationError(SpeakerIssue.busy);
     }
     final source =
         await request.loadSource?.call() ??
@@ -258,12 +256,12 @@ class SherpaSpeakerDiarizationService implements SpeakerDiarizationService {
           boundarySamples: request.boundarySamples,
         );
     if (source.chunks.isEmpty) {
-      throw StateError(l10n.noSavedAudioIsAvailableForSpeaker);
+      throw SpeakerOperationError(SpeakerIssue.noAudio);
     }
     final chunks = source.chunks.toList(growable: false)
       ..sort((left, right) => left.startSample.compareTo(right.startSample));
     if (chunks.any((chunk) => chunk.sampleRate != _sampleRate)) {
-      throw StateError(l10n.speakerAnalysisCurrentlyRequiresSavedAudioAt);
+      throw SpeakerOperationError(SpeakerIssue.unsupportedAudio);
     }
     final sourceAudioSamples = chunks
         .map((chunk) => chunk.endSample)
@@ -297,7 +295,7 @@ class SherpaSpeakerDiarizationService implements SpeakerDiarizationService {
 
     final modelFiles = await modelResolver.speakerDiarizationModelFiles();
     if (modelFiles == null) {
-      throw StateError(l10n.installTheSpeakerAnalysisModelInModel);
+      throw SpeakerOperationError(SpeakerIssue.missingModel);
     }
     final message = <String, Object?>{
       'sessionId': request.sessionId,
@@ -362,7 +360,9 @@ class SherpaSpeakerDiarizationService implements SpeakerDiarizationService {
       await _writeAtomically(taskFile, {
         ...task,
         'status': 'failed',
-        'message': '$error',
+        'message': error is SpeakerOperationError
+            ? error.issue.name
+            : 'analysisFailed',
       });
       if (persistedDocument == null) {
         await _writeAtomically(file, {
@@ -374,7 +374,9 @@ class SherpaSpeakerDiarizationService implements SpeakerDiarizationService {
           'sourceChunkFingerprint': fingerprint,
           'requestedSpeakerCount': requestedSpeakerCount,
           'createdAt': DateTime.now().toUtc().toIso8601String(),
-          'message': '$error',
+          'message': error is SpeakerOperationError
+              ? error.issue.name
+              : 'analysisFailed',
         });
       }
       rethrow;
@@ -394,10 +396,10 @@ class SherpaSpeakerDiarizationService implements SpeakerDiarizationService {
     try {
       final current = (await _persistedSnapshot(directory)).document;
       if (current == null) {
-        throw StateError(l10n.noSpeakerResultsAreAvailableToEdit);
+        throw SpeakerOperationError(SpeakerIssue.noEdit);
       }
       if (jsonEncode(current.toMap()) != jsonEncode(expectedDocument.toMap())) {
-        throw StateError(l10n.speakerResultsHaveChangedReopenThemBefore);
+        throw SpeakerOperationError(SpeakerIssue.staleEdit);
       }
       final updated = current.applyEdit(edit);
       _validateDocument(updated);
@@ -418,7 +420,7 @@ class SherpaSpeakerDiarizationService implements SpeakerDiarizationService {
       throw ArgumentError('Session directory is required.');
     }
     if (hasActiveJobs) {
-      throw StateError(l10n.speakerResultsAreBeingProcessedWaitBefore);
+      throw SpeakerOperationError(SpeakerIssue.saving);
     }
     final gate = Completer<void>();
     _resultMutations[directory] = gate;
@@ -1010,9 +1012,7 @@ Float32List _readPcmRange(
       file.setPositionSync(fileSampleOffset * 2);
       final bytes = file.readSync(sampleCount * 2);
       if (bytes.length != sampleCount * 2) {
-        throw StateError(
-          l10n.incompletePcmDataForSpeakerAnalysis((chunk.path).toString()),
-        );
+        throw SpeakerOperationError(SpeakerIssue.incompleteAudio);
       }
       final data = ByteData.sublistView(bytes);
       for (var index = 0; index < sampleCount; index++) {
@@ -1025,12 +1025,7 @@ Float32List _readPcmRange(
     }
   }
   if (writeOffset != result.length) {
-    throw StateError(
-      l10n.audioGapInSpeakerAnalysisExpectedGot(
-        (result.length).toString(),
-        (writeOffset).toString(),
-      ),
-    );
+    throw SpeakerOperationError(SpeakerIssue.incompleteAudio);
   }
   return result;
 }

@@ -1,19 +1,26 @@
-import 'package:momentai/l10n/app_localization.dart';
 import '../../domain/audio/playback_snapshot.dart';
+import '../../domain/session/session_export_result.dart';
 import '../../domain/speaker/speaker_diarization.dart';
 import '../../domain/timeline/timeline_item.dart';
 import '../../domain/transcript/refined_full_text.dart';
-import '../../poc/poc_bridge.dart';
 import '../asr/full_text_refinement_service.dart';
 import '../asr/post_transcription.dart';
 import '../asr/stage1_transcription_controller.dart';
 import '../speaker/speaker_diarization_service.dart';
+import 'recording_ports.dart';
 
-enum TranscriptionPhase { idle, transcribing, waitingForRefinement, refining }
+enum TranscriptionPhase {
+  idle,
+  transcribing,
+  waitingForRefinement,
+  refining,
+  incomplete;
 
-abstract interface class SessionExperienceGateway {
-  Stream<PlaybackSnapshot> get playbackEvents;
+  bool get isProcessing => this != idle && this != incomplete;
+}
 
+abstract interface class SessionExperienceGateway
+    implements TimelineReader, PlaybackPort, SessionExportPort {
   bool isTranscriptionFinishing(String sessionId);
   TranscriptionPhase transcriptionPhase(String sessionId);
   PostTranscriptionRun? postRun(String sessionId);
@@ -42,27 +49,6 @@ abstract interface class SessionExperienceGateway {
     required SpeakerDiarizationDocument expectedDocument,
     required SpeakerEdit edit,
   });
-  Future<List<TimelineItem>> timeline(String directory);
-  Future<PlaybackSnapshot> startPlayback(
-    String directory, {
-    required int sampleOffset,
-    required String anchorId,
-    required String anchorType,
-    double speed = 1,
-    int? endSample,
-    bool playImmediately = true,
-  });
-  Future<void> setPlaybackSpeed(double speed);
-  Future<PlaybackSoundSettings> getPlaybackSound();
-  Future<PlaybackSoundSettings> setPlaybackSound(
-    PlaybackSoundSettings settings,
-  );
-  Future<PlaybackSnapshot> pausePlayback();
-  Future<PlaybackSnapshot> resumePlayback();
-  Future<PlaybackSnapshot> seekPlayback(int sampleOffset);
-  Future<PlaybackSnapshot> stopPlayback();
-  Future<SessionExportResult> exportSession(String directory);
-  Future<void> shareExport(String archivePath);
 }
 
 abstract interface class SessionTextRevisions {
@@ -79,7 +65,7 @@ class ProductSessionExperienceGateway
     this.refinementResourceBusy,
   });
 
-  final PoCBridge _bridge;
+  final SessionMediaPort _bridge;
   final bool Function()? refinementResourceBusy;
   final Stage1TranscriptionController? transcriptionController;
   final FullTextRefinementService? fullTextRefinementService;
@@ -106,8 +92,11 @@ class ProductSessionExperienceGateway
     if (controller.isRefinementPending(sessionId)) {
       return TranscriptionPhase.waitingForRefinement;
     }
-    return controller.isSessionFinishing(sessionId)
-        ? TranscriptionPhase.transcribing
+    if (controller.isSessionFinishing(sessionId)) {
+      return TranscriptionPhase.transcribing;
+    }
+    return controller.hasIncompleteTranscript(sessionId)
+        ? TranscriptionPhase.incomplete
         : TranscriptionPhase.idle;
   }
 
@@ -124,11 +113,13 @@ class ProductSessionExperienceGateway
   }) {
     final controller = transcriptionController;
     if (controller == null) {
-      return Future.error(StateError(l10n.manualRefinementUnavailable));
+      return Future.error(
+        PostTranscriptionError(PostTranscriptionIssue.unavailable),
+      );
     }
     if ((refinementResourceBusy?.call() ?? false) ||
         (speakerDiarizationService?.hasActiveJobs ?? false)) {
-      return Future.error(StateError(l10n.manualRefinementBusy));
+      return Future.error(PostTranscriptionError(PostTranscriptionIssue.busy));
     }
     return controller.refineSavedSession(
       run: run,
@@ -173,8 +164,8 @@ class ProductSessionExperienceGateway
   ) async {
     final service = speakerDiarizationService;
     if (service == null) {
-      return SpeakerDiarizationSnapshot.unavailable(
-        message: l10n.theSpeakerAnalysisServiceIsNotConnected,
+      return const SpeakerDiarizationSnapshot.unavailable(
+        issue: SpeakerIssue.unavailable,
       );
     }
     final snapshot = await service.snapshot(directory);
@@ -194,9 +185,9 @@ class ProductSessionExperienceGateway
         document.sourceAudioSamples != samples ||
         document.sourceChunkFingerprint !=
             sourceChunkFingerprint(chunks, boundarySamples: boundaries)) {
-      return SpeakerDiarizationSnapshot(
+      return const SpeakerDiarizationSnapshot(
         status: SpeakerDiarizationStatus.failed,
-        message: l10n.speakerResultsDoNotMatchTheCurrent,
+        issue: SpeakerIssue.sourceChanged,
       );
     }
     return snapshot;
@@ -211,7 +202,7 @@ class ProductSessionExperienceGateway
   }) async {
     final service = speakerDiarizationService;
     if (service == null) {
-      throw StateError(l10n.theSpeakerAnalysisServiceIsNotConnected);
+      throw SpeakerOperationError(SpeakerIssue.unavailable);
     }
     return service.analyze(
       SpeakerDiarizationRequest(
@@ -243,7 +234,7 @@ class ProductSessionExperienceGateway
   }) async {
     final service = speakerDiarizationService;
     if (service == null) {
-      throw StateError(l10n.theSpeakerAnalysisServiceIsNotConnected);
+      throw SpeakerOperationError(SpeakerIssue.unavailable);
     }
     return service.editResult(
       directory,

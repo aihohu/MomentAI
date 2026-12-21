@@ -275,17 +275,11 @@ final class PoCBridge: NSObject, FlutterStreamHandler, CameraProbeControllerDele
     case "exportSession":
       let arguments = call.arguments as? [String: Any]
       guard let path = arguments?["directory"] as? String else {
-        result(
-          FlutterError(code: "invalid_arguments", message: "directory is required", details: nil))
+        result(SessionTransferFailure.failed.channelError)
         return
       }
       guard runtime.activeDirectoryPath() != path else {
-        result(
-          FlutterError(
-            code: "recording_active",
-            message: "Stop recording before exporting the Session.",
-            details: nil
-          ))
+        result(SessionTransferFailure.recording.channelError)
         return
       }
       stage1Queue.async {
@@ -293,14 +287,13 @@ final class PoCBridge: NSObject, FlutterStreamHandler, CameraProbeControllerDele
           let exported = try self.exporter.export(directoryPath: path)
           DispatchQueue.main.async { result(exported) }
         } catch {
-          DispatchQueue.main.async { result(self.flutterError(error)) }
+          DispatchQueue.main.async { result(SessionTransferFailure.channelError(for: error)) }
         }
       }
     case "shareExport":
       let arguments = call.arguments as? [String: Any]
       guard let path = arguments?["archivePath"] as? String else {
-        result(
-          FlutterError(code: "invalid_arguments", message: "archivePath is required", details: nil))
+        result(SessionTransferFailure.failed.channelError)
         return
       }
       shareExport(at: path, result: result)
@@ -432,12 +425,7 @@ final class PoCBridge: NSObject, FlutterStreamHandler, CameraProbeControllerDele
     guard archiveURL.pathExtension.lowercased() == SessionExporter.archiveExtension,
       FileManager.default.fileExists(atPath: archiveURL.path)
     else {
-      result(
-        FlutterError(
-          code: "invalid_export",
-          message: "The .momentai export does not exist.",
-          details: nil
-        ))
+      result(SessionTransferFailure.unavailable.channelError)
       return
     }
     let root =
@@ -448,9 +436,7 @@ final class PoCBridge: NSObject, FlutterStreamHandler, CameraProbeControllerDele
       .first(where: { $0.isKeyWindow })?
       .rootViewController
     guard let root else {
-      result(
-        FlutterError(
-          code: "no_presenter", message: "Unable to present export sharing.", details: nil))
+      result(SessionTransferFailure.unavailable.channelError)
       return
     }
     var presenting = root

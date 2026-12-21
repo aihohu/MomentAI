@@ -8,12 +8,13 @@ import 'package:momentai/core/asr/bailian_recording.dart';
 import 'package:momentai/core/asr/bailian_settings.dart';
 import 'package:momentai/core/asr/bailian_task.dart';
 import 'package:momentai/core/asr/speech_usage.dart';
+import 'package:momentai/core/session/recording_ports.dart';
+import 'package:momentai/domain/session/capture_snapshot.dart';
 import 'package:momentai/domain/timeline/timeline_item.dart';
 import 'package:momentai/domain/timeline/transcription_gap.dart';
 import 'package:momentai/domain/transcript/transcript_segment.dart';
-import 'package:momentai/poc/poc_bridge.dart';
 
-class _Store extends Fake implements PoCBridge, RecordingCloudControl {
+class _Store implements CloudRecordingPort {
   final switches = <(String, bool)>[];
   @override
   Future<void> stopCloudAudio(
@@ -113,8 +114,8 @@ Future<void> until(bool Function() ready) async {
   }
 }
 
-PoCSnapshot snapshot(String state, int committed, {bool cloud = true}) =>
-    PoCSnapshot.fromMap({
+CaptureSnapshot snapshot(String state, int committed, {bool cloud = true}) =>
+    CaptureSnapshot.fromMap({
       'sessionId': 'record1',
       'directory': '/record1',
       'state': state,
@@ -178,13 +179,33 @@ void main() {
       );
     },
   );
+  test('a failed gap write alone does not report a lost sentence', () async {
+    final store = _Store()..failGapWrite = true;
+    final live = BailianRecording(store, BailianSettings());
+    addTearDown(live.dispose);
+    await live.observe(snapshot('recording', 0));
+    await live.observe(
+      snapshot('completed', 1600),
+      onUnsavedTranscript: () => fail('No transcript was produced'),
+    );
+    expect(live.saveFailed, isTrue);
+    final rows = await live.readTimeline('/record1');
+    expect(pendingTranscriptionGaps(rows).single.sampleOffset, 0);
+  });
+
   for (final model in [bailianModel, bailianParaformerModel]) {
     for (final failures in [2, 3]) {
       test(
         '$model stop reconciles middle sentence after $failures failed writes',
         () async {
           final store = _Store()..middleWriteFailures = failures;
-          final live = await _recordThreeFinals(store, model);
+          var unsavedNotifications = 0;
+          final live = await _recordThreeFinals(
+            store,
+            model,
+            onUnsavedTranscript: () => unsavedNotifications++,
+          );
+          expect(unsavedNotifications, failures == 2 ? 0 : 1);
           final reopened = await store.timeline('/record1');
           expect(
             reopened.where((r) => r.isTranscript).map((r) => r.text),
@@ -369,7 +390,10 @@ void main() {
         await until(() => live.status == BailianStatus.live);
         frame(8000, 6);
         await until(() => third.frames.length == 1);
-        final end = live.observe(snapshot('completed', 9600));
+        final end = live.observe(
+          snapshot('completed', 9600),
+          onUnsavedTranscript: () => fail('Only a connection gap occurred'),
+        );
         await until(() => third.finished);
         third.sentence('继续录音', 0, 100);
         third.event('task-finished', {
@@ -626,7 +650,11 @@ void main() {
   });
 }
 
-Future<BailianRecording> _recordThreeFinals(_Store store, String model) async {
+Future<BailianRecording> _recordThreeFinals(
+  _Store store,
+  String model, {
+  void Function()? onUnsavedTranscript,
+}) async {
   final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
   final pcm = StreamController<Map>.broadcast(sync: true);
   final ready = Completer<_ServerTask>();
@@ -684,6 +712,9 @@ Future<BailianRecording> _recordThreeFinals(_Store store, String model) async {
   await until(() => live.liveTimeline('record1', []).length == 3);
   await live.observe(snapshot('recording', 4800));
   await until(() => live.saveFailed);
-  await live.observe(snapshot('completed', 4800));
+  await live.observe(
+    snapshot('completed', 4800),
+    onUnsavedTranscript: onUnsavedTranscript,
+  );
   return live;
 }

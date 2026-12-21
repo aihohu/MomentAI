@@ -1,10 +1,48 @@
-import 'package:momentai/l10n/app_localization.dart';
-
 enum SpeakerDiarizationStatus { unavailable, processing, ready, failed }
 
 const maximumRequestedSpeakerCount = 12;
 const speakerDiarizationAlgorithmVersion = 5;
 const maximumSpeakerEditHistory = 20;
+
+enum SpeakerIssue {
+  analysisFailed,
+  unreadable,
+  interrupted,
+  missingModel,
+  unavailable,
+  sourceChanged,
+  busy,
+  otherAnalysis,
+  noAudio,
+  unsupportedAudio,
+  incompleteAudio,
+  noEdit,
+  staleEdit,
+  saving,
+  removeFailed,
+  editFailed,
+  noUndo,
+  duplicateName,
+  invalidName,
+  invalidMerge;
+
+  static SpeakerIssue from(Object error, {required SpeakerIssue fallback}) =>
+      switch (error) {
+        SpeakerOperationError value => value.issue,
+        SpeakerInputError value => value.issue,
+        _ => fallback,
+      };
+}
+
+class SpeakerOperationError extends StateError {
+  SpeakerOperationError(this.issue) : super(issue.name);
+  final SpeakerIssue issue;
+}
+
+class SpeakerInputError extends ArgumentError {
+  SpeakerInputError(this.issue) : super(issue.name);
+  final SpeakerIssue issue;
+}
 
 enum SpeakerEditKind { rename, merge, undo }
 
@@ -302,11 +340,11 @@ class SpeakerDiarizationDocument {
     final history = editHistory.toList();
     late final SpeakerLabels updated;
     if (edit.kind == SpeakerEditKind.undo) {
-      if (history.isEmpty) throw StateError(l10n.noChangesToUndo);
+      if (history.isEmpty) throw SpeakerOperationError(SpeakerIssue.noUndo);
       updated = history.removeLast();
     } else {
       if (!speakerIds.contains(edit.speakerId)) {
-        throw StateError(l10n.speakersHaveChangedReopenBeforeEditing);
+        throw SpeakerOperationError(SpeakerIssue.staleEdit);
       }
       final names = Map<String, String>.from(labels.names);
       final merged = Map<String, String>.from(labels.mergedInto);
@@ -318,7 +356,7 @@ class SpeakerDiarizationDocument {
               speakerIds.any(
                 (id) => id != edit.speakerId && displayName(id) == name,
               )) {
-            throw ArgumentError(l10n.aSpeakerWithThisNameAlreadyExists);
+            throw SpeakerInputError(SpeakerIssue.duplicateName);
           }
           if ((names[edit.speakerId] ?? '') == name) return this;
           if (name.isEmpty) {
@@ -328,7 +366,7 @@ class SpeakerDiarizationDocument {
           }
         case SpeakerEditKind.merge:
           if (!canMergeSpeakers(edit.speakerId, edit.value)) {
-            throw StateError(l10n.theseSpeakersCannotBeMergedListenAgain);
+            throw SpeakerOperationError(SpeakerIssue.invalidMerge);
           }
           for (final id
               in segments.map((segment) => segment.speakerId).toSet()) {
@@ -448,7 +486,7 @@ class SpeakerDiarizationDocument {
 void _validateSpeakerName(String name) {
   if (name.runes.length > 40 ||
       RegExp(r'[\x00-\x1f\x7f\u2028\u2029]').hasMatch(name)) {
-    throw ArgumentError(l10n.namesMayContainUpToCharactersWith);
+    throw SpeakerInputError(SpeakerIssue.invalidName);
   }
 }
 
@@ -456,13 +494,14 @@ class SpeakerDiarizationSnapshot {
   const SpeakerDiarizationSnapshot({
     required this.status,
     this.document,
-    this.message,
+    this.issue,
     this.requestedSpeakerCount,
     this.cancelling = false,
-  });
+  }) : progressMessage = null;
 
-  const SpeakerDiarizationSnapshot.unavailable({this.message})
+  const SpeakerDiarizationSnapshot.unavailable({this.issue})
     : status = SpeakerDiarizationStatus.unavailable,
+      progressMessage = null,
       document = null,
       cancelling = false,
       requestedSpeakerCount = null;
@@ -470,15 +509,17 @@ class SpeakerDiarizationSnapshot {
   const SpeakerDiarizationSnapshot.processing({
     this.requestedSpeakerCount,
     this.document,
-    this.message,
+    this.progressMessage,
     this.cancelling = false,
-  }) : status = SpeakerDiarizationStatus.processing;
+  }) : status = SpeakerDiarizationStatus.processing,
+       issue = null;
 
   final bool cancelling;
 
   final SpeakerDiarizationStatus status;
   final SpeakerDiarizationDocument? document;
-  final String? message;
+  final SpeakerIssue? issue;
+  final String? progressMessage;
   final int? requestedSpeakerCount;
 }
 

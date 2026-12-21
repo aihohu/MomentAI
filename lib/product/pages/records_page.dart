@@ -879,12 +879,11 @@ class _SearchResultCard extends StatelessWidget {
               l10n.matches(
                 (result.titleMatches.length + result.contentMatchCount)
                     .toString(),
-                (result.session.hasConfirmedGaps ||
-                            result.session.status ==
-                                SessionStatus.completedWithGaps
-                        ? l10n.recordingHasGaps
-                        : '')
-                    .toString(),
+                result.session.recoveryGapUnconfirmed
+                    ? ' · ${l10n.recoveryInterrupted}'
+                    : result.session.showAudioGapWarning
+                    ? l10n.recordingHasGaps
+                    : '',
               ),
             ),
             for (final hit in result.previewHits)

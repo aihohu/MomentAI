@@ -6,6 +6,10 @@ abstract interface class AiCredentialStore {
   Future<void> delete();
 }
 
+extension AiModelCatalogReader on AiCredentialStore {
+  Future<AiModelCatalog> readModels() async => (await read()).models;
+}
+
 abstract interface class MigratedAiCredentialStore
     implements AiCredentialStore {
   Future<void> saveAfterRemoval(

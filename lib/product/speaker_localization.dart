@@ -41,3 +41,29 @@ Map<String, Object?> localizedSpeakerAttribution({
     },
   };
 }
+
+extension SpeakerIssueMessage on SpeakerIssue {
+  String get message => switch (this) {
+    SpeakerIssue.analysisFailed => l10n.speakerAnalysisFailed,
+    SpeakerIssue.unreadable => l10n.speakerReadFailed,
+    SpeakerIssue.interrupted => l10n.speakerAnalysisInterrupted,
+    SpeakerIssue.missingModel => l10n.installTheSpeakerAnalysisModelInModel,
+    SpeakerIssue.unavailable => l10n.theSpeakerAnalysisServiceIsNotConnected,
+    SpeakerIssue.sourceChanged => l10n.speakerResultsDoNotMatchTheCurrent,
+    SpeakerIssue.otherAnalysis => l10n.anotherRecordingIsBeingAnalyzedTryAgain,
+    SpeakerIssue.busy => l10n.recordingOrAnotherLocalModelTaskIs,
+    SpeakerIssue.noAudio => l10n.noSavedAudioIsAvailableForSpeaker,
+    SpeakerIssue.unsupportedAudio =>
+      l10n.speakerAnalysisCurrentlyRequiresSavedAudioAt,
+    SpeakerIssue.incompleteAudio => l10n.speakerAudioIncomplete,
+    SpeakerIssue.noEdit => l10n.noSpeakerResultsAreAvailableToEdit,
+    SpeakerIssue.staleEdit => l10n.speakerResultsHaveChangedReopenThemBefore,
+    SpeakerIssue.saving => l10n.speakerResultsAreBeingProcessedWaitBefore,
+    SpeakerIssue.removeFailed => l10n.speakerRemoveFailed,
+    SpeakerIssue.editFailed => l10n.changesWereNotSavedTryAgainShortly,
+    SpeakerIssue.noUndo => l10n.noChangesToUndo,
+    SpeakerIssue.duplicateName => l10n.aSpeakerWithThisNameAlreadyExists,
+    SpeakerIssue.invalidName => l10n.namesMayContainUpToCharactersWith,
+    SpeakerIssue.invalidMerge => l10n.theseSpeakersCannotBeMergedListenAgain,
+  };
+}

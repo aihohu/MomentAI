@@ -22,7 +22,8 @@ internal class StoredSessionZip(file: File) : Closeable {
     init {
         try {
             val size = input.length()
-            require(size in 22..MAXIMUM_BYTES) {
+            checkLimit(size, MAXIMUM_BYTES)
+            require(size >= 22) {
                 NativeStrings.text(R.string.native_invalid_archive_size_the_maximum_is_2_gib_0)
             }
             input.seek(size - 22)
@@ -38,10 +39,8 @@ internal class StoredSessionZip(file: File) : Closeable {
             val count = end.u16(10)
             val centralSize = end.u32(12)
             val centralOffset = end.u32(16)
-            require(
-                count in 5..10000 && centralSize <= 4 * 1024 * 1024 &&
-                    centralOffset + centralSize == size - 22
-            )
+            checkDirectoryLimits(count, centralSize)
+            require(count >= requiredPaths.size && centralOffset + centralSize == size - 22)
             input.seek(centralOffset)
             val central = read(centralSize.toInt())
             var cursor = 0
@@ -54,12 +53,13 @@ internal class StoredSessionZip(file: File) : Closeable {
                 }
                 val h = central.copyOfRange(cursor, cursor + 46)
                 val length = h.u16(28)
+                checkLimit(length.toLong(), MAX_NAME_BYTES)
                 val bytes = h.u32(24)
                 val offset = h.u32(42)
                 require(
                     h.u16(6) <= 20 && h.u16(8) == 0x800 && h.u16(10) == 0 &&
                         h.u32(20) == bytes && h.u16(30) == 0 && h.u16(32) == 0 && h.u16(34) == 0 &&
-                        h.u16(36) == 0 && h.u32(38) == 0L && length in 1..240 &&
+                        h.u16(36) == 0 && h.u32(38) == 0L && length > 0 &&
                         cursor + 46 + length <= central.size && offset == expectedOffset
                 ) {
                     NativeStrings.text(
@@ -81,14 +81,8 @@ internal class StoredSessionZip(file: File) : Closeable {
                         R.string.native_the_archive_contains_unsafe_paths_or_duplicate_filenames_4
                     )
                 }
-                val limit = if (name ==
-                    "audio/session.wav"
-                ) {
-                    MAXIMUM_BYTES
-                } else {
-                    PortableText.METADATA_LIMIT
-                }
-                require(bytes <= limit && offset + 30 + length + bytes <= centralOffset) {
+                checkEntrySize(name, bytes)
+                require(offset + 30 + length + bytes <= centralOffset) {
                     NativeStrings.text(R.string.native_archive_entries_exceed_limits_or_overlap_5)
                 }
                 input.seek(offset)
@@ -120,31 +114,34 @@ internal class StoredSessionZip(file: File) : Closeable {
             throw failure
         }
     }
-    fun extract(destination: File): Map<String, JsonMap> {
+    fun extract(destination: File): Map<String, JsonMap> = scan(destination)
+
+    // Re-read the exact bytes that will be shared, without extracting a second copy.
+    private fun scan(destination: File?): Map<String, JsonMap> {
         val result = linkedMapOf<String, JsonMap>()
         val buffer = ByteArray(256 * 1024)
         for (entry in entries) {
-            val file = File(destination, entry.path)
-            check(file.parentFile!!.isDirectory || file.parentFile!!.mkdirs())
-            check(!file.exists())
+            val file = destination?.let { File(it, entry.path) }
+            if (file != null) {
+                check(file.parentFile!!.isDirectory || file.parentFile!!.mkdirs())
+                check(!file.exists())
+            }
             input.seek(entry.offset)
             val crc = CRC32()
             val digest = MessageDigest.getInstance("SHA-256")
             var remaining = entry.size
-            FileOutputStream(file).use { output ->
+            file?.let { FileOutputStream(it) }.use { output ->
                 while (remaining > 0) {
                     val count = minOf(remaining, buffer.size.toLong()).toInt()
                     input.readFully(buffer, 0, count)
-                    output.write(buffer, 0, count)
+                    output?.write(buffer, 0, count)
                     crc.update(buffer, 0, count)
                     digest.update(buffer, 0, count)
                     remaining -= count
                 }
-                output.fd.sync()
+                output?.fd?.sync()
             }
-            require(crc.value == entry.crc) {
-                NativeStrings.text(R.string.native_archive_crc_verification_failed_8)
-            }
+            if (crc.value != entry.crc) throw TransferFailure(TransferIssue.INVALID)
             result[entry.path] = mapOf(
                 "path" to entry.path,
                 "byteCount" to entry.size,
@@ -157,6 +154,11 @@ internal class StoredSessionZip(file: File) : Closeable {
     override fun close() = input.close()
     companion object {
         const val MAXIMUM_BYTES = 2L * 1024 * 1024 * 1024
+        const val MAX_MANIFEST_BYTES = 2L * 1024 * 1024
+        const val MAX_CENTRAL_BYTES = 4L * 1024 * 1024
+        const val MAX_NAME_BYTES = 240L
+        const val MAX_ENTRIES = 10_000
+
         val requiredPaths =
             setOf(
                 "manifest.json",
@@ -187,43 +189,86 @@ internal class StoredSessionZip(file: File) : Closeable {
             val file = File(root, path)
             return mapOf("path" to path, "byteCount" to file.length(), "sha256" to sha(file))
         }
-        fun write(root: File, paths: List<String>, destination: File) {
-            require(paths.size in 5..10000 && paths.all(::allowedPath))
-            val total = paths.sumOf { File(root, it).length() }
-            require(total + paths.size * 600L + 22 <= MAXIMUM_BYTES) {
-                NativeStrings.text(R.string.native_the_archive_exceeds_2_gib_9)
+        private fun checkLimit(size: Long, limit: Long) {
+            require(size >= 0)
+            if (size > limit) throw TransferFailure(TransferIssue.TOO_LARGE)
+        }
+
+        fun checkDirectoryLimits(count: Int, centralBytes: Long) {
+            checkLimit(count.toLong(), MAX_ENTRIES.toLong())
+            checkLimit(centralBytes, MAX_CENTRAL_BYTES)
+        }
+
+        fun checkEntrySize(path: String, bytes: Long) {
+            val limit = when (path) {
+                "audio/session.wav" -> MAXIMUM_BYTES
+                "manifest.json" -> MAX_MANIFEST_BYTES
+                else -> PortableText.METADATA_LIMIT
             }
-            FileOutputStream(destination).use { output ->
-                val zip = ZipOutputStream(output, Charsets.UTF_8)
-                for (path in paths.sorted()) {
-                    val file = File(root, path)
-                    val crc = CRC32()
-                    file.inputStream().use { input ->
+            checkLimit(bytes, limit)
+        }
+
+        // STORE, UTF-8 names, no extra fields, comments or data descriptors.
+        // Validate each operand before addition so even invalid input cannot wrap.
+        fun projectedSize(entries: List<Pair<String, Long>>): Long {
+            checkDirectoryLimits(entries.size, 0)
+            val names = mutableSetOf<String>()
+            var local = 0L
+            var central = 0L
+            for ((path, size) in entries) {
+                val length = path.toByteArray(Charsets.UTF_8).size
+                checkLimit(length.toLong(), MAX_NAME_BYTES)
+                require(allowedPath(path) && names.add(Normalizer.normalize(path, Normalizer.Form.NFC).lowercase(Locale.ROOT)))
+                checkEntrySize(path, size)
+                local += 30L + length + size
+                central += 46L + length
+            }
+            require(names.containsAll(requiredPaths))
+            checkDirectoryLimits(entries.size, central)
+            return (local + central + 22).also { checkLimit(it, MAXIMUM_BYTES) }
+        }
+
+        fun write(root: File, paths: List<String>, destination: File, expected: Map<String, JsonMap>? = null) {
+            val size = projectedSize(paths.map { it to File(root, it).length() })
+            val artifacts = expected ?: paths.associateWith { artifact(root, it) }
+            check(destination.createNewFile())
+            var verified = false
+            try {
+                FileOutputStream(destination).use { output ->
+                    ZipOutputStream(output, Charsets.UTF_8).use { zip ->
                         val buffer = ByteArray(256 * 1024)
-                        while (true) {
-                            val count = input.read(buffer)
-                            if (count <
-                                0
-                            ) {
-                                break
+                        for (path in paths.sorted()) {
+                            val file = File(root, path)
+                            val crc = CRC32()
+                            file.inputStream().use { input ->
+                                while (true) {
+                                    val count = input.read(buffer)
+                                    if (count < 0) break
+                                    crc.update(buffer, 0, count)
+                                }
                             }
-                            crc.update(buffer, 0, count)
+                            val entry = ZipEntry(path).apply {
+                                method = ZipEntry.STORED
+                                this.size = file.length()
+                                compressedSize = this.size
+                                this.crc = crc.value
+                                time = 1704067200000L
+                            }
+                            zip.putNextEntry(entry)
+                            file.inputStream().use { it.copyTo(zip, buffer.size) }
+                            zip.closeEntry()
                         }
+                        zip.finish()
+                        zip.flush()
+                        output.fd.sync()
                     }
-                    val entry = ZipEntry(path).apply {
-                        method = ZipEntry.STORED
-                        size = file.length()
-                        compressedSize = size
-                        this.crc = crc.value
-                        time = 1704067200000L
-                    }
-                    zip.putNextEntry(entry)
-                    file.inputStream().use { it.copyTo(zip, 256 * 1024) }
-                    zip.closeEntry()
                 }
-                zip.finish()
-                zip.flush()
-                output.fd.sync()
+                if (destination.length() != size || StoredSessionZip(destination).use { it.scan(null) } != artifacts) {
+                    throw TransferFailure(TransferIssue.INVALID)
+                }
+                verified = true
+            } finally {
+                if (!verified) destination.delete()
             }
         }
     }
