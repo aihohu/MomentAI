@@ -2,9 +2,9 @@
 
 [简体中文](README.zh-CN.md) · [Documentation](README.md)
 
-These guides describe the implementation at the selected source revision. Application
-version comes from [pubspec.yaml](../pubspec.yaml), currently `0.2.0+1`; packaged
-compatibility and device coverage belong to that release's notes. This repository
+These guides describe the selected source revision. The [app version](../pubspec.yaml)
+is `0.2.1+1` with [Android build 14](../android/gradle.properties) and iOS build 1.
+See the release notes for compatibility and device coverage. This repository
 has no documentation-site build; the website link in README is not a generated copy.
 
 | Reader | Reading order |

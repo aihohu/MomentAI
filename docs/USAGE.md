@@ -59,6 +59,7 @@ Add a connection and model under **Settings → AI models and services**, then c
 - **Chat** sends your question and up to 6 recent exchanges from this conversation to the selected model. Attaching recordings or opening **Ask AI** from a recording also includes the selected titles, transcripts and existing speaker labels.
 - **Switching models** sends nothing. Your next message shares this context with the new model, even when you switch providers or move from a local model to a cloud service. Start a new conversation to leave out previous exchanges.
 - **AI summary** uses the current title, transcript and speaker labels. After saving a new recording, you can generate a title, introduction and summary. With **Settings → AI summary → Summarize after saving** enabled, eligible new recordings automatically use the current summary model. This setting remains active when you change models.
+- If part of the transcript fails to save, MomentAI skips the automatic summary for that recording. Choose **Transcribe again** in the recording details, then start a summary manually. You can also summarize just the text that was saved.
 - These text requests exclude audio, photos and notes. Deleting a recording leaves existing independent chats in place. Delete those conversations separately if needed.
 
 The base URL cannot contain embedded credentials, a query, or a fragment. For an
@@ -67,6 +68,9 @@ do not paste the key into an issue. Cancellation stops local generation handling
 the provider may still charge. AI output needs human review and is not original audio.
 
 ## Confirm a transfer
+
+If a recovered recording ends before an annotation or transcript segment, MomentAI blocks the full export.
+Keep the original record. Choose **Share and export → WAV audio** to share the playable audio separately.
 
 Use the export/import sequence above with a short synthetic recording. Compare
 playback duration, a known audio position, text and photos on the receiving device.

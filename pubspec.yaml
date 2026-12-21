@@ -5,7 +5,7 @@ repository: https://github.com/aihohu/MomentAI
 issue_tracker: https://github.com/aihohu/MomentAI/issues
 publish_to: 'none'
 
-version: 0.2.0+1
+version: 0.2.1+1
 
 environment:
   sdk: ^3.12.2
