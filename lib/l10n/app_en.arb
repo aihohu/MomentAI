@@ -4,6 +4,7 @@
   "transferInvalidArchive": "This file is damaged or incomplete. Choose another copy.",
   "transferUnsupportedArchive": "Choose a supported .momentai recording.",
   "transferArchiveTooLarge": "The archive exceeds the file size or entry limit.",
+  "transferAudioBoundary": "Some items fall outside the playable audio. You can share the audio separately, but can’t export the full recording.",
   "recoveryInterrupted": "Recording interrupted",
   "recoveryEndingUnverified": "The end of the recording could not be verified.",
   "recoveryConfirmedGapUnknown": "Gap confirmed, duration unknown",

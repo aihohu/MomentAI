@@ -10,6 +10,7 @@ import java.text.ParsePosition
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.UUID
+import org.json.JSONObject
 
 /** Serial-queue only. Imports become visible with one same-volume directory rename. */
 internal class SessionArchive(
@@ -142,13 +143,56 @@ internal class SessionArchive(
             file.delete()
         }
     }
+
+    // Recovery retains the original rows. The playback timeline hides the damaged
+    // tail, so checking that projection alone could silently drop user content.
+    private fun checkArchiveBounds(store: SessionStore, samples: Long, captures: List<JsonMap>) {
+        fun checkSample(value: Long) {
+            if (value !in 0L..samples) throw TransferFailure(TransferIssue.AUDIO_BOUNDARY)
+        }
+        for (row in captures) {
+            if (row["captureState"] == "committed") checkSample((row["sampleOffset"] as Number).toLong())
+        }
+        val transcripts = "SELECT start_sample,end_sample FROM transcript_segments ORDER BY start_sample"
+        store.db.rawQuery(transcripts, null).use { rows ->
+            var previousEnd = 0L
+            while (rows.moveToNext()) {
+                val start = rows.getLong(0)
+                val end = rows.getLong(1)
+                if (start < previousEnd || end <= start || end > samples) {
+                    throw TransferFailure(TransferIssue.AUDIO_BOUNDARY)
+                }
+                previousEnd = end
+            }
+        }
+        // Keep the existing filter for diagnostic events outside the playable
+        // prefix. Only transcription events carry additional user text ranges.
+        val gaps = """SELECT sample_offset,payload_json FROM events
+            WHERE type IN ('bailian_transcription_gap','bailian_transcription_gap_filled')"""
+        store.db.rawQuery(gaps, null).use { rows ->
+            while (rows.moveToNext()) {
+                checkSample(rows.getLong(0))
+                val payload = JSONObject(rows.getString(1))
+                if (payload.has("fromSample")) checkSample(payload.optLong("fromSample", -1L))
+                if (payload.has("toSample")) checkSample(payload.optLong("toSample", -1L))
+                val segments = payload.optJSONArray("segments") ?: continue
+                for (i in 0 until segments.length()) {
+                    val segment = segments.optJSONObject(i) ?: continue
+                    if (segment.has("startSample")) checkSample(segment.optLong("startSample", -1L))
+                    if (segment.has("endSample")) checkSample(segment.optLong("endSample", -1L))
+                }
+            }
+        }
+    }
+
     fun export(directory: String): JsonMap = SessionStore(SessionStore.resolve(root, directory)).use { store ->
         if (store.status() !in setOf("completed", "completed_with_gaps")) throw TransferFailure(TransferIssue.BUSY)
         val samples = store.highWater()
         if (samples <= 0) throw TransferFailure(TransferIssue.UNAVAILABLE)
-        val imageRows = store.captureEvents().filter {
-            it["type"] == "image" &&
-                it["captureState"] == "committed" && it.num("sampleOffset") <= samples
+        val captures = store.captureEvents()
+        checkArchiveBounds(store, samples, captures)
+        val imageRows = captures.filter {
+            it["type"] == "image" && it["captureState"] == "committed"
         }
         // Fail before materializing the WAV or copying images when even an
         // empty set of metadata would exceed the portable ZIP32 envelope.

@@ -8,6 +8,7 @@ enum SessionTransferFailure: String, Error {
   case cancelled = "transfer_cancelled"
   case space = "transfer_space"
   case invalid = "transfer_invalid"
+  case audioBoundary = "transfer_audio_boundary"
   case unsupported = "transfer_unsupported"
   case tooLarge = "transfer_too_large"
   case expired = "transfer_expired"

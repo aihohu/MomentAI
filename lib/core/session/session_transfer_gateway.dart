@@ -131,6 +131,7 @@ enum SessionTransferFailure {
   invalid,
   unsupported,
   tooLarge,
+  audioBoundary,
   expired,
   conflict,
   unavailable,
@@ -152,6 +153,9 @@ enum SessionTransferFailure {
       'transfer_space' => space,
       'transfer_unavailable' => unavailable,
       'transfer_too_large' => tooLarge,
+      'transfer_audio_boundary'
+          when operation == exportFile || operation == share =>
+        audioBoundary,
       'transfer_invalid' when operation == importFile => invalid,
       'transfer_unsupported' when operation == importFile => unsupported,
       'transfer_expired' when operation == importFile => expired,
@@ -168,6 +172,7 @@ enum SessionTransferFailure {
     invalid => l10n.transferInvalidArchive,
     unsupported => l10n.transferUnsupportedArchive,
     tooLarge => l10n.transferArchiveTooLarge,
+    audioBoundary => l10n.transferAudioBoundary,
     expired => l10n.audioImportExpired,
     conflict => l10n.transferConflict,
     unavailable => l10n.transferUnavailable,

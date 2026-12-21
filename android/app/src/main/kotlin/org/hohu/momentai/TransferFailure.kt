@@ -12,6 +12,7 @@ import java.util.concurrent.CancellationException
 import org.json.JSONException
 
 internal enum class TransferIssue(val code: String) {
+    AUDIO_BOUNDARY("transfer_audio_boundary"),
     BUSY("transfer_busy"),
     CANCELLED("transfer_cancelled"),
     SPACE("transfer_space"),

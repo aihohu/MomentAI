@@ -4,6 +4,7 @@
   "transferInvalidArchive": "文件已损坏或不完整，请重新选择。",
   "transferUnsupportedArchive": "无法打开此文件，请选择支持的 .momentai 记录。",
   "transferArchiveTooLarge": "归档大小或文件数量超出限制。",
+  "transferAudioBoundary": "部分内容超出可回听范围，无法完整导出。可单独分享音频。",
   "recoveryInterrupted": "录音曾中断",
   "recoveryEndingUnverified": "无法核实末尾是否完整。",
   "recoveryConfirmedGapUnknown": "已确认有缺口，时长不明",

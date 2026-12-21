@@ -252,6 +252,8 @@ final class SessionExporter {
     guard samples <= (StoredZIPReader.maximumArchiveBytes - 44) / 2 else {
       throw SessionTransferFailure.tooLarge
     }
+    let rawTimeline = try store.timeline()
+    try validateArchiveTimeline(rawTimeline, samples: samples)
     let images = try store.captureAssets().filter {
       $0.type == "image" && $0.captureState == "committed" && $0.assetState == "committed"
     }
@@ -298,7 +300,7 @@ final class SessionExporter {
       let imagePaths = Dictionary(
         uniqueKeysWithValues: exportedImages.map { ($0.eventID, $0.path) }
       )
-      let sourceTimeline = try store.timeline().map {
+      let sourceTimeline = rawTimeline.map {
         canonicalTimelineItem($0, imagePaths: imagePaths)
       }
       let textProjection = try exportTextProjection(
@@ -467,6 +469,42 @@ final class SessionExporter {
       try? fileManager.removeItem(at: partialBundleURL)
       try? fileManager.removeItem(at: partialArchiveURL)
       throw error
+    }
+  }
+
+  // Recovery can shorten the playable audio while preserving the original
+  // timeline. Validate the same rows we will serialize before creating files.
+  private func validateArchiveTimeline(_ timeline: [[String: Any]], samples: Int64) throws {
+    let bounds = 0...samples
+    var previousEnd: Int64 = 0
+    for item in timeline {
+      guard let offset = item["sampleOffset"] as? Int64, bounds.contains(offset) else {
+        throw SessionTransferFailure.audioBoundary
+      }
+      if item["kind"] as? String == "transcript" {
+        // SessionStore orders these by sample. v1 permits adjacent ranges.
+        guard item["startSample"] as? Int64 == offset, let end = item["endSample"] as? Int64,
+          offset >= previousEnd, end > offset, end <= samples
+        else { throw SessionTransferFailure.audioBoundary }
+        previousEnd = end
+      }
+      // Only these events carry additional playable ranges. Recovery counters
+      // such as observed samples may legitimately exceed the surviving audio.
+      guard let type = item["type"] as? String,
+        type == "bailian_transcription_gap" || type == "bailian_transcription_gap_filled",
+        let payload = item["payload"] as? [String: Any]
+      else { continue }
+      func checkAnchor(_ value: Any?) throws {
+        if let sample = value as? Int64, !bounds.contains(sample) {
+          throw SessionTransferFailure.audioBoundary
+        }
+      }
+      try checkAnchor(payload["fromSample"])
+      try checkAnchor(payload["toSample"])
+      for case let segment as [String: Any] in payload["segments"] as? [Any] ?? [] {
+        try checkAnchor(segment["startSample"])
+        try checkAnchor(segment["endSample"])
+      }
     }
   }
 

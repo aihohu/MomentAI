@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:momentai/core/session/session_transfer_gateway.dart';
 import 'package:momentai/domain/session/session_export_result.dart';
 import 'package:momentai/l10n/app_localization.dart';
 import 'package:momentai/product/product_theme.dart';
@@ -10,9 +11,13 @@ import 'package:momentai/product/widgets/session_playback_bar.dart';
 
 import 'support/product/experience.dart';
 import 'support/product/sessions.dart';
+import 'support/product/transfer.dart';
 
 void main() {
-  SessionDetailController open(FakeSessionExperienceGateway gateway) {
+  SessionDetailController open(
+    FakeSessionExperienceGateway gateway, {
+    SessionTransferGateway transfer = const NativeSessionTransferGateway(),
+  }) {
     final controller = SessionDetailController(
       session: sessionSummary(
         id: 'session_2',
@@ -21,6 +26,7 @@ void main() {
         durationMs: gateway.playbackDurationMs,
       ),
       gateway: gateway,
+      transferGateway: transfer,
     );
     addTearDown(controller.dispose);
     return controller;
@@ -72,6 +78,45 @@ void main() {
     },
   );
 
+  testWidgets(
+    'out-of-range content blocks the archive but allows audio sharing',
+    (tester) async {
+      final transfer = FakeTransferGateway();
+      final gateway = _OutOfRangeGateway();
+      final controller = open(gateway, transfer: transfer);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildProductTheme(),
+          home: Scaffold(body: SessionExportSheet(controller: controller)),
+        ),
+      );
+      final export = find.byKey(const Key('generate-product-export'));
+      await tester.ensureVisible(export);
+      await tester.tap(export);
+      await tester.pumpAndSettle();
+      expect(find.text(l10n.transferAudioBoundary), findsOneWidget);
+      expect(find.byKey(const Key('share-product-export')), findsNothing);
+      expect(controller.exportResult, isNull);
+      expect(transfer.formats, isEmpty);
+      final audio = find.byKey(const Key('share-session-audio'));
+      await tester.ensureVisible(audio);
+      await tester.tap(audio);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('confirm-share-record')));
+      await tester.pumpAndSettle();
+      expect(transfer.formats, [SessionShareFormat.audio]);
+
+      gateway.outOfRange = false;
+      await controller.generateExport();
+      expect(controller.exportResult, isNotNull);
+      gateway.outOfRange = true;
+      await controller.generateExport();
+      expect(controller.exportResult, isNull);
+      await controller.shareExport();
+      expect(gateway.shareCount, 0);
+    },
+  );
+
   testWidgets('retrying a failed share reuses the successful export', (
     tester,
   ) async {
@@ -107,6 +152,16 @@ void main() {
     expect(gateway.exportCount, 1);
     expect(gateway.shareCount, 1);
   });
+}
+
+class _OutOfRangeGateway extends FakeSessionExperienceGateway {
+  bool outOfRange = true;
+
+  @override
+  Future<SessionExportResult> exportSession(String directory) async {
+    if (outOfRange) throw PlatformException(code: 'transfer_audio_boundary');
+    return super.exportSession(directory);
+  }
 }
 
 class _RetryGateway extends FakeSessionExperienceGateway {

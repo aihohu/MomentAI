@@ -262,7 +262,8 @@ class SessionExportSheet extends StatelessWidget {
                     ),
                   ),
                 ),
-              ] else
+              ] else if (controller.exportError !=
+                  SessionTransferFailure.audioBoundary)
                 SizedBox(
                   width: double.infinity,
                   child: FilledButton.icon(
@@ -276,9 +277,12 @@ class SessionExportSheet extends StatelessWidget {
                 ),
               if (controller.exportError != null) ...[
                 const SizedBox(height: 12),
-                Text(
-                  controller.exportError!.message,
-                  style: TextStyle(color: context.productColors.error),
+                Semantics(
+                  liveRegion: true,
+                  child: Text(
+                    controller.exportError!.message,
+                    style: TextStyle(color: context.productColors.error),
+                  ),
                 ),
               ],
             ],

@@ -280,6 +280,7 @@ class M3bContracts(private val instrumentation: Instrumentation, private val che
             }
             checks += "reopened_and_listed_recovery_distinguish_evidence_without_changing_exports"
             verifyDamagedAudio(root, schema)
+            verifyArchiveBounds(root, schema, jpeg)
         } finally {
             root.deleteRecursively()
         }
@@ -334,12 +335,10 @@ class M3bContracts(private val instrumentation: Instrumentation, private val che
                     )
                 )
             }
-            val exported = transfer.export(directory.path)
-            val wav = File(exported.str("audioPath")).readBytes()
+            val failure = runCatching { transfer.export(directory.path) }.exceptionOrNull()
+            check(failure?.transferCode() == "transfer_audio_boundary")
+            val wav = transfer.share(directory.name, "audio").readBytes()
             check(wav.copyOfRange(44, wav.size).contentEquals(audio[0]))
-            val archive = File(exported.str("archivePath"))
-            archive.inputStream().use { transfer.prepare(it, archive.name) }
-            transfer.cancel()
             check(files[0].readBytes().contentEquals(audio[0]) && files[2].readBytes().contentEquals(audio[2]))
             when (fault) {
                 "missing" -> check(!files[1].exists())
@@ -347,6 +346,72 @@ class M3bContracts(private val instrumentation: Instrumentation, private val che
                 "checksum" -> check(files[1].readBytes().contentEquals(ByteArray(32000)))
             }
             checks += "recovery_verified_prefix_$fault"
+        }
+    }
+
+    private fun verifyArchiveBounds(root: File, schema: String, jpeg: ByteArray) {
+        val exports = File(root, "bounded_exports")
+        val transfer = SessionArchive(context, root, exports, { 10_000_000_000 })
+        for (kind in listOf("bookmark", "thought", "image", "crossing", "gap", "fill", "boundary")) {
+            val directory = File(root, "session_bound_$kind")
+            SessionStore(directory, schema, kind).use { store ->
+                store.setStatus("recording")
+                store.commitPcm(ByteArray(32000))
+                if (kind == "boundary") store.addCapture("bookmark", elapsedNs = 10, epoch = "test")
+                val damaged = File(store.commitPcm(ByteArray(32000)).str("path"))
+                store.event("audio_route_changed")
+                when (kind) {
+                    "bookmark", "thought", "image" -> {
+                        val row = store.addCapture(kind, "note", 20, "test")
+                        if (kind == "image") store.commitImage(row.str("eventId"), jpeg)
+                    }
+                    "crossing", "boundary" -> store.commitTranscript(
+                        mapOf(
+                            "sessionId" to store.id,
+                            "segmentId" to "final",
+                            "startSample" to 8000L,
+                            "endSample" to if (kind == "boundary") 16000L else 16001L,
+                            "text" to "test"
+                        )
+                    )
+                    "gap" -> store.event(
+                        "bailian_transcription_gap",
+                        8000L,
+                        mapOf("fromSample" to 8000L, "toSample" to 16001L)
+                    )
+                    "fill" -> store.event(
+                        "bailian_transcription_gap_filled",
+                        8000L,
+                        mapOf(
+                            "fromSample" to 8000L,
+                            "toSample" to 16000L,
+                            "modelId" to "test",
+                            "segments" to listOf(mapOf("startSample" to 8000L, "endSample" to 16001L, "text" to "test"))
+                        )
+                    )
+                }
+                check(damaged.delete())
+                check(SessionRecovery.recover(store)["lastCommittedSample"] == 16000L)
+            }
+            if (kind == "boundary") {
+                val archive = File(transfer.export(directory.path).str("archivePath"))
+                val preview = archive.inputStream().use { transfer.prepare(it, archive.name) }
+                val copy = transfer.commit(preview.str("token"), true)
+                SessionStore(File(copy.str("directory"))).use { store ->
+                    val timeline = store.timeline()
+                    check(store.highWater() == 16000L && timeline.none { it["type"] == "audio_route_changed" })
+                    check(timeline.single { it["type"] == "bookmark" }.num("sampleOffset") == 16000L)
+                    check(timeline.single { it["kind"] == "transcript" }.num("endSample") == 16000L)
+                }
+            } else {
+                val database = File(directory, "session.sqlite")
+                val before = StoredSessionZip.sha(database)
+                val failure = runCatching { transfer.export(directory.path) }.exceptionOrNull()
+                check(failure?.transferCode() == "transfer_audio_boundary") { "Expected boundary failure for $kind" }
+                check(exports.listFiles().isNullOrEmpty() && StoredSessionZip.sha(database) == before)
+                if (kind == "image") check(File(directory, "assets").listFiles()!!.single().readBytes().contentEquals(jpeg))
+            }
+            checks += "recovered_archive_$kind"
         }
     }
 

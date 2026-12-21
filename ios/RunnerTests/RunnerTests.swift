@@ -346,6 +346,7 @@ final class RunnerTests: XCTestCase {
     assertTransferFailure(SessionExportError.invalidChunk(note), "transfer_invalid")
     assertTransferFailure(SessionExportError.invalidState("recording"), "recording_active")
     assertTransferFailure(SessionTransferFailure.busy, "transfer_busy")
+    assertTransferFailure(SessionTransferFailure.audioBoundary, "transfer_audio_boundary")
     assertTransferFailure(SessionTransferFailure.tooLarge, "transfer_too_large")
     assertTransferFailure(CocoaError(.fileReadNoPermission), "transfer_unavailable")
     assertTransferFailure(CocoaError(.fileWriteOutOfSpace), "transfer_space")

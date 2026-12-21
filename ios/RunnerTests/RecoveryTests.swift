@@ -1,10 +1,137 @@
 import Foundation
 import SQLite3
+import UIKit
 import XCTest
 
 @testable import Runner
 
 extension RunnerTests {
+  private func archiveClock(_ sample: Int64) -> ClockSnapshot {
+    ClockSnapshot(
+      sampleOffset: sample, atMs: sample / 16, monotonicElapsedNs: UInt64(sample) * 62_500,
+      wallTime: "2026-08-31T00:00:00Z", clockEpochID: "clock_recovery")
+  }
+
+  private func recoverFirstSecond(_ store: SessionStore) throws {
+    try FileManager.default.removeItem(
+      at: store.directoryURL.appendingPathComponent("audio/chunk_1.pcm"))
+    let report = try RecoveryCoordinator().recover(directoryPath: store.directoryURL.path)
+    XCTAssertEqual(report["lastCommittedSample"] as? Int64, 16_000)
+  }
+
+  private func assertArchiveBlocked(_ store: SessionStore) throws {
+    let path = store.directoryURL.path
+    let before = try store.timeline() as NSArray
+    let exporter = SessionExporter()
+    XCTAssertThrowsError(try exporter.export(directoryPath: path)) {
+      XCTAssertEqual($0 as? SessionTransferFailure, .audioBoundary)
+    }
+    XCTAssertFalse(
+      fileManagerExists(store.directoryURL.appendingPathComponent("stage1_export_probe.json")))
+    let audio = try exporter.exportShare(directoryPath: path, format: "audio")
+    let files = try FileManager.default.contentsOfDirectory(
+      atPath: audio.deletingLastPathComponent().path)
+    XCTAssertEqual(files, [audio.lastPathComponent])
+    XCTAssertEqual(try Data(contentsOf: audio).dropFirst(44), Data(repeating: 1, count: 32_000))
+    XCTAssertEqual(try store.timeline() as NSArray, before)
+    try FileManager.default.removeItem(at: audio)
+  }
+
+  func testRecoveredArchiveBlocksLateBookmarkThoughtAndEventButKeepsAudio() throws {
+    for kind in ["bookmark", "thought", "event"] {
+      let store = try SessionStore(directoryURL: interruptedRecording(kind), create: false)
+      switch kind {
+      case "bookmark":
+        _ = try store.commitBookmark(eventID: "mark", clock: archiveClock(40_000))
+      case "thought":
+        _ = try store.commitThought(eventID: "note", text: "随想", clock: archiveClock(16_001))
+      default:
+        try store.insertEvent(type: "audio_route_changed", sampleOffset: 16_001)
+      }
+      try recoverFirstSecond(store)
+      try assertArchiveBlocked(store)
+    }
+  }
+
+  func testRecoveredArchiveBlocksLatePhotoAndPreservesImageBytes() throws {
+    let store = try SessionStore(directoryURL: interruptedRecording("late_image"), create: false)
+    let path = "assets/photo.jpg"
+    let url = store.directoryURL.appendingPathComponent(path)
+    _ = try store.beginImageCapture(
+      eventID: "photo", blobID: "blob", relativePath: path, clock: archiveClock(16_001))
+    let jpeg = UIGraphicsImageRenderer(size: CGSize(width: 2, height: 2)).jpegData(
+      withCompressionQuality: 0.8
+    ) { _ in }
+    try jpeg.write(to: url)
+    _ = try store.commitImageCapture(
+      eventID: "photo", byteCount: Int64(jpeg.count), sha256: SessionStore.sha256(jpeg))
+    try recoverFirstSecond(store)
+    try assertArchiveBlocked(store)
+    XCTAssertEqual(try Data(contentsOf: url), jpeg)
+    XCTAssertEqual(try store.captureAsset(eventID: "photo")?.captureState, "committed")
+  }
+
+  func testRecoveredArchiveChecksEntireTranscriptAndGapRanges() throws {
+    for kind in ["crossing", "overlap", "empty", "gap", "fill"] {
+      let store = try SessionStore(directoryURL: interruptedRecording(kind), create: false)
+      func transcript(_ start: Int, _ end: Int) throws {
+        _ = try store.commitTranscriptSegment([
+          "segmentId": "segment_\(start)", "sessionId": store.sessionID,
+          "startSample": start, "endSample": end, "text": "文字",
+        ])
+      }
+      switch kind {
+      case "crossing": try transcript(8_000, 16_001)
+      case "empty": try transcript(8_000, 8_000)
+      case "overlap":
+        try transcript(0, 8_001)
+        try transcript(8_000, 16_000)
+      case "gap":
+        try store.insertEvent(
+          type: "bailian_transcription_gap", sampleOffset: 0,
+          payload: ["fromSample": 0, "toSample": 16_001])
+      default:
+        try store.insertEvent(
+          type: "bailian_transcription_gap_filled", sampleOffset: 0,
+          payload: [
+            "fromSample": 0, "toSample": 16_000, "modelId": "fixture",
+            "segments": [["startSample": 0, "endSample": 16_001, "text": "补转"]],
+          ])
+      }
+      try recoverFirstSecond(store)
+      try assertArchiveBlocked(store)
+    }
+  }
+
+  func testRecoveredArchiveRoundTripsBookmarkAndTranscriptExactlyAtAudioEnd() throws {
+    let store = try SessionStore(directoryURL: interruptedRecording("at_end"), create: false)
+    _ = try store.commitBookmark(eventID: "mark", clock: archiveClock(16_000))
+    for start in [0, 8_000] {
+      _ = try store.commitTranscriptSegment([
+        "segmentId": "segment_\(start)", "sessionId": store.sessionID,
+        "startSample": start, "endSample": start + 8_000, "text": "访谈",
+      ])
+    }
+    try recoverFirstSecond(store)
+    let result = try SessionExporter().export(directoryPath: store.directoryURL.path)
+    let archive = URL(fileURLWithPath: try XCTUnwrap(result["archivePath"] as? String))
+    let importer = SessionImporter(root: rootURL, freeBytes: { .max })
+    let preview = try importer.prepare(archive: archive)
+    let copy = try importer.commit(token: XCTUnwrap(preview["token"] as? String), asCopy: true)
+    let url = URL(fileURLWithPath: try XCTUnwrap(copy["directory"] as? String))
+    let restored = try SessionStore(directoryURL: url, create: false)
+    XCTAssertEqual(try CommittedAudioManifest(store: restored).durationSamples, 16_000)
+    let rows = try restored.timeline()
+    XCTAssertEqual(rows.compactMap { $0["endSample"] as? Int64 }, [8_000, 16_000])
+    let mark = try XCTUnwrap(rows.first { $0["type"] as? String == "bookmark" })
+    XCTAssertEqual(mark["sampleOffset"] as? Int64, 16_000)
+
+    // Synthetic archive for the optional Android peer import contract.
+    let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+    try Data(contentsOf: archive).write(
+      to: cache.appendingPathComponent("ios-recovered-v1.momentai"), options: .atomic)
+  }
+
   func testRecordingOnlyChoiceSurvivesRecoveryAndIsScopedToOneRecording() throws {
     let recording = rootURL.appendingPathComponent("session_audio_only")
     let store = try SessionStore(directoryURL: recording, create: true, title: "访谈")

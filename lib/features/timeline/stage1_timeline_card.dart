@@ -237,6 +237,7 @@ class _Stage1TimelineCardState extends State<Stage1TimelineCard> {
     if (_exporting) return;
     setState(() {
       _exporting = true;
+      _export = null;
       _exportError = null;
     });
     try {

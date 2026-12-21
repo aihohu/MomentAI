@@ -664,6 +664,7 @@ class SessionDetailController extends ChangeNotifier {
       return;
     }
     exporting = true;
+    exportResult = null;
     exportError = null;
     exportNotice = null;
     notifyListeners();

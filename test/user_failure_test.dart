@@ -49,6 +49,7 @@ void main() {
           'transfer_closed': l10n.transferCancelled,
           'transfer_space': l10n.audioImportNoSpace,
           'transfer_too_large': l10n.transferArchiveTooLarge,
+          'transfer_audio_boundary': l10n.transferImportFailed,
           'transfer_invalid': l10n.transferInvalidArchive,
           'transfer_unsupported': l10n.transferUnsupportedArchive,
           'transfer_expired': l10n.audioImportExpired,
@@ -75,6 +76,21 @@ void main() {
           ).message,
           l10n.transferArchiveTooLarge,
         );
+        for (final operation in [
+          SessionTransferFailure.exportFile,
+          SessionTransferFailure.share,
+        ]) {
+          expect(
+            SessionTransferFailure.from(
+              PlatformException(
+                code: 'transfer_audio_boundary',
+                message: 'raw error',
+              ),
+              operation,
+            ).message,
+            l10n.transferAudioBoundary,
+          );
+        }
         final unknown = PlatformException(
           code: 'unknown',
           message: 'raw error',
