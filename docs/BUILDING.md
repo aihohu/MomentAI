@@ -26,7 +26,6 @@ python -m pip install -r scripts/requirements-dev.txt
 npm ci --ignore-scripts
 flutter pub get
 flutter gen-l10n
-git config core.hooksPath .githooks
 python scripts/dev.py check
 python scripts/dev.py test
 python scripts/prepare_models.py
@@ -38,6 +37,19 @@ models. The model script acquires the built-in model and verifies pinned sizes a
 SHA-256 values from [models/bundled.json](../models/bundled.json). Existing files can
 be reused with `--from-directory /path/to/model-directory`. Fix certificate trust
 errors instead of disabling TLS or integrity checks. Optional models download in-app.
+
+## Commit hook
+
+Before your first commit, run `git config --show-origin --get core.hooksPath`.
+An unset value produces no output and exits with status 1. In that case, inspect
+the directory printed by `git rev-parse --git-path hooks`. Run
+`git config --local core.hooksPath .githooks` only if the path is unset and
+the default directory has no active hooks.
+
+Keep any existing hook setup. If it already runs the
+[project check](../.githooks/commit-msg), no change is needed. Otherwise, add
+the check to the `commit-msg` hook for this repository only. Pass the original
+message file as the first argument and fail the commit if any check fails.
 
 ## Android
 

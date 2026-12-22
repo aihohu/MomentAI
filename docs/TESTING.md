@@ -24,6 +24,22 @@ Native exporters include generated IDs/times, so validate payloads and assertion
 rather than assuming reruns must be byte-identical. Retain strict invalid-container
 rejection and never regenerate expected data merely to pass a failing test.
 
+## Regression cases
+
+Choose cases for the behavior you change. Use observable events such as an
+advancing sample count, with a timeout, to synchronize recording tests.
+
+| Change | Exercise | Expected result |
+| --- | --- | --- |
+| [Recording lifecycle](../test/stage1_transcription_controller_test.dart) | Start B while A is still processing. Delay A's result and fail B's timeline read. | B contains no text or anchors from A. A can still finish in the background. |
+| [Transcript writes](../test/stage1_transcription_controller_test.dart) | Fail a middle segment once. Restart recovery twice. | The first retry resumes at the failed segment. The second adds nothing. |
+| [Automatic summary](../test/product_post_recording_ai_test.dart) | Leave the detail page while a summary is waiting. Exhaust transcript write retries. | No automatic request goes out. The user can retry transcription or manually summarize saved text. |
+| [Audio recovery](../ios/RunnerTests/RecoveryTests.swift) | Deny read access to one chunk, attempt recovery, restore access and recover twice. | Both retries retain all 48,000 samples of the fixture. The recovery count stays at one. |
+| Archive exchange ([Android](../android/app/src/androidTest/kotlin/org/hohu/momentai/M3bContracts.kt), [iOS](../ios/RunnerTests/RecoveryTests.swift)) | With 16,000 playable samples, test transcript end offsets of 16,000 and 16,001. | The first round-trips. The second blocks full export, preserves the source and still allows WAV sharing. |
+| [Provider switch](../test/ai_chat_destination_test.dart) | Switch providers with an unsent draft, then send it. | Switching preserves the conversation and draft without sending. The next request carries eligible history and only explicitly linked recordings. |
+| [Destination edit](../test/ai_chat_destination_test.dart) | Edit the endpoint or model ID while a chat request is being prepared. | No request goes out. The draft survives. Sending it again starts a new conversation without the old history. |
+| [Credentials](../test/ai_service_catalog_test.dart) | Before dispatch, rotate only the key. In a separate run, remove the service. | Rotation uses the new key. Removal prevents dispatch. Neither the preview nor saved chat contains a key. |
+
 ## Audio import fixtures
 
 The [audio import fixtures](../test/fixtures/audio_import) use synthetic data. To reproduce the tones with FFmpeg, run these commands in an empty temporary directory. Compare decoded audio properties because encoder metadata and padding vary.

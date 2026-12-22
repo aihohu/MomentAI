@@ -10,11 +10,14 @@ Signing and distribution are manual. A successful CI run alone is not release ap
 
 ## Candidate and compatibility
 
-1. Update the app version/build number in [pubspec.yaml](../pubspec.yaml) and the
-   documentation index, then commit the reviewed changes. Record the final release
-   candidate commit and verify its CI results. Do not confuse
-   the Node tooling package with the app version. Never reuse an installed build
-   number without checking the target distribution channel.
+1. Update [pubspec.yaml](../pubspec.yaml), `momentaiAndroidVersionCode` in
+   [gradle.properties](../android/gradle.properties) and both documentation indexes.
+   [Gradle](../android/app/build.gradle.kts) takes the larger of this property and
+   Flutter's build number. Check that the signed APK's `versionCode` exceeds the
+   last published APK's value, even when the app version changes. Check the iOS
+   build number separately for its channel. The Node tooling version is independent.
+   Commit the reviewed changes, record the final candidate commit and verify
+   that CI passed for that commit.
 2. Review data compatibility in both native stores and archive importers. Test
    opening a synthetic recording from the previous supported release and round-trip
    exchange. Keep a verified export before upgrading. Downgrades are not a recovery
@@ -25,8 +28,14 @@ Signing and distribution are manual. A successful CI run alone is not release ap
    background capture, anchored playback, models and cross-platform transfer.
    Record skipped checks, device/OS/tool versions and known limitations explicitly.
 
+On the previous signed Android release, start a test recording, mark a highlight,
+pause, resume and save. Install the signed candidate without clearing data.
+Reopen the recording, compare its duration and tap the highlight to check playback.
+Record the installed versions and observed result separately from signature checks.
+
 ## Package and inspect
 
+Build and archive from a clean checkout of the final candidate commit.
 Follow the signing commands in [Android](BUILDING.md#android) or
 [iOS](BUILDING.md#ios). Keep signing credentials outside Git and release assets.
 Before Android builds, confirm `MOMENTAI_SIGNING_PROPERTIES` selects the current
@@ -43,17 +52,21 @@ of product builds.
 
 ```sh
 mkdir -p .local/validation/release
-"${ANDROID_HOME:?Set ANDROID_HOME}/build-tools/36.0.0/apksigner" verify --verbose --print-certs \
+tools="${ANDROID_HOME:?Set ANDROID_HOME}/build-tools/36.0.0"
+"$tools/aapt" dump badging build/app/outputs/flutter-apk/app-release.apk
+"$tools/apksigner" verify --verbose --print-certs \
   build/app/outputs/flutter-apk/app-release.apk \
   > .local/validation/release/android-signature.txt
 git archive --format=tar HEAD -o .local/validation/release/source.tar
+git get-tar-commit-id < .local/validation/release/source.tar
 python scripts/check_documentation.py --archive .local/validation/release/source.tar
 python scripts/check_documentation.py --archive build/app/outputs/flutter-apk/app-release.apk
 ```
 
-The source archive represents committed `HEAD`, not uncommitted work. Run this after
-the candidate is committed. Review the signature report locally; do not publish
-signing configuration or diagnostic reports. Inspect native linkage with `audit_native_runtime.py` as in the build guide, Android
+Compare the APK's package name, `versionName` and `versionCode` in the `package`
+line with the previous release and the planned version. Verify that the TAR
+commit ID matches the final candidate. Keep signing configuration and diagnostic
+reports private. Inspect native linkage with `audit_native_runtime.py` as in the build guide, Android
 alignment with `python scripts/check_android_native_alignment.py build/app/outputs/flutter-apk/app-release.apk`,
 and license coverage against [third-party notices](../THIRD_PARTY_NOTICES.md).
 Archive path screening does not replace these checks or a review for personal data.
@@ -63,10 +76,17 @@ Archive path screening does not replace these checks or a review for personal da
 Review the [documentation manifest](manifest.json), candidate diff and reachable
 history. Prepare release notes with the actual application version, source revision,
 supported platforms, changes, migration/recovery instructions and known limitations.
-GitHub Releases distributes the production-signed Android Release APK, its SHA-256
-checksum, and reviewed release notes. The release tag must reference the accepted
-candidate commit. Include the App Store link for iOS; do not attach an IPA.
-Generate checksums from the final artifacts and retain the validation records locally.
+Use `vX.Y.Z` for both the tag and release title. Point the tag at the accepted
+commit and generate the source TAR from that commit. Write and review the release
+notes in English and include the App Store link for iOS. Do not attach an IPA.
+
+Generate `SHA256SUMS.txt` from the production-signed ARM64 release APK and
+the final source TAR. Attach only these three files to the GitHub release.
+Compare the draft's attachments with the verified candidates before
+publishing. After publication, verify the tag, download all three attachments
+and compare their SHA-256 values with the local originals. Check the downloaded
+APK's version, build number and signature. Keep the results locally.
+
 Do not upload `.local/`, raw acceptance logs, source caches or signing credentials.
 If required checks fail, keep the release unpublished. Corrections to distributed
 artifacts require a new version/build and updated release notes.
