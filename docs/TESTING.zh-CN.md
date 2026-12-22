@@ -20,6 +20,21 @@ Android 交换样例由 `M3cContracts` 产生，iOS 返回样例对应
 原生导出含生成的 ID 和时间，验证内容与断言，不要求重新运行逐字节相同。
 必须保留非法容器拒绝测试。
 
+## 回归用例
+
+按改动选择相关用例。录音测试等待采样数增长等可观测事件，并设置超时。
+
+| 改动 | 操作 | 预期结果 |
+| --- | --- | --- |
+| [录音生命周期](../test/stage1_transcription_controller_test.dart) | A 还在处理时开始录制 B。延迟返回 A 的结果，让 B 的时间线读取失败。 | B 中没有 A 的文字或锚点，A 仍可在后台完成处理。 |
+| [转写写入](../test/stage1_transcription_controller_test.dart) | 让中间片段写入失败一次，再重启恢复流程两次。 | 第一次从失败片段续写，第二次不再添加片段。 |
+| [自动总结](../test/product_post_recording_ai_test.dart) | 等待总结时退出详情页，模拟转写片段写入失败，所有重试均失败。 | 不发送自动总结请求。仍可重试转写或手动总结已保存的文字。 |
+| [录音恢复](../ios/RunnerTests/RecoveryTests.swift) | 禁止读取一个音频块并尝试恢复。恢复读取权限后再执行两次恢复。 | 两次均保留样本中全部 48,000 个采样点，恢复计数保持为 1。 |
+| 归档互通（[Android](../android/app/src/androidTest/kotlin/org/hohu/momentai/M3bContracts.kt)、[iOS](../ios/RunnerTests/RecoveryTests.swift)） | 可播放 16,000 个采样点，分别将转写结束位置设为 16,000 和 16,001。 | 前者可往返导入，后者阻止完整导出，保留原记录，仍可分享 WAV。 |
+| [切换服务商](../test/ai_chat_destination_test.dart) | 输入草稿，主动切换服务商，再发送。 | 切换时保留会话和草稿，不发送请求。下次发送带上有效历史，只附加明确关联的记录。 |
+| [修改目标](../test/ai_chat_destination_test.dart) | 准备发送对话请求时修改服务地址或模型 ID。 | 本次不发送，保留草稿。再次发送时开启新会话，不带旧会话历史。 |
+| [凭据变更](../test/ai_service_catalog_test.dart) | 发送前只更换密钥，另一次测试则移除服务。 | 更换后使用新密钥，移除后不发送。预览和保存的对话中都不含密钥。 |
+
 ## 音频导入样本
 
 [音频导入样本](../test/fixtures/audio_import)均为合成数据。可在空的临时目录中用 FFmpeg 复现测试音。不同编码器的元数据和填充可能不同，核对解码后的音频属性即可。

@@ -26,7 +26,6 @@ python -m pip install -r scripts/requirements-dev.txt
 npm ci --ignore-scripts
 flutter pub get
 flutter gen-l10n
-git config core.hooksPath .githooks
 python scripts/dev.py check
 python scripts/dev.py test
 python scripts/prepare_models.py
@@ -37,6 +36,16 @@ python scripts/prepare_models.py --verify-only
 模型脚本按[固定清单](../models/bundled.json)获取内置模型并校验大小与 SHA-256，
 已有文件可通过 `--from-directory /path/to/model-directory` 复用。
 证书错误应修复信任配置，不关闭 TLS 或完整性校验。可选模型通过应用下载。
+
+## 提交钩子
+
+首次提交前运行 `git config --show-origin --get core.hooksPath`。
+未配置路径时，命令无输出，退出码为 1。此时检查 `git rev-parse --git-path hooks` 输出的目录。
+仅当路径未配置且默认目录中没有已启用的钩子时，运行 `git config --local core.hooksPath .githooks`。
+
+保留原有钩子配置。已调用[项目检查](../.githooks/commit-msg)时无需改动。
+否则仅为本仓库的 `commit-msg` 钩子接入该检查，将原始提交说明文件作为第一个参数传入。
+任一检查失败都应中止提交。
 
 ## Android
 

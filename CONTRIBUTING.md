@@ -27,7 +27,11 @@ Do not weaken assertions or silently skip checks to obtain a green result.
 - Handle errors at a meaningful boundary. User-facing failures must be localized.
 - Add both English and Chinese resources for user-facing text.
 - Keep generated and third-party files out of manual formatting changes.
-- Add dependencies only with a reason, pinned resolution, provenance, and license review.
+- Explain dependency changes and check provenance, licenses, SDK constraints
+  and native runtime compatibility. For Dart packages, lock the resolved versions
+  in `pubspec.lock` and review the diff. Regenerate the
+  [Dart inventory, SBOM and license files](THIRD_PARTY_NOTICES.md) and check for
+  stale notices when removing packages.
 
 Use `python3 scripts/dev.py format` and `python3 scripts/dev.py check`.
 Markdown is checked with pinned [markdownlint-cli2](https://github.com/DavidAnson/markdownlint-cli2);
@@ -50,11 +54,8 @@ Allowed types: `feat`, `fix`, `refactor`, `test`, `docs`, `build`, `ci`, `chore`
 statements, attribution trailers, or automated co-author lines. Required license
 and attribution text belongs in the relevant source or notice files.
 
-Enable the versioned local commit hook once per checkout:
-
-```sh
-git config core.hooksPath .githooks
-```
+Follow the [commit hook setup](docs/BUILDING.md#commit-hook) once per checkout.
+Preserve any existing checks.
 
 PR titles follow the same convention. CI checks PR titles, human-authored PR
 commits, and all new commits pushed to `main`. Dependabot PRs retain their generated

@@ -35,6 +35,17 @@ Derived text/speaker results retain their source identity. A failed persistence
 operation must not be presented as saved. One session-detail owner shares AI state
 between summary and conversation; competing reloads must not replace newer history.
 
+Bind each transcription task to its recording ID and source directory.
+Background refinement can finish after a new recording starts. Read and write
+only the task's own recording. A late callback must never update a different
+recording. If a timeline read fails, retry against the original recording
+without falling back to another recording's cache.
+
+Track saved audio and transcript completion separately. Resume at the first
+failed segment and write the remaining segments in order. If a write still
+fails after retries, skip automatic summarization. Keep playback,
+retranscription and manual summarization of saved text available.
+
 Review exchange changes against both [iOS importer](../ios/Runner/SessionImporter.swift)
 and [Android archive implementation](../android/app/src/main/kotlin/org/hohu/momentai/SessionArchive.kt),
 including their ZIP readers. They validate archive structure, paths, size bounds and
@@ -53,6 +64,11 @@ Support for recordings and Documents for exchange. See [user privacy](USAGE.md#f
 - [Model connections](../lib/core/ai/ai_presets.dart) use HTTPS for remote services. A local connection can use unencrypted HTTP without a key. Keep credentials in secure storage and disable redirects for requests that carry user data.
 
 Providers and file-sharing destinations are separate trust boundaries. Model download hashes verify the pinned input. Evaluate transcript quality separately.
+
+Keep API keys out of model lists and send previews. Read the current credentials
+just before sending. If the endpoint or model ID changed during preparation,
+cancel the request before dispatch and keep the chat draft.
+See the [regression cases](TESTING.md#regression-cases).
 
 ## Extension workflow
 
