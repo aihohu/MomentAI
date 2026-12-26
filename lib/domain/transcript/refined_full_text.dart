@@ -120,6 +120,7 @@ class RefinedFullTextDocument {
     this.composerVersion = refinedTimelineComposerVersion,
     this.canonicalTokens = const [],
     this.timelineProjection = const [],
+    this.localFromSample,
   });
 
   factory RefinedFullTextDocument.fromMap(
@@ -130,6 +131,7 @@ class RefinedFullTextDocument {
     requestedLanguage: map['requestedLanguage']?.toString() ?? 'auto',
     fullText: map['fullText']?.toString() ?? '',
     sourceAudioSamples: _integer(map['sourceAudioSamples']),
+    localFromSample: map['localFromSample'] as int?,
     sampleRate: _integer(map['sampleRate'], fallback: 16000),
     createdAt:
         DateTime.tryParse(map['createdAt']?.toString() ?? '') ??
@@ -171,6 +173,9 @@ class RefinedFullTextDocument {
   final String requestedLanguage;
   final String fullText;
   final int sourceAudioSamples;
+
+  /// A mixed recording keeps its original cloud text before this boundary.
+  final int? localFromSample;
   final int sampleRate;
   final DateTime createdAt;
   final List<RefinedFullTextSegment> segments;
@@ -191,6 +196,7 @@ class RefinedFullTextDocument {
     'requestedLanguage': requestedLanguage,
     'fullText': fullText,
     'sourceAudioSamples': sourceAudioSamples,
+    'localFromSample': ?localFromSample,
     'sampleRate': sampleRate,
     'createdAt': createdAt.toUtc().toIso8601String(),
     'initializationMs': initializationMs,

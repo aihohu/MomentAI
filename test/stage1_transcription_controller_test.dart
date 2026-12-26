@@ -19,6 +19,210 @@ import 'package:momentai/product/full_text_search.dart';
 import 'package:momentai/product/session_ai_source.dart';
 
 void main() {
+  group('automatic local gap repair', () {
+    const id = 'session_stage1';
+    const start = 2183200;
+    const end = 2353408;
+    late _ControllerBridge bridge;
+    late _SlowRefinement service;
+    late Stage1TranscriptionController controller;
+    final gap = TimelineItem.fromMap({
+      'type': 'bailian_transcription_gap',
+      'sampleOffset': start,
+      'payload': {'fromSample': start, 'toSample': end},
+    });
+    RefinedFullTextDocument result([String text = '只补缺失的这一段。']) =>
+        RefinedFullTextDocument.fromMap({
+          'sessionId': id,
+          'modelId': senseVoiceFullTextModelId,
+          'segments': [
+            {'startSample': start, 'endSample': end, 'text': text},
+          ],
+        });
+    setUp(() async {
+      bridge = _ControllerBridge()..testAudioSamples = 27391951;
+      bridge.timelineItems.addAll([
+        TimelineItem.fromMap({
+          'kind': 'transcript',
+          'segmentId': 'first',
+          'source': 'bailian',
+          'isFinal': true,
+          'sampleOffset': 2005280,
+          'endSample': start,
+          'text': '方案甲。',
+        }),
+        gap,
+        TimelineItem.fromMap({
+          'kind': 'transcript',
+          'segmentId': 'last',
+          'source': 'bailian',
+          'isFinal': true,
+          'sampleOffset': 2360448,
+          'endSample': 2539648,
+          'text': '方案乙。',
+        }),
+      ]);
+      service = _SlowRefinement();
+      controller = Stage1TranscriptionController(
+        bridge: bridge,
+        provider: _ControllerProvider(),
+        fullTextRefinementService: service,
+      );
+      await controller.initialize();
+    });
+    tearDown(() async {
+      controller.dispose();
+      await bridge.close();
+    });
+    Future<void> save({int? stoppedAt, String state = 'completed'}) async {
+      bridge.emit(_snapshot(state: 'recording', cloud: true));
+      bridge.emit(_snapshot(state: state, cloud: true, stoppedAt: stoppedAt));
+      await controller.drainRuntimeEvents();
+    }
+
+    test(
+      'bounded missing interval only, no re-decoding either final',
+      () async {
+        final originals = List.of(bridge.timelineItems);
+        await save();
+        await Future<void>.delayed(Duration.zero);
+        expect(controller.gapActivity.running(id), isTrue);
+        expect(controller.isSessionFinishing(id), isTrue);
+        final request = service.requests.single;
+        expect(request.run!.gap, (start: start, end: end));
+        final range = request.rangesFor(27391951).single;
+        expect((range.startSample, range.endSample), (start, end));
+        service.first.complete(result());
+        await controller.drainRefinements();
+        expect(controller.isSessionFinishing(id), isFalse);
+        expect(bridge.persistedEventTypes, [
+          'bailian_transcription_gap_filled',
+        ]);
+        expect(bridge.timelineItems.take(3), originals);
+        expect(controller.textRevision(id), 1);
+        expect(controller.postRun(id), isNull);
+        expect(controller.gapActivity.running(id), isFalse);
+        await save();
+        await controller.drainRefinements();
+        expect(service.requests, hasLength(1));
+      },
+    );
+    for (final cause in [
+      'model',
+      'empty',
+      'new session',
+      'late final',
+      'commit failure',
+      'cancel',
+    ]) {
+      test('keeps the gap pending on $cause', () async {
+        await save();
+        await Future<void>.delayed(Duration.zero);
+        final run = service.requests.single.run!;
+        if (cause == 'new session') {
+          bridge.emit(
+            _snapshot(state: 'recording', sessionId: 'B', cloud: true),
+          );
+          await controller.drainRuntimeEvents();
+          expect(run.cancelled, isTrue);
+        }
+        if (cause == 'cancel') run.cancel();
+        if (cause == 'late final') {
+          bridge.timelineItems.add(
+            TimelineItem.fromMap({
+              'kind': 'transcript',
+              'source': 'bailian',
+              'isFinal': true,
+              'sampleOffset': start,
+              'endSample': end,
+              'text': '晚到的云端定稿。',
+            }),
+          );
+        }
+        if (cause == 'commit failure') bridge.failGapCommit = true;
+        if (cause == 'model') {
+          service.first.completeError(
+            PostTranscriptionError(PostTranscriptionIssue.missingModel),
+          );
+        } else {
+          service.first.complete(result(cause == 'empty' ? '。' : '本机结果'));
+        }
+        await controller.drainRefinements();
+        expect(bridge.persistedEventTypes, isEmpty);
+        expect(controller.textRevision(id), 0);
+        expect(controller.isSessionFinishing(id), isFalse);
+        expect(controller.postRun(id), isNull);
+        if (cause == 'empty') {
+          expect(
+            controller.gapActivity.issue(id, (start: start, end: end)),
+            PostTranscriptionIssue.noGapSpeech,
+          );
+        }
+      });
+    }
+    test('a silent gap stays pending while the next one is repaired', () async {
+      bridge.timelineItems.add(
+        TimelineItem.fromMap({
+          'type': 'bailian_transcription_gap',
+          'sampleOffset': 0,
+          'payload': {'fromSample': 0, 'toSample': 16000},
+        }),
+      );
+      service.nextResult = result();
+      final observed = <int?>[];
+      controller.gapActivity.addListener(() {
+        observed.add(controller.postRun(id)?.gapStartSample);
+      });
+      await save();
+      await Future<void>.delayed(Duration.zero);
+      service.first.completeError(
+        PostTranscriptionError(PostTranscriptionIssue.noGapSpeech),
+      );
+      await controller.drainRefinements();
+      expect(observed, [0, start, null]);
+      expect(
+        controller.gapActivity.issue(id, (start: 0, end: 16000)),
+        PostTranscriptionIssue.noGapSpeech,
+      );
+      expect(controller.textRevision(id), 1);
+      expect(bridge.persistedEventTypes, ['bailian_transcription_gap_filled']);
+      expect(bridge.timelineItems.last.sampleOffset, start);
+    });
+
+    test('repairs the cloud gap before refining only the local tail', () async {
+      const cut = 2600000;
+      bridge.emit(_snapshot(state: 'recording', cloud: true));
+      for (final state in ['recording', 'completed']) {
+        bridge.emit(_snapshot(state: state, cloud: true, localFrom: cut));
+      }
+      await controller.drainRuntimeEvents();
+      await Future<void>.delayed(Duration.zero);
+      expect(service.requests.single.run!.gap, (start: start, end: end));
+      service.first.complete(result());
+      await controller.drainRefinements();
+      expect(service.requests, hasLength(2));
+      final tail = service.requests.last;
+      expect(tail.run, isNull);
+      expect(tail.rangesFor(27391951).first.startSample, cut);
+      expect(controller.textRevision(id), 2);
+      expect(controller.gapActivity.running(id), isFalse);
+      expect(controller.isSessionFinishing(id), isFalse);
+    });
+
+    test(
+      'explicit stop, damaged capture and silent cloud never trigger whole ASR',
+      () async {
+        await save(stoppedAt: start);
+        await save(state: 'completed_with_gaps');
+        bridge.timelineItems.clear();
+        await save();
+        await controller.drainRefinements();
+        expect(service.requests, isEmpty);
+        expect(bridge.requestedAfterSamples, isEmpty);
+      },
+    );
+  });
+
   test(
     'an unavailable model does not pin the failed provider initialization',
     () async {
@@ -190,6 +394,7 @@ void main() {
     expect(controller.activeSessionId, 'c');
     final request = service.requests.single;
     expect(request.sessionId, 'b');
+    expect(request.localFromSample, 16000);
     expect(request.directory, '/tmp/b');
     expect(request.timeline.single.eventId, 'segment_b');
     expect(request.chunks.map((c) => c.sessionId), everyElement('b'));
@@ -1394,11 +1599,12 @@ CaptureSnapshot _snapshot({
   CommittedAudioChunk? chunk,
   bool cloud = false,
   bool recordingOnly = false,
+  int? stoppedAt,
   int? localFrom,
 }) => CaptureSnapshot(
   bailianRealtime: cloud,
   recordingOnly: recordingOnly,
-  cloudStoppedAtSample: localFrom,
+  cloudStoppedAtSample: stoppedAt ?? localFrom,
   localFromSample: localFrom,
   state: state,
   capturedMs: chunk?.endSample == null ? 0 : chunk!.endSample ~/ 16,
@@ -1446,6 +1652,8 @@ class _ControllerBridge implements TranscriptionRuntime {
   int? requestedAfterSample;
   final requestedAfterSamples = <int>[];
   final persistedEventTypes = <String>[];
+  bool failGapCommit = false;
+  int? testAudioSamples;
   final timelineItems = <TimelineItem>[];
   var timelineFailuresRemaining = 0;
   int? failCommitOnceAt;
@@ -1467,6 +1675,19 @@ class _ControllerBridge implements TranscriptionRuntime {
   }) async {
     requestedAfterSample = afterSample;
     requestedAfterSamples.add(afterSample);
+    if (testAudioSamples case final samples?) {
+      return [
+        CommittedAudioChunk(
+          sessionId: directory.split('/').last,
+          directory: directory,
+          index: 0,
+          path: '$directory/audio/test.pcm',
+          startSample: 0,
+          endSample: samples,
+          sampleRate: 16000,
+        ),
+      ];
+    }
     return [
       _chunk(1, directory),
       _chunk(2, directory),
@@ -1501,6 +1722,9 @@ class _ControllerBridge implements TranscriptionRuntime {
     required int sampleOffset,
     Map<String, Object?> payload = const {},
   }) async {
+    if (failGapCommit && type == 'bailian_transcription_gap_filled') {
+      throw StateError('write failed');
+    }
     persistedEventTypes.add(type);
     timelineItems.add(
       TimelineItem.fromMap({
@@ -1733,6 +1957,7 @@ class _ResilientControllerProvider extends _ControllerProvider
 }
 
 class _SlowRefinement implements FullTextRefinementService {
+  RefinedFullTextDocument? nextResult;
   final first = Completer<RefinedFullTextDocument>();
   final requests = <FullTextRefinementRequest>[];
   @override
@@ -1740,7 +1965,8 @@ class _SlowRefinement implements FullTextRefinementService {
     requests.add(request);
     if (requests.length == 1) return first.future;
     return Future.value(
-      RefinedFullTextDocument.fromMap({'sessionId': request.sessionId}),
+      nextResult ??
+          RefinedFullTextDocument.fromMap({'sessionId': request.sessionId}),
     );
   }
 

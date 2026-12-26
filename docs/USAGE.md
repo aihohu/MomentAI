@@ -22,7 +22,10 @@ recompressed, encrypted, split archives and files over 2 GiB are unsupported.
 
 - **On-device transcription** uses models on your device. Manage downloads under **Settings → On-device speech models**. Downloads contact the model host. With Bailian selected, **On-device default** identifies the model to use when you switch back.
 - **Bailian live transcription** sends microphone audio to Bailian after you select the connection in **Settings → Live transcription** and authorize it. Pausing stops transmission. The original audio stays on your device. If you skip future prompts for this connection, you can restore them in its settings.
-- **Stop sending audio** stops further streaming for this recording. Audio already sent cannot be recalled. If a connection drops, check whether recording continues. After saving, review transcript gaps and transcribe missing sections on device.
+- **Stop sending audio** stops further streaming for this recording. Audio already sent cannot be recalled. After a disconnect, streaming resumes with new audio only.
+- **On-device refinement** preserves final Bailian text. If you switch to on-device transcription mid-recording, only the on-device portion is refined.
+- **Transcript gaps** appear on the timeline. On save, if SenseVoice is installed and pending gaps total at most two minutes, the app tries to fill gaps of up to 30 seconds each on your device. For remaining gaps, choose **Transcribe this gap** on the timeline.
+- **Transcription diagnostics** stay with the recording on your device. They include the Bailian retry count and, for failed tasks, the time, stage, reason, and any recognized error code. They exclude audio, transcripts, keys, and raw server messages. Exports omit diagnostics.
 - **Post-recording language** sets a language preference for recognizing saved audio. AI summaries use existing text.
 
 Keys use platform secure storage.
@@ -36,6 +39,25 @@ Build targets are Android ARM64 (API 24+) and iOS (15+); these minimums do not i
 verification on every device. Release notes state actual support and limitations.
 Manual transcript correction, cloud synchronization, OCR, cross-recording speaker
 identity, and `.tracenote` import are outside the current feature set.
+
+## Help and updates
+
+Open **Settings → Help center** to search offline answers and jump to related settings.
+Feedback opens the website. Include the app version and steps to reproduce the issue.
+Keep API keys, private recordings and screenshots with personal information out of feedback.
+
+Starting with 0.2.2, the app checks automatically on launch or resume at most once every 24 hours.
+In **Settings → About MomentAI**, turn automatic checks off, check manually or read release notes.
+The app requests the platform release list from the website and compares versions locally.
+The request omits recordings, text, keys and device identifiers. The site receives the IP address and
+standard request information. Manual checks still work when automatic checks are off.
+
+- **iPhone** uses the App Store. Availability depends on the current storefront.
+- **Official direct Android builds** support pausing and resuming downloads. Before installation
+  the app checks the file, package identity, build number and signer. Tap Install and follow the system
+  prompts. If asked, allow installation from this source, return and tap Install again.
+  A browser download is also available.
+- Export important recordings first. If installation fails, keep the app installed and its data intact.
 
 ## Permissions and a first recording
 

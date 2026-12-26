@@ -14,13 +14,18 @@ String formatDuration(int milliseconds) {
   return '${two(hours)}:${two(minutes)}:${two(seconds)}';
 }
 
-String transcriptionGapLabel(int startSample, int endSample) {
+String transcriptionGapLabel(
+  int startSample,
+  int endSample, {
+  bool rangeOnly = false,
+}) {
   final startMs = startSample ~/ 16;
   final endMs = (endSample + 15) ~/ 16;
   final subsecond = startMs ~/ 1000 == endMs ~/ 1000;
   String timestamp(int ms) => subsecond
       ? '${formatDuration(ms)}.${(ms % 1000).toString().padLeft(3, '0')}'
       : formatDuration(ms);
+  if (rangeOnly) return '${timestamp(startMs)} – ${timestamp(endMs)}';
   return l10n.speechGap(timestamp(startMs), timestamp(endMs));
 }
 

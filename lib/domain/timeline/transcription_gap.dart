@@ -8,15 +8,21 @@ const gapTranscriptType = 'gapTranscript';
 /// events determine whether the final cloud text can stand on its own.
 bool hasCompleteCloudTranscript(Iterable<TimelineItem> timeline) {
   var hasText = false;
+  var hasGap = false;
   for (final item in timeline) {
-    if (item.type == cloudGapEventType || item.type == filledGapEventType) {
-      return false;
+    if (item.type == cloudGapEventType) {
+      if (transcriptionGapRange(item) == null) return false;
+      hasGap = true;
     }
     if (!item.isTranscript) continue;
     if (!item.isBailianFinal || item.text.trim().isEmpty) return false;
     hasText = true;
   }
-  return hasText;
+  if (!hasGap) return hasText;
+  // A short capture may have lost the only cloud sentence. Valid local
+  // supplements can then be the recording's entire readable transcript.
+  final index = TranscriptionGapIndex(timeline);
+  return index.fills.isNotEmpty && index.pending.isEmpty;
 }
 
 typedef GapRange = ({int start, int end});

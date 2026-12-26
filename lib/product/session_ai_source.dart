@@ -82,6 +82,10 @@ AiSourceSnapshot sessionAiSource({
             ? AiSourceLayer.partial
             : AiSourceLayer.refined)
       : AiSourceLayer.original;
+  final combined =
+      (refinement.document?.localFromSample != null &&
+          canonical.defaultTextLayer == TimelineTextLayer.refined) ||
+      projection.items.any((row) => row.source.type == gapTranscriptType);
   return AiSourceSnapshot(
     sessionId: session.sessionId,
     title: session.title.isEmpty ? l10n.untitledRecording : session.title,
@@ -100,7 +104,7 @@ AiSourceSnapshot sessionAiSource({
         ? null
         : speakerSessionText(canonical: canonical, document: speakers),
     layer: layer,
-    textLayer: layer.label(l10n),
+    textLayer: combined ? l10n.sessionTranscriptLabel : layer.label(l10n),
     hasGaps:
         session.hasConfirmedGaps ||
         session.status == SessionStatus.completedWithGaps ||

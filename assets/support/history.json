@@ -1,0 +1,48 @@
+[
+  {
+    "version": "0.2.2",
+    "zh": [
+      "帮助中心支持离线搜索。",
+      "在「关于 MomentAI」中检查更新、查看更新日志。Android 官方直装版支持断点续传。",
+      "保存录音时保留百炼转写结果。中途切换到本机后，只精修本机转写的部分。",
+      "已安装 SenseVoice 时，保存录音会尝试在本机补齐短暂的文字缺口。"
+    ],
+    "en": [
+      "Search the help center offline.",
+      "Check for updates and read release notes in About MomentAI. The official Android APK supports resumable downloads.",
+      "Saving a recording preserves the transcript from Bailian. If you switch to on-device transcription, only the on-device portion is refined.",
+      "With SenseVoice installed, MomentAI tries to fill short gaps in the transcript on your device when you save a recording."
+    ]
+  },
+  {
+    "version": "0.2.1",
+    "zh": [
+      "改进录音恢复和转写保存，修复部分记录无法完整导出的问题。",
+      "切换模型后可以继续同一段对话。"
+    ],
+    "en": [
+      "Improved recording recovery, transcript saving and archive export.",
+      "Continue the same conversation after switching models."
+    ]
+  },
+  {
+    "version": "0.2.0",
+    "zh": [
+      "支持音频导入、本机录后转写和百炼实时转写。",
+      "新增独立 AI 对话，可关联录音提问并回听引用。"
+    ],
+    "en": [
+      "Import audio, transcribe locally and use Bailian for live transcription.",
+      "Link recordings to a chat and replay cited moments."
+    ]
+  },
+  {
+    "version": "0.1.0",
+    "zh": [
+      "支持离线普通话转写、拍照、随想、标重点和回听。"
+    ],
+    "en": [
+      "Record with offline Mandarin transcription, photos, notes, highlights and playback."
+    ]
+  }
+]

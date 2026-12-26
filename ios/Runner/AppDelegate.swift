@@ -35,6 +35,19 @@ import UIKit
       UserDefaults.standard.set(language, forKey: "appLanguage")
       result(nil)
     }
+    let updates = FlutterMethodChannel(
+      name: "org.hohu.momentai/updates", binaryMessenger: messenger)
+    updates.setMethodCallHandler { call, result in
+      guard call.method == "store",
+        let url = URL(string: "itms-apps://itunes.apple.com/app/id6800544272")
+      else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      UIApplication.shared.open(url, options: [:]) { opened in
+        result(opened ? nil : FlutterError(code: "cannot_open", message: nil, details: nil))
+      }
+    }
     let providerDocs = FlutterMethodChannel(
       name: "org.hohu.momentai/provider_docs", binaryMessenger: messenger)
     providerDocs.setMethodCallHandler { call, result in

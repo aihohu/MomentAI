@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:momentai/core/asr/full_text_refinement_service.dart';
+import 'package:momentai/core/asr/gap_repair.dart';
 import 'package:momentai/core/asr/post_transcription.dart';
 import 'package:momentai/core/session/session_experience_gateway.dart';
 import 'package:momentai/domain/timeline/timeline_item.dart';
@@ -26,6 +27,51 @@ void main() {
   if (gapOutput != null) {
     setUpAll(loadAcceptanceFonts);
   }
+
+  testWidgets('legacy full text does not certify a live gap as filled', (
+    tester,
+  ) async {
+    final experience = FakeSessionExperienceGateway(
+      refinementSnapshot: FullTextRefinementSnapshot(
+        status: FullTextRefinementStatus.ready,
+        document: RefinedFullTextDocument.fromMap({
+          'sessionId': 'archived',
+          'modelId': senseVoiceFullTextModelId,
+          'sourceAudioSamples': 320000,
+          'fullText': '原来已有的本机全文。',
+        }),
+      ),
+    );
+    final repository = FakeSessionRepository(
+      initialItems: [
+        for (final id in ['archived', 'other'])
+          sessionSummary(
+            id: id,
+            title: id,
+            startedAt: DateTime(2026, 9, 20),
+            durationMs: 20000,
+            hasTranscriptionGaps: true,
+          ),
+      ],
+    );
+    await tester.pumpWidget(
+      productTestApp(repository, FakeCaptureGateway(), experience: experience),
+    );
+    await tester.pumpAndSettle();
+    for (final row in [
+      ('archived', l10n.homeGapWithLocalText),
+      ('other', l10n.homeRealtimeTextGap),
+    ]) {
+      expect(
+        find.descendant(
+          of: find.byKey(ValueKey('product-session-${row.$1}')),
+          matching: find.text(row.$2),
+        ),
+        findsOneWidget,
+      );
+    }
+    expect(experience.manualRefinementCount, 0);
+  });
 
   testWidgets(
     'complete Bailian text opens directly with manual retranscription in more',
@@ -152,6 +198,136 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  for (final width in [402, 320]) {
+    testWidgets(
+      'automatic gap activity syncs home, timeline and playback at $width',
+      (tester) async {
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = Size(
+          width.toDouble(),
+          width == 320 ? 640 : 874,
+        );
+        tester.platformDispatcher.textScaleFactorTestValue = width == 320
+            ? 1.5
+            : 1;
+        addTearDown(tester.view.reset);
+        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+        const start = 2183200, end = 2353408, id = 'interview';
+        final date = DateTime(2026, 11, 27, 9, 59);
+        final gap = TimelineItem.fromMap({
+          'type': 'bailian_transcription_gap',
+          'sampleOffset': start,
+          'payload': {'fromSample': start, 'toSample': end},
+        });
+        final before = TimelineItem.fromMap({
+          'kind': 'transcript',
+          'segmentId': 'first',
+          'source': 'bailian',
+          'isFinal': true,
+          'sampleOffset': 2005280,
+          'endSample': start,
+          'text': '先核对访谈中的配置。',
+        });
+        final after = TimelineItem.fromMap({
+          'kind': 'transcript',
+          'segmentId': 'last',
+          'source': 'bailian',
+          'isFinal': true,
+          'sampleOffset': 2360448,
+          'endSample': 2539648,
+          'text': '周五再确认。',
+        });
+        final experience = _GapRepairExperience([before, gap, after]);
+        final sessions = FakeSessionRepository(
+          initialItems: [
+            sessionSummary(
+              id: id,
+              title: '周五产品访谈',
+              durationMs: 1711997,
+              startedAt: date,
+              hasTranscriptionGaps: true,
+            ),
+          ],
+        );
+        final theme = buildProductTheme(
+          brightness: width == 320 ? Brightness.dark : Brightness.light,
+        );
+        await tester.pumpWidget(
+          RepaintBoundary(
+            key: acceptanceRenderBoundary,
+            child: productTestApp(
+              sessions,
+              FakeCaptureGateway(),
+              experience: experience,
+              theme: gapOutput == null ? theme : acceptanceTheme(theme),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text(l10n.homeRealtimeTextGap), findsOneWidget);
+        final run = PostTranscriptionRun.forGap(PostLanguage.auto, start, end)
+          ..progress = 0.5;
+        final job = experience.refineFullText(
+          sessionId: id,
+          directory: '/tmp/$id',
+          run: run,
+        );
+        experience.phaseOverride = TranscriptionPhase.refining;
+        experience.gapActivity.start(id);
+        await tester.pumpAndSettle();
+        expect(find.text(l10n.homeRepairingText), findsOneWidget);
+        expect(find.text(l10n.homeRealtimeTextGap), findsNothing);
+        if (gapOutput != null) {
+          await saveAcceptanceFrame(tester, gapOutput, width, 'home-auto');
+        }
+        await tester.tap(
+          find.byKey(const ValueKey('product-session-interview')),
+        );
+        await tester.pumpAndSettle();
+        await tester.ensureVisible(find.text(l10n.gapTranscribing));
+        await tester.pumpAndSettle();
+        expect(find.text(l10n.transcriptProcessingRefining), findsNothing);
+        if (gapOutput != null) {
+          await saveAcceptanceFrame(tester, gapOutput, width, 'auto-repair');
+        }
+        sessions.items[0] = sessionSummary(
+          id: id,
+          title: '周五产品访谈',
+          durationMs: 1711997,
+          startedAt: date,
+        );
+        experience.completion.complete();
+        await job;
+        experience.phaseOverride = TranscriptionPhase.idle;
+        experience.gapActivity.finish();
+        await tester.pumpAndSettle();
+        expect(find.text(l10n.gapTranscribing), findsNothing);
+        final repaired = find.text('下周一起核对记录。');
+        await tester.ensureVisible(repaired);
+        await tester.pumpAndSettle();
+        if (gapOutput != null) {
+          await saveAcceptanceFrame(tester, gapOutput, width, 'auto-done');
+        }
+        await tester.tap(repaired);
+        await tester.pumpAndSettle();
+        expect(experience.lastPlaybackSample, start);
+        await tester.tap(find.byKey(const Key('detail-fulltext-tab')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('fulltext-refine-action')), findsNothing);
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('product-session-interview')),
+          findsOneWidget,
+        );
+        expect(find.text(l10n.homeRepairingText), findsNothing);
+        expect(find.text(l10n.homeRealtimeTextGap), findsNothing);
+        expect(tester.takeException(), isNull);
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+    );
+  }
 
   for (final width in [390, 320]) {
     testWidgets(
@@ -688,7 +864,11 @@ void main() {
   });
 }
 
-class _GapRepairExperience extends FakeSessionExperienceGateway {
+class _GapRepairExperience extends FakeSessionExperienceGateway
+    implements SessionGapProgress {
+  @override
+  final GapRepairActivity gapActivity = GapRepairActivity();
+
   _GapRepairExperience(List<TimelineItem> rows)
     : super(timeline: rows, playbackDurationMs: 136000);
   final requests = <PostTranscriptionRun>[];

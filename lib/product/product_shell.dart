@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -14,6 +15,8 @@ import '../core/session/session_experience_gateway.dart';
 import '../core/session/session_repository.dart';
 import '../core/session/session_transfer_gateway.dart';
 import '../core/system/product_system_gateway.dart';
+import '../core/updates/app_release.dart';
+import '../core/updates/update_controller.dart';
 import '../domain/session/recovery.dart';
 import '../domain/session/session_summary.dart';
 import 'ai_services.dart';
@@ -33,6 +36,7 @@ import 'pages/session_detail_page.dart';
 import 'pages/session_import_page.dart';
 import 'pages/settings_page.dart';
 import 'pages/storage_management_page.dart';
+import 'pages/update_page.dart';
 import 'post_recording_ai_preference.dart';
 import 'session_ai_source.dart';
 
@@ -74,7 +78,10 @@ class MomentAIProductShell extends StatefulWidget {
   State<MomentAIProductShell> createState() => _MomentAIProductShellState();
 }
 
-class _MomentAIProductShellState extends State<MomentAIProductShell> {
+class _MomentAIProductShellState extends State<MomentAIProductShell>
+    with WidgetsBindingObserver {
+  late final UpdateController _updates;
+  var _sharing = false;
   late final AppCoordinator _coordinator;
   late final AiServices _aiServices;
   late final AiSessionEngine _chatEngine;
@@ -111,13 +118,75 @@ class _MomentAIProductShellState extends State<MomentAIProductShell> {
         widget.backgroundModelWorkActivity,
       ]),
     );
+    widget.sessionExperienceGateway.gapRepairs?.addListener(_refreshGapStatus);
     unawaited(_postPreference.initialize());
-    unawaited(_coordinator.initialize());
+    _updates = UpdateController(
+      platform: Platform.isIOS ? UpdatePlatform.ios : UpdatePlatform.android,
+      system: () => _coordinator.system,
+      busy: () => _updateBlocked,
+    );
+    WidgetsBinding.instance.addObserver(this);
+    unawaited(_initializeProduct());
     unawaited(widget.localModelManager?.initialize());
+  }
+
+  bool get _updateBlocked =>
+      !mounted ||
+      _importOpen ||
+      _sharing ||
+      _coordinator.isLoading ||
+      _coordinator.isBusy ||
+      _coordinator.hasActiveCapture ||
+      _coordinator.isCaptureActionBusy ||
+      _coordinator.isModelOperationActive ||
+      _coordinator.sessions.any(
+        (item) => widget.sessionExperienceGateway
+            .transcriptionPhase(item.sessionId)
+            .isProcessing,
+      );
+
+  Future<void> _initializeProduct() async {
+    await _coordinator.initialize();
+    if (mounted) await _checkAutomatically();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) unawaited(_checkAutomatically());
+  }
+
+  bool get _canRemind =>
+      !_updateBlocked &&
+      !_selecting &&
+      _selectedIndex == 0 &&
+      WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed &&
+      ModalRoute.of(context)?.isCurrent == true &&
+      MediaQuery.viewInsetsOf(context).bottom == 0;
+
+  Future<void> _checkAutomatically() async {
+    if (!Platform.isAndroid && !Platform.isIOS) return;
+    if (_coordinator.system.appVersion.isEmpty) return;
+    await _updates.initialize();
+    if (_updateBlocked) return;
+    await _updates.check();
+    if (!mounted || !_updates.needsReminder || !_canRemind) return;
+    await _updates.dismiss();
+    if (mounted && _canRemind && _updates.automatic && _updates.available) {
+      await showUpdateSheet(context, _updates);
+    }
+  }
+
+  void _refreshGapStatus() {
+    if (mounted) unawaited(_coordinator.refreshSessions());
   }
 
   @override
   void dispose() {
+    widget.sessionExperienceGateway.gapRepairs?.removeListener(
+      _refreshGapStatus,
+    );
+    WidgetsBinding.instance.removeObserver(this);
+    _updates.dispose();
     _chatEngine.dispose();
     _homePreferences.dispose();
     _coordinator.dispose();
@@ -152,6 +221,7 @@ class _MomentAIProductShellState extends State<MomentAIProductShell> {
           ? _hub(active: _selectedIndex == 1)
           : const SizedBox.shrink(),
       ProductSettingsPage(
+        updates: _updates,
         appearancePreference: widget.appearancePreference,
         postRecordingAiPreference: _postAi,
         active: _selectedIndex == 2,
@@ -292,7 +362,16 @@ class _MomentAIProductShellState extends State<MomentAIProductShell> {
       );
 
   Future<void> _shareSelection(List<SessionSummary> selection) async {
-    if (selection.isEmpty) return;
+    if (selection.isEmpty || _sharing) return;
+    _sharing = true;
+    try {
+      await _shareText(selection);
+    } finally {
+      _sharing = false;
+    }
+  }
+
+  Future<void> _shareText(List<SessionSummary> selection) async {
     final parts = <String>[];
     for (final selected in selection) {
       final session = await widget.sessionRepository.getSession(

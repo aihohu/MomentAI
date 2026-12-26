@@ -265,6 +265,7 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
     });
     _session = widget.session;
     widget.coordinator.addListener(_syncSessionTitle);
+    widget.gateway.gapRepairs?.addListener(_onGapRepair);
     if (widget.onAskAi != null) unawaited(_aiEngine.ensureLoaded());
     final searchTarget = widget.initialSearchTarget;
     if (searchTarget != null) {
@@ -307,8 +308,23 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
     if (current != null &&
         current.directory == _session.directory &&
         current.startedAt.isAtSameMomentAs(_session.startedAt) &&
-        current.title != _session.title) {
+        (current.title != _session.title ||
+            current.hasTranscriptionGaps != _session.hasTranscriptionGaps)) {
       _updateSession(current);
+    }
+  }
+
+  void _onGapRepair() {
+    final activity = widget.gateway.gapRepairs;
+    if (!mounted ||
+        activity == null ||
+        !activity.concerns(_session.sessionId)) {
+      return;
+    }
+    _syncTranscriptionPolling();
+    setState(() {});
+    if (!activity.running(_session.sessionId)) {
+      unawaited(_controller.refreshAfterRepair());
     }
   }
 
@@ -335,6 +351,7 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
     _controller.removeListener(_handleControllerChange);
     _controller.dispose();
     unawaited(_aiSubscription?.cancel());
+    widget.gateway.gapRepairs?.removeListener(_onGapRepair);
     widget.coordinator.removeListener(_syncSessionTitle);
     _aiServices.releaseDetailEngine(_aiEngine);
     _timelineScrollController.dispose();
@@ -1090,7 +1107,7 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
           transcriptionFailed: widget.recoveryTranscriptionFailed,
         ),
       ],
-      if (_hasProcessingNotice) ...[
+      if (_hasProcessingNotice && postRun?.gap == null) ...[
         const SizedBox(height: 12),
         _TranscriptionBanner(
           phase: _transcriptionPhase,
@@ -1223,6 +1240,9 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
                 item.displayText == cited.displayText,
           );
       final actionItem = showsCitation ? cited.source : displayItem.source;
+      final repairingGap =
+          postRun?.gap != null &&
+          postRun!.gap == transcriptionGapRange(actionItem);
       return KeyedSubtree(
         key: _timelineItemKey(displayItem.source.playbackId),
         child: ProductTimelineRow(
@@ -1230,8 +1250,9 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
           isFirst: index == 0,
           isLast: index == count - 1,
           displayText: turn.text,
+          repairingGap: repairingGap,
           gapControls: pendingGapIds.contains(actionItem.playbackId)
-              ? _gapControls(actionItem, postRun)
+              ? _gapControls(actionItem, repairingGap ? postRun : null)
               : null,
           citationRange: showsCitation
               ? turn.rangeFor(
@@ -1455,15 +1476,13 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
 
   Widget _gapControls(TimelineItem item, PostTranscriptionRun? run) {
     final end = item.payload['toSample'] as int;
-    if (run != null &&
-        run.gapStartSample == item.sampleOffset &&
-        run.gapEndSample == end) {
+    if (run != null) {
       return AnimatedBuilder(
         animation: run,
         builder: (_, _) => Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(l10n.gapTranscribing),
+            const SizedBox(height: ProductMetrics.inlineGap),
             LinearProgressIndicator(
               value: run.progress > 0 ? run.progress : null,
             ),
@@ -1475,8 +1494,21 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
         ),
       );
     }
+    final issue = widget.gateway.gapRepairs?.issue(_session.sessionId, (
+      start: item.sampleOffset,
+      end: end,
+    ));
     return Wrap(
+      crossAxisAlignment: WrapCrossAlignment.center,
       children: [
+        if (issue == PostTranscriptionIssue.noGapSpeech ||
+            issue == PostTranscriptionIssue.missingModel)
+          Text(
+            issue == PostTranscriptionIssue.noGapSpeech
+                ? l10n.gapNoSpeech
+                : l10n.postMissingModel,
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
         TextButton.icon(
           key: ValueKey('fill-gap-${item.playbackId}'),
           onPressed: _canRefine

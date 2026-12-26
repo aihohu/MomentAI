@@ -1,0 +1,200 @@
+{
+  "categories": {
+    "record": {
+      "zh": "录音与标注",
+      "en": "Recording and markers"
+    },
+    "speech": {
+      "zh": "转写与导入",
+      "en": "Transcription and import"
+    },
+    "ai": {
+      "zh": "AI 与隐私",
+      "en": "AI and privacy"
+    },
+    "transfer": {
+      "zh": "备份与更新",
+      "en": "Backup and updates"
+    }
+  },
+  "articles": [
+    {
+      "section": "record",
+      "action": "privacy",
+      "zh": [
+        "怎样开始录音？",
+        "在首页点麦克风，允许访问麦克风。录音前请征得参与者同意。",
+        "如果按钮没有反应，在隐私与权限中查看麦克风状态。拍照时才需要相机权限。"
+      ],
+      "en": [
+        "How do I start a recording?",
+        "Tap the microphone on Home and allow microphone access. Ask participants for permission first.",
+        "If recording is unavailable, check microphone access in Privacy and permissions. Camera access is only needed for photos."
+      ]
+    },
+    {
+      "section": "record",
+      "zh": [
+        "怎样标记重点并回听？",
+        "录音时点「标重点」，或拍照、写随想。每个标注都保留当时的录音位置。",
+        "保存后打开记录，在时间线点重点或随想的时间，回听当时的内容。"
+      ],
+      "en": [
+        "How do I replay a highlight?",
+        "While recording, mark a highlight, take a photo or add a note. Each marker keeps its place in the audio.",
+        "Open the saved recording and tap the time beside a highlight or note on the timeline."
+      ]
+    },
+    {
+      "section": "record",
+      "action": "storage",
+      "zh": [
+        "录音中断后怎么办？",
+        "回到首页。若仍在录音，点录音状态返回。若显示未完成记录，打开恢复入口，核对已保存的时长。",
+        "空间不足时先释放无关文件占用。保留应用和数据，避免丢失尚未导出的录音。"
+      ],
+      "en": [
+        "What if a recording is interrupted?",
+        "Check Home. Tap an active recording to return to it. If an unfinished recording appears, open recovery and check the saved duration.",
+        "If storage is low, free space elsewhere. Keep the app and its data until you have exported your recordings."
+      ]
+    },
+    {
+      "section": "speech",
+      "action": "models",
+      "featured": true,
+      "zh": [
+        "为什么录音没有转写文字？",
+        "先回听原音。若只有部分文字缺失，安装 SenseVoice 后，可在时间线的缺口处点「本机补齐」。原音和已有文字会保留。",
+        "如果整段都没有文字，在「设置 → 本机语音模型」检查模型，或在「实时转写」确认所用服务。保存后可在记录详情中重新转写。"
+      ],
+      "en": [
+        "Why is my transcript missing?",
+        "Play the original audio first. If only part of the text is missing, install SenseVoice and tap Transcribe this gap on the timeline. Your audio and existing text are kept.",
+        "If the entire transcript is missing, check your installed speech models or live transcription service in Settings. You can transcribe the saved recording again from its details."
+      ]
+    },
+    {
+      "section": "speech",
+      "action": "models",
+      "zh": [
+        "怎样导入音频并选择语言？",
+        "点首页左上角的导入按钮，选择「导入音频」。录后转写在本机完成。",
+        "先下载支持该语言的录后转写模型，再到「设置 → 录后转写语言」选择语言。实时转写和录后转写分别设置。"
+      ],
+      "en": [
+        "How do I import audio in another language?",
+        "Tap Import at the top left of Home and choose an audio file. Saved audio is transcribed on this device.",
+        "Install a model that supports the language and choose the post-recording language in Settings. Live transcription has its own settings."
+      ]
+    },
+    {
+      "section": "speech",
+      "action": "models",
+      "zh": [
+        "离线能用哪些功能？",
+        "录音、回听和内置普通话转写可以离线使用。其他本机模型需提前下载。",
+        "云端实时转写和远程 AI 服务需要联网。"
+      ],
+      "en": [
+        "What works offline?",
+        "Recording, playback and the built-in Mandarin recognizer work offline. Download any other local models in advance.",
+        "Cloud transcription and remote AI services require a connection."
+      ]
+    },
+    {
+      "section": "ai",
+      "action": "services",
+      "featured": true,
+      "zh": [
+        "怎样配置 AI 总结和问答？",
+        "在「设置 → AI 模型与服务」添加服务和模型，按服务商要求填写 API Key。再为总结和问答选择模型。",
+        "从详情点「问 AI」即可关联这条记录。普通对话只会附加你明确选择的记录。"
+      ],
+      "en": [
+        "How do I set up summaries and chat?",
+        "Add a service and model in Settings and supply a key if required. Select models for summaries and chat.",
+        "Ask AI from a recording to link it. General chat includes only recordings you explicitly select."
+      ]
+    },
+    {
+      "section": "ai",
+      "action": "privacy",
+      "featured": true,
+      "zh": [
+        "哪些内容会发送到云端？",
+        "选择百炼实时转写并授权后，录音时的麦克风音频会发给百炼。暂停后停止继续发送。录后转写使用本机模型。",
+        "远程 AI 总结使用记录标题、转写和已有的说话人标注。对话还包括问题和最近最多六轮有效问答。切换模型后，下次发送仍可带上历史。需要清空上下文时请新建对话。"
+      ],
+      "en": [
+        "What leaves my device?",
+        "When you authorize Bailian live transcription, it receives microphone audio while you record. Pausing stops further transmission. Post-recording transcription runs locally.",
+        "Remote summaries use the title, transcript and existing speaker labels. Chat includes your question and up to six recent exchanges. Switching models preserves context for the next send. Start a new chat to leave history behind."
+      ]
+    },
+    {
+      "section": "transfer",
+      "action": "storage",
+      "featured": true,
+      "zh": [
+        "换手机怎样保留完整记录？",
+        "打开记录详情，在右上角更多菜单选择「分享与导出」，导出完整的 .momentai 文件。",
+        "在新设备的首页导入完整记录。确认音频、照片和文字齐全后再删除原件。归档不含 API Key、模型、AI 对话或设置。"
+      ],
+      "en": [
+        "How do I move a recording to another phone?",
+        "Open the recording, choose Share and export from the More menu and export the full .momentai file.",
+        "Import the full recording on Home on the new phone. Check the audio, photos and text before deleting the original. Keys, models, chats and settings are excluded."
+      ]
+    },
+    {
+      "section": "transfer",
+      "action": "about",
+      "zh": [
+        "更新时怎样保留录音？",
+        "先导出重要记录。在「设置 → 关于 MomentAI」中检查更新，iPhone 从 App Store 更新，Android 请覆盖安装官方版本。",
+        "如果更新失败，请保留旧应用。卸载或清除应用数据可能删除本机记录。"
+      ],
+      "en": [
+        "How do I keep recordings during an update?",
+        "Export important recordings first. Check for updates in Settings → About MomentAI. Use the App Store on iPhone or install the official Android update over your existing app.",
+        "Keep the existing app if an update fails. Uninstalling or clearing app data may delete your recordings."
+      ]
+    },
+    {
+      "section": "transfer",
+      "action": "about",
+      "zh": [
+        "如何关闭自动检查更新？",
+        "打开「设置 → 关于 MomentAI」，关闭「自动检查更新」。需要时仍可点「检查更新」。",
+        "自动检查默认开启，打开应用或回到前台时每 24 小时最多检查一次。这里只读取官网版本信息，不会自动下载或安装。"
+      ],
+      "en": [
+        "How do I turn off automatic checks?",
+        "Go to Settings → About MomentAI and turn off automatic update checks. You can still check manually.",
+        "By default, the app checks on launch or resume at most once every 24 hours. The check only reads version information. It does not download or install updates."
+      ],
+      "searchTerms": [
+        "自动更新",
+        "关闭更新",
+        "自动升级",
+        "auto update",
+        "automatic updates"
+      ]
+    },
+    {
+      "section": "transfer",
+      "action": "about",
+      "zh": [
+        "Android 下载或安装失败怎么办？",
+        "官方直装版可在更新页暂停和继续下载。网络不稳定时可改用浏览器下载，官网也提供 GitHub 备用入口。",
+        "系统提示时，允许从 MomentAI 安装应用，返回后再次点「立即安装」。如果校验失败，请停止安装，重新下载官方安装包。请勿卸载旧版。"
+      ],
+      "en": [
+        "What if the Android download or installation fails?",
+        "On direct builds you can pause and resume downloads. You can also use your browser or the GitHub link on the website.",
+        "If prompted, allow installs from MomentAI, return and tap Install again. If verification fails, stop and get a fresh official copy. Keep the existing app installed."
+      ]
+    }
+  ]
+}

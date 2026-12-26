@@ -3,6 +3,70 @@ import 'dart:io';
 
 enum SpeechAttemptStatus { running, complete, failed }
 
+enum SpeechStage { connecting, starting, streaming, finishing }
+
+enum SpeechFailureReason {
+  cancelled,
+  timeout,
+  connection,
+  socketClosed,
+  socketError,
+  send,
+  invalidResponse,
+  service,
+  unexpectedFinish,
+}
+
+// Do not persist untrusted service codes, close reasons or exception strings.
+enum SpeechFailureCode {
+  http401,
+  http403,
+  invalidApiKey,
+  accessDenied,
+  invalidParameter,
+  modelNotFound,
+  arrearage,
+  throttling,
+  internalError,
+}
+
+class SpeechFailure {
+  const SpeechFailure({
+    required this.stage,
+    required this.reason,
+    required this.at,
+    this.code,
+  });
+
+  final SpeechStage stage;
+  final SpeechFailureReason reason;
+  final DateTime at;
+  final SpeechFailureCode? code;
+
+  Map<String, Object?> toJson() => {
+    'stage': stage.name,
+    'reason': reason.name,
+    'at': at.toUtc().toIso8601String(),
+    'code': ?code?.name,
+  };
+
+  // A newer diagnostic schema must not invalidate the original usage fields.
+  static SpeechFailure? tryParse(Object? data) {
+    if (data is! Map) return null;
+    final stage = SpeechStage.values.asNameMap()[data['stage']];
+    final reason = SpeechFailureReason.values.asNameMap()[data['reason']];
+    final time = data['at'];
+    final at = time is String ? DateTime.tryParse(time) : null;
+    if (stage == null || reason == null || at == null) return null;
+    return SpeechFailure(
+      stage: stage,
+      reason: reason,
+      at: at,
+      code: SpeechFailureCode.values.asNameMap()[data['code']],
+    );
+  }
+}
+
 /// Per-task measurements only. File naming and fields deliberately omit the
 /// endpoint, key, audio, transcript and model output.
 class SpeechUsage {
@@ -12,18 +76,26 @@ class SpeechUsage {
     required this.sentSamples,
     required this.status,
     this.reportedSeconds,
+    this.failure,
+    this.retryIndex,
   });
   final String id;
   final DateTime startedAt;
   final int sentSamples;
   final int? reportedSeconds;
   final SpeechAttemptStatus status;
+  final SpeechFailure? failure;
+  // One-based count within the live recorder. Absent for first starts and
+  // normal resumes from pause, including those in older recordings.
+  final int? retryIndex;
 
   Map<String, Object?> toJson() => {
     'startedAt': startedAt.toUtc().toIso8601String(),
     'sentSamples': sentSamples,
     'reportedSeconds': ?reportedSeconds,
     'status': status.name,
+    'failure': ?failure?.toJson(),
+    'retryIndex': ?retryIndex,
   };
 }
 
@@ -81,6 +153,7 @@ class SpeechUsageStore {
     final fields = jsonDecode(await file.readAsString()) as Map;
     final sent = fields['sentSamples'] as int;
     final seconds = fields['reportedSeconds'] as int?;
+    final retryIndex = fields['retryIndex'];
     if (sent < 0 || (seconds != null && seconds < 0)) {
       throw const FormatException();
     }
@@ -90,6 +163,8 @@ class SpeechUsageStore {
       sentSamples: sent,
       reportedSeconds: seconds,
       status: SpeechAttemptStatus.values.byName(fields['status'] as String),
+      failure: SpeechFailure.tryParse(fields['failure']),
+      retryIndex: retryIndex is int && retryIndex > 0 ? retryIndex : null,
     );
   }
 }

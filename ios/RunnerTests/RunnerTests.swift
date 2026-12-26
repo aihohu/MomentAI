@@ -172,6 +172,22 @@ final class RunnerTests: XCTestCase {
     XCTAssertThrowsError(
       try PortablePostTranscription.windows(
         [["startSample": 0, "endSample": samples + 1, "text": "超出原音"]], samples: samples))
+    // Older file archives can also retain a repair event. Its text must not
+    // replace the entire continuous document in the Markdown view.
+    try store.insertEvent(
+      type: "bailian_transcription_gap", sampleOffset: 3200,
+      payload: ["fromSample": 3200, "toSample": 3500])
+    try store.insertEvent(
+      type: "bailian_transcription_gap_filled", sampleOffset: 3200,
+      payload: [
+        "fromSample": 3200, "toSample": 3500, "modelId": "fixture",
+        "segments": [["startSample": 3200, "endSample": 3500, "text": "补齐"]],
+      ])
+    let supplemented = try SessionExporter().export(directoryPath: dir.path)
+    let rendered = try String(
+      contentsOfFile: XCTUnwrap(supplemented["markdownPath"] as? String), encoding: .utf8)
+    XCTAssertEqual(rendered.components(separatedBy: full).count, 2)
+    XCTAssertEqual(rendered.components(separatedBy: "补齐").count, 2)
   }
 
   func testCaptureMonitorRequiresSustainedLossOfSamples() {
@@ -2239,9 +2255,112 @@ final class RunnerTests: XCTestCase {
     XCTAssertTrue(FileManager.default.fileExists(atPath: sessionURL.path))
   }
 
+  func testMixedTailPreservesCloudAndTimedLocalWindows() throws {
+    let source = rootURL.appendingPathComponent("session_mixed")
+    let store = try SessionStore(directoryURL: source, create: true, title: "混合转写")
+    let pcm = Data(repeating: 42, count: 32_000)
+    try pcm.write(to: source.appendingPathComponent("audio/chunk_000000.pcm"))
+    try store.commitChunk(
+      index: 0, relativePath: "audio/chunk_000000.pcm", sampleCount: 16_000,
+      byteCount: Int64(pcm.count), sha256: SessionStore.sha256(pcm), lastCommittedSample: 16_000)
+    _ = try store.commitTranscriptSegment([
+      "segmentId": "cloud", "sessionId": store.sessionID, "startSample": 0, "endSample": 8_000,
+      "source": "bailian", "text": "云端原句", "isFinal": true,
+    ])
+    try store.insertEvent(
+      type: "bailian_transcription_gap", sampleOffset: 8_000,
+      payload: ["fromSample": 8_000, "toSample": 8_200])
+    try store.insertEvent(
+      type: "bailian_transcription_gap_filled", sampleOffset: 8_000,
+      payload: [
+        "fromSample": 8_000, "toSample": 8_200, "modelId": "fixture",
+        "segments": [["startSample": 8_025, "endSample": 8_200, "text": "补齐。"]],
+      ])
+    try store.updateStatus("completed", stopped: true)
+    let windows: [[String: Any]] = [["startSample": 8_250, "endSample": 15_984, "text": "本机尾段"]]
+    let payload: [String: Any] = [
+      "schemaVersion": 4, "composerVersion": 4, "sessionId": store.sessionID,
+      "status": "ready", "sourceAudioSamples": 16_000, "sampleRate": 16_000, "modelId": "fixture",
+      "fullText": "云端原句\n\n本机尾段", "localFromSample": 8_200, "segments": windows,
+      "sourceTimelineFingerprint": try SessionExporter.sourceTimelineFingerprint(store.timeline()),
+      "timelineProjection": [
+        [
+          "segmentId": "cloud", "startSample": 0, "endSample": 8_000,
+          "refinedText": "云端原句", "fallback": true,
+        ]
+      ],
+    ]
+    let json = "full_text_refinement.json"
+    try JSONSerialization.data(withJSONObject: payload).write(
+      to: source.appendingPathComponent(json))
+    let exported = try SessionExporter().export(directoryPath: source.path)
+    let archive = SessionImporter(root: rootURL, freeBytes: { 10_000_000_000 })
+    let preview = try archive.prepare(
+      archive: URL(fileURLWithPath: exported["archivePath"] as! String))
+    let copy = try archive.commit(token: preview["token"] as! String, asCopy: true)
+    let dir = URL(fileURLWithPath: copy["directory"] as! String)
+    let result = try transferObject(Data(contentsOf: dir.appendingPathComponent(json)))
+    XCTAssertEqual(result["localFromSample"] as? Int, 8_200)
+    XCTAssertEqual(result["segments"] as? NSArray, windows as NSArray)
+    XCTAssertEqual(result["fullText"] as? String, "云端原句\n\n补齐。\n\n本机尾段")
+    XCTAssertThrowsError(
+      try PortablePostTranscription.windows(windows, samples: 16_000, from: 9_000))
+  }
+
+  func testGapFillSurvivesShareAndPortableCopy() throws {
+    let source = try transferFixture().source
+    let store = try SessionStore(directoryURL: source, create: false)
+    let gap: [String: Any] = ["fromSample": 16_000, "toSample": 16_053]
+    try store.insertEvent(type: "bailian_transcription_gap", sampleOffset: 16_000, payload: gap)
+    var fill = gap
+    fill["modelId"] = "fixture"
+    fill["segments"] = [["startSample": 16_010, "endSample": 16_050, "text": "补齐。"]]
+    for _ in 0..<2 {
+      try store.insertEvent(
+        type: "bailian_transcription_gap_filled", sampleOffset: 16_000, payload: fill)
+    }
+    let expected = "原文一。\n\n补齐。\n\n原文二。"
+    let exporter = SessionExporter()
+    let archive = SessionImporter(root: rootURL, freeBytes: { 10_000_000_000 })
+    func checkExport(_ dir: URL) throws -> URL {
+      let text = try exporter.exportShare(directoryPath: dir.path, format: "text")
+      XCTAssertTrue(try String(contentsOf: text, encoding: .utf8).contains(expected))
+      let output = try exporter.export(directoryPath: dir.path)
+      let doc = try transferObject(
+        Data(contentsOf: URL(fileURLWithPath: output["jsonPath"] as! String)))
+      let canonical = try XCTUnwrap(doc["canonicalText"] as? [String: Any])
+      XCTAssertEqual(canonical["fullText"] as? String, expected)
+      XCTAssertEqual(canonical["segmentCount"] as? Int, 2)
+      let markdown = try String(contentsOfFile: output["markdownPath"] as! String, encoding: .utf8)
+      XCTAssertTrue(markdown.contains("<!-- sample_offset: 16010 -->"))
+      XCTAssertEqual(markdown.components(separatedBy: "补齐。").count, 2)
+      return URL(fileURLWithPath: output["archivePath"] as! String)
+    }
+    let preview = try archive.prepare(archive: checkExport(source))
+    let copy = try archive.commit(token: preview["token"] as! String, asCopy: true)
+    let dir = URL(fileURLWithPath: copy["directory"] as! String)
+    let restored = try SessionStore(directoryURL: dir, create: false)
+    XCTAssertEqual(try restored.productSummary()["hasTranscriptionGaps"] as? Bool, false)
+    XCTAssertEqual(try restored.productSummary()["transcriptCount"] as? Int64, 3)
+    XCTAssertEqual(
+      try restored.timeline().filter { $0["kind"] as? String == "transcript" }.count, 2)
+    _ = try checkExport(dir)
+  }
+
+  private func shortGapStore() throws -> SessionStore {
+    let dir = rootURL.appendingPathComponent("session_gap_summary")
+    let store = try SessionStore(directoryURL: dir, create: true, title: "Interview")
+    let pcm = Data(repeating: 42, count: 16_000)
+    try pcm.write(to: dir.appendingPathComponent("audio/chunk_000000.pcm"))
+    try store.commitChunk(
+      index: 0, relativePath: "audio/chunk_000000.pcm", sampleCount: 8000,
+      byteCount: Int64(pcm.count), sha256: SessionStore.sha256(pcm), lastCommittedSample: 8000)
+    try store.updateStatus("completed", stopped: true)
+    return store
+  }
+
   func testHomeSummaryKeepsOtherTranscriptionGapsAfterARepair() throws {
-    let sessionURL = rootURL.appendingPathComponent("session_gap_summary")
-    let store = try SessionStore(directoryURL: sessionURL, create: true, title: "Interview")
+    let store = try shortGapStore()
     func event(_ end: Int, filled: Bool, text: String = "核对配置。") throws {
       var payload: [String: Any] = ["fromSample": 10, "toSample": end]
       if filled {
@@ -2252,13 +2371,57 @@ final class RunnerTests: XCTestCase {
         type: filled ? "bailian_transcription_gap_filled" : "bailian_transcription_gap",
         sampleOffset: 10, payload: payload)
     }
+    try event(20, filled: true)  // No matching original event.
+    try event(8001, filled: false)
+    try event(8001, filled: true)  // Beyond the committed samples.
+    try event(8002, filled: false)
+    XCTAssertEqual(try store.productSummary()["transcriptCount"] as? Int64, 0)
+    XCTAssertEqual(try store.productSummary()["hasTranscriptionGaps"] as? Bool, false)
     try event(30, filled: false)
     try event(40, filled: false)
     try event(30, filled: true)
+    try event(30, filled: true)
     try event(40, filled: true, text: "")
+    XCTAssertEqual(try store.productSummary()["transcriptCount"] as? Int64, 1)
     XCTAssertEqual(try store.productSummary()["hasTranscriptionGaps"] as? Bool, true)
     try event(40, filled: true)
     XCTAssertEqual(try store.productSummary()["hasTranscriptionGaps"] as? Bool, false)
+  }
+
+  func testOnlyRepairedSpeechCountsOnceAfterImport() throws {
+    let store = try shortGapStore()
+    let range: [String: Any] = ["fromSample": 0, "toSample": 8000]
+    var fill = range
+    fill["modelId"] = "fixture"
+    fill["segments"] = [
+      ["startSample": 10, "endSample": 4000, "text": "开始"],
+      ["startSample": 4050, "endSample": 8000, "text": "结束"],
+    ]
+    for _ in 0..<2 {
+      try store.insertEvent(type: "bailian_transcription_gap", sampleOffset: 0, payload: range)
+      try store.insertEvent(
+        type: "bailian_transcription_gap_filled", sampleOffset: 0, payload: fill)
+      // A retry with different segmentation must not replace the first repair.
+      fill["segments"] = [["startSample": 0, "endSample": 8000, "text": "重试"]]
+    }
+    func check(_ source: SessionStore) throws {
+      let summary = try source.productSummary()
+      XCTAssertEqual(summary["transcriptCount"] as? Int64, 2)
+      XCTAssertEqual(summary["hasTranscriptionGaps"] as? Bool, false)
+      XCTAssertFalse(try source.timeline().contains { $0["kind"] as? String == "transcript" })
+    }
+    try check(store)
+    let output = try SessionExporter().export(directoryPath: store.directoryURL.path)
+    let markdown = try String(contentsOfFile: output["markdownPath"] as! String, encoding: .utf8)
+    XCTAssertTrue(markdown.contains("开始"))
+    XCTAssertTrue(markdown.contains("结束"))
+    XCTAssertFalse(markdown.contains("重试"))
+    let archive = SessionImporter(root: rootURL, freeBytes: { 10_000_000_000 })
+    let preview = try archive.prepare(
+      archive: URL(fileURLWithPath: output["archivePath"] as! String))
+    let copy = try archive.commit(token: preview["token"] as! String, asCopy: true)
+    let dir = URL(fileURLWithPath: copy["directory"] as! String)
+    try check(SessionStore(directoryURL: dir, create: false))
   }
 
   func testProductSummaryPreservesHistoricalGapEvidenceWithoutMutatingStore() throws {

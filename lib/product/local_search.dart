@@ -4,6 +4,7 @@ import 'package:momentai/l10n/app_localization.dart';
 import '../core/session/session_experience_gateway.dart';
 import '../domain/session/session_summary.dart';
 import '../domain/timeline/timeline_item.dart';
+import '../domain/timeline/transcription_gap.dart';
 import '../domain/transcript/refined_full_text.dart';
 import 'reading_text.dart';
 import 'timeline_display_item.dart';
@@ -98,6 +99,8 @@ class TimelineSearchHit extends RecordSearchHit {
   @override
   String get sourceLabel => item.isThought
       ? l10n.note
+      : item.type == gapTranscriptType
+      ? l10n.gapTranscriptSource
       : switch (textLayer) {
           TimelineTextLayer.refined => l10n.refinedText,
           TimelineTextLayer.live ||

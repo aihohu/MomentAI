@@ -11,6 +11,7 @@ import '../../domain/transcript/transcript_segment.dart';
 import '../session/recording_ports.dart';
 import 'bailian_recording.dart';
 import 'full_text_refinement_service.dart';
+import 'gap_repair.dart';
 import 'post_transcription.dart';
 import 'transcription_provider.dart';
 
@@ -55,6 +56,9 @@ class Stage1TranscriptionController extends ChangeNotifier {
   Future<void>? _startingSession;
   Future<void> _runtimeTail = Future<void>.value();
   Future<void> _refinementTail = Future<void>.value();
+  final gapActivity = GapRepairActivity();
+  String? _latestCapture;
+  PostTranscriptionRun? _automaticGapRun;
   final _postRuns = <String, PostTranscriptionRun>{};
   PostTranscriptionRun? postRun(String sessionId) => _postRuns[sessionId];
   final _refiningSessions = <String>{};
@@ -140,6 +144,12 @@ class Stage1TranscriptionController extends ChangeNotifier {
   Future<void> _initializeOnce() async {
     bailian?.listen();
     _runtimeSubscription = bridge.events.listen((snapshot) {
+      if (snapshot.isActiveCapture &&
+          snapshot.sessionId.isNotEmpty &&
+          _latestCapture != snapshot.sessionId) {
+        _latestCapture = snapshot.sessionId;
+        _automaticGapRun?.cancel();
+      }
       final cloudWrites = !snapshot.recordingOnly && snapshot.bailianRealtime
           ? bailian?.observe(
               snapshot,
@@ -436,66 +446,23 @@ class Stage1TranscriptionController extends ChangeNotifier {
         }
         final retryWholeRecording =
             run != null && gap == null && hasIncompleteTranscript(sessionId);
-        final document = await service.refine(
-          FullTextRefinementRequest(
-            sessionId: sessionId,
-            directory: directory,
-            chunks: List.unmodifiable(chunks),
-            timeline: List.unmodifiable(sources),
-            forceRebuild: forceRebuild || retryWholeRecording,
-            run: run,
-          ),
+        final request = FullTextRefinementRequest(
+          sessionId: sessionId,
+          directory: directory,
+          chunks: List.unmodifiable(chunks),
+          timeline: List.unmodifiable(sources),
+          forceRebuild: forceRebuild || retryWholeRecording,
+          run: run,
         );
+        final document = await service.refine(request);
         if (gap != null) {
           run!.checkCancelled();
-          final current = await _readTimeline(directory);
-          final gaps = TranscriptionGapIndex(current);
-          if (!gaps.originals.containsKey(gap)) {
-            throw PostTranscriptionError(PostTranscriptionIssue.gapChanged);
-          }
-          if (!gaps.fills.containsKey(gap)) {
-            final available = gaps.uncovered(gap, current);
-            final segments = document.segments;
-            var cursor = gap.start;
-            if (document.sessionId != sessionId ||
-                segments.isEmpty ||
-                chunks.any(
-                  (c) => c.sessionId != sessionId || c.directory != directory,
-                )) {
-              throw PostTranscriptionError(PostTranscriptionIssue.gapChanged);
-            }
-            for (final part in segments) {
-              if (part.startSample < cursor ||
-                  part.endSample <= part.startSample ||
-                  part.text.trim().isEmpty ||
-                  !available.any(
-                    (r) =>
-                        r.start <= part.startSample && part.endSample <= r.end,
-                  )) {
-                throw PostTranscriptionError(PostTranscriptionIssue.gapChanged);
-              }
-              cursor = part.endSample;
-            }
-            run.beginCommit();
-            await bridge.commitStage1Event(
-              directory,
-              type: filledGapEventType,
-              sampleOffset: gap.start,
-              payload: {
-                'fromSample': gap.start,
-                'toSample': gap.end,
-                'modelId': document.modelId,
-                'segments': [
-                  for (final part in segments)
-                    {
-                      'startSample': part.startSample,
-                      'endSample': part.endSample,
-                      'text': part.text,
-                    },
-                ],
-              },
-            );
-          }
+          await commitGapRepair(
+            store: bridge,
+            request: request,
+            document: document,
+            current: await _readTimeline(directory),
+          );
         }
         if (retryWholeRecording &&
             document.sessionId == sessionId &&
@@ -619,9 +586,7 @@ class Stage1TranscriptionController extends ChangeNotifier {
           await _finalizeTimeline(
             sessionId: snapshot.sessionId,
             directory: snapshot.directory,
-            preferCloudFinals:
-                snapshot.state == 'completed' &&
-                snapshot.cloudStoppedAtSample == null,
+            capture: snapshot,
           );
         } finally {
           activeSessionId = null;
@@ -680,7 +645,7 @@ class Stage1TranscriptionController extends ChangeNotifier {
         await _finalizeTimeline(
           sessionId: snapshot.sessionId,
           directory: snapshot.directory,
-          preferCloudFinals: false,
+          capture: snapshot,
         );
       } catch (value) {
         _setError(
@@ -903,7 +868,7 @@ class Stage1TranscriptionController extends ChangeNotifier {
     required String sessionId,
     required String directory,
     List<TimelineItem>? savedTimeline,
-    bool preferCloudFinals = true,
+    CaptureSnapshot? capture,
   }) async {
     // Only a successful read for this session may seed an automatic job.
     // A locked database leaves the original audio available for a later retry.
@@ -920,9 +885,22 @@ class Stage1TranscriptionController extends ChangeNotifier {
         _refiningSessions.contains(sessionId)) {
       return;
     }
-    if (preferCloudFinals && hasCompleteCloudTranscript(sourceTimeline)) {
-      return;
-    }
+    final localFrom = capture?.localFromSample;
+    final cloud =
+        capture?.bailianRealtime ??
+        sourceTimeline.any(
+          (item) => item.isBailianFinal || item.type == cloudGapEventType,
+        );
+    // No live text (e.g. a silent session) is not a reason to transcribe
+    // cloud audio again. Only a new, completed capture may auto-fill gaps.
+    final repair =
+        cloud &&
+        capture?.state == 'completed' &&
+        (capture?.cloudStoppedAtSample == null || localFrom != null);
+    final gaps = repair
+        ? automaticGapRepairs(sourceTimeline, cloudEnd: localFrom)
+        : const <GapRange>[];
+    if (cloud && localFrom == null && gaps.isEmpty) return;
     try {
       final chunks = await bridge.committedChunks(directory);
       if (chunks.isEmpty) return;
@@ -943,19 +921,30 @@ class Stage1TranscriptionController extends ChangeNotifier {
         directory: directory,
         chunks: List.unmodifiable(chunks),
         timeline: sourceTimeline,
+        localFromSample: localFrom,
       );
+      final localStart = request.automaticLocalStart;
+      final refine =
+          !cloud || (localStart != null && localStart < chunks.last.endSample);
+      if (!refine && gaps.isEmpty) return;
       _refiningSessions.add(sessionId);
       _refinementTail = _refinementTail.then((_) async {
         try {
           if (_disposed) return;
           _runningRefinementSession = sessionId;
-          fullTextRefinementStatus =
-              l10n.refiningTheTranscriptLocallyWithSensevoice;
           fullTextRefinementError = null;
-          notifyListeners();
-          await service.refine(request);
-          _textChanged(sessionId);
-          fullTextRefinementStatus = l10n.sensevoiceRefinementIsComplete;
+          if (gaps.isNotEmpty && _latestCapture == sessionId) {
+            await _repairCloudGaps(request, gaps, service);
+          }
+          if (refine && !_disposed) {
+            if (gapActivity.running(sessionId)) gapActivity.finish();
+            fullTextRefinementStatus =
+                l10n.refiningTheTranscriptLocallyWithSensevoice;
+            notifyListeners();
+            await service.refine(request);
+            _textChanged(sessionId);
+            fullTextRefinementStatus = l10n.sensevoiceRefinementIsComplete;
+          }
         } catch (error) {
           fullTextRefinementError = error;
           fullTextRefinementStatus =
@@ -963,7 +952,10 @@ class Stage1TranscriptionController extends ChangeNotifier {
         } finally {
           _runningRefinementSession = null;
           _refiningSessions.remove(sessionId);
-          if (!_disposed) notifyListeners();
+          if (!_disposed) {
+            if (gapActivity.running(sessionId)) gapActivity.finish();
+            notifyListeners();
+          }
         }
       });
     } catch (error) {
@@ -972,6 +964,67 @@ class Stage1TranscriptionController extends ChangeNotifier {
           l10n.refinementIsNotCompleteTheOriginalTimeline;
     }
     if (!_disposed) notifyListeners();
+  }
+
+  Future<void> _repairCloudGaps(
+    FullTextRefinementRequest source,
+    List<GapRange> gaps,
+    FullTextRefinementService service,
+  ) async {
+    final id = source.sessionId;
+    for (final gap in gaps) {
+      if (_disposed || _latestCapture != id) break;
+      final run = PostTranscriptionRun.forGap(
+        PostLanguage.auto,
+        gap.start,
+        gap.end,
+      );
+      _automaticGapRun = run;
+      _postRuns[id] = run;
+      fullTextRefinementStatus = l10n.gapTranscribing;
+      gapActivity.start(id);
+      notifyListeners();
+      try {
+        // A previous repair may already cover part of an overlapping event.
+        final sources = await _readTimeline(source.directory);
+        run.checkCancelled();
+        final index = TranscriptionGapIndex(sources);
+        if (!index.originals.containsKey(gap) ||
+            index.fills.containsKey(gap) ||
+            index.uncovered(gap, sources).isEmpty) {
+          continue;
+        }
+        final request = FullTextRefinementRequest(
+          sessionId: id,
+          directory: source.directory,
+          chunks: source.chunks,
+          timeline: sources,
+          run: run,
+        );
+        final document = await service.refine(request);
+        run.checkCancelled();
+        final changed = await commitGapRepair(
+          store: bridge,
+          request: request,
+          document: document,
+          current: await _readTimeline(source.directory),
+        );
+        if (changed) _textChanged(id);
+      } on PostTranscriptionCancelled {
+        break;
+      } on PostTranscriptionError catch (error) {
+        gapActivity.failed(gap, error.issue);
+        if (error.issue != PostTranscriptionIssue.noGapSpeech) break;
+      } catch (_) {
+        // The original gap stays pending, including after a failed disk write.
+        gapActivity.failed(gap, PostTranscriptionIssue.unavailable);
+        break;
+      } finally {
+        _automaticGapRun = null;
+        _postRuns.remove(id);
+        fullTextRefinementStatus = null;
+      }
+    }
   }
 
   Future<void> _persistDiagnosticEvent(
@@ -1070,6 +1123,8 @@ class Stage1TranscriptionController extends ChangeNotifier {
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    _automaticGapRun?.cancel();
+    gapActivity.dispose();
     unawaited(_runtimeSubscription?.cancel());
     unawaited(_stateSubscription?.cancel());
     unawaited(_partialSubscription?.cancel());

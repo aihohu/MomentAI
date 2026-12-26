@@ -54,12 +54,14 @@ class BailianTask {
     required this.onSentence,
     required this.onClose,
     this.onUsage,
+    this.retryIndex,
   });
   final void Function(SpeechUsage)? onUsage;
+  final int? retryIndex;
   final DateTime _startedAt = DateTime.now().toUtc();
   int _sentSamples = 0, _lastSavedSamples = 0;
   int? _reportedSeconds;
-  void _publishUsage(SpeechAttemptStatus status) {
+  void _publishUsage(SpeechAttemptStatus status, {SpeechFailure? failure}) {
     _lastSavedSamples = _sentSamples;
     onUsage?.call(
       SpeechUsage(
@@ -68,6 +70,8 @@ class BailianTask {
         sentSamples: _sentSamples,
         reportedSeconds: _reportedSeconds,
         status: status,
+        failure: failure,
+        retryIndex: retryIndex,
       ),
     );
   }
@@ -92,12 +96,20 @@ class BailianTask {
   final done = Completer<void>();
   bool get ready => _ready && !_finishing && !_closed;
 
+  SpeechStage get _stage {
+    if (_finishing) return SpeechStage.finishing;
+    if (_ready) return SpeechStage.streaming;
+    return _socket == null ? SpeechStage.connecting : SpeechStage.starting;
+  }
+
+  void _timeout() => _close(reason: SpeechFailureReason.timeout);
+
   Future<void> open(
     BailianConnection config,
     BailianSocketFactory connect,
   ) async {
     _publishUsage(SpeechAttemptStatus.running);
-    _deadline = Timer(const Duration(seconds: 8), abort);
+    _deadline = Timer(const Duration(seconds: 8), _timeout);
     try {
       final socket = await connect(config);
       if (_closed) {
@@ -108,8 +120,12 @@ class BailianTask {
       socket.pingInterval = const Duration(seconds: 6);
       socket.listen(
         _event,
-        onDone: abort,
-        onError: (Object _) => abort(),
+        onDone: () => _close(reason: SpeechFailureReason.socketClosed),
+        onError: (Object error) => _close(
+          reason: error is TimeoutException
+              ? SpeechFailureReason.timeout
+              : SpeechFailureReason.socketError,
+        ),
         cancelOnError: true,
       );
       _command('run-task', {
@@ -121,9 +137,24 @@ class BailianTask {
         'input': {},
       });
     } catch (e) {
+      if (_closed) return;
+      // Prefer the HTTP status to digits that may be part of the endpoint.
+      // Older socket implementations only expose the status as an exception.
+      final status = e is WebSocketException ? e.httpStatusCode : null;
+      final code =
+          status?.toString() ??
+          RegExp(r'\b(401|403)\b').firstMatch(e.toString())?.group(1);
       _close(
-        clean: false,
-        credentialsRejected: RegExp(r'\b(401|403)\b').hasMatch(e.toString()),
+        reason: e is TimeoutException
+            ? SpeechFailureReason.timeout
+            : _socket == null
+            ? SpeechFailureReason.connection
+            : SpeechFailureReason.send,
+        code: switch (code) {
+          '401' => SpeechFailureCode.http401,
+          '403' => SpeechFailureCode.http403,
+          _ => null,
+        },
       );
     }
   }
@@ -193,21 +224,26 @@ class BailianTask {
           if (isFinal) finalEnd = end;
           onSentence(start, end, text.trim(), isFinal);
         case 'task-finished':
-          _close(clean: _finishing);
+          _close(
+            reason: _finishing ? null : SpeechFailureReason.unexpectedFinish,
+          );
         case 'task-failed':
           _close(
-            clean: false,
-            credentialsRejected: {
-              'InvalidApiKey',
-              'AccessDenied',
-              'InvalidParameter',
-              'ModelNotFound',
-              'Arrearage',
-            }.contains(header['error_code']),
+            reason: SpeechFailureReason.service,
+            code: switch (header['error_code']) {
+              'InvalidApiKey' => SpeechFailureCode.invalidApiKey,
+              'AccessDenied' => SpeechFailureCode.accessDenied,
+              'InvalidParameter' => SpeechFailureCode.invalidParameter,
+              'ModelNotFound' => SpeechFailureCode.modelNotFound,
+              'Arrearage' => SpeechFailureCode.arrearage,
+              'Throttling' => SpeechFailureCode.throttling,
+              'InternalError' => SpeechFailureCode.internalError,
+              _ => null,
+            },
           );
       }
     } catch (_) {
-      abort();
+      _close(reason: SpeechFailureReason.invalidResponse);
     }
   }
 
@@ -223,7 +259,7 @@ class BailianTask {
       sentEnd = start + bytes.length ~/ 2;
       return true;
     } catch (_) {
-      abort();
+      _close(reason: SpeechFailureReason.send);
       return false;
     }
   }
@@ -236,24 +272,46 @@ class BailianTask {
     }
     _finishing = true;
     try {
-      _deadline = Timer(const Duration(seconds: 4), abort);
+      _deadline = Timer(const Duration(seconds: 4), _timeout);
       _command('finish-task', {'input': {}});
     } catch (_) {
-      abort();
+      _close(reason: SpeechFailureReason.send);
     }
   }
 
-  void abort() => _close(clean: false);
+  void abort() => _close(reason: SpeechFailureReason.cancelled);
 
-  void _close({required bool clean, bool credentialsRejected = false}) {
+  void _close({SpeechFailureReason? reason, SpeechFailureCode? code}) {
     if (_closed) return;
     _closed = true;
     _deadline?.cancel();
     unawaited(_socket?.close().catchError((Object _) => null));
     _publishUsage(
-      clean ? SpeechAttemptStatus.complete : SpeechAttemptStatus.failed,
+      reason == null
+          ? SpeechAttemptStatus.complete
+          : SpeechAttemptStatus.failed,
+      failure: reason == null
+          ? null
+          : SpeechFailure(
+              stage: _stage,
+              reason: reason,
+              code: code,
+              at: DateTime.now().toUtc(),
+            ),
     );
-    onClose(clean: clean, credentialsRejected: credentialsRejected);
+    onClose(
+      clean: reason == null,
+      credentialsRejected: switch (code) {
+        SpeechFailureCode.http401 ||
+        SpeechFailureCode.http403 ||
+        SpeechFailureCode.invalidApiKey ||
+        SpeechFailureCode.accessDenied ||
+        SpeechFailureCode.invalidParameter ||
+        SpeechFailureCode.modelNotFound ||
+        SpeechFailureCode.arrearage => true,
+        _ => false,
+      },
+    );
     done.complete();
   }
 }

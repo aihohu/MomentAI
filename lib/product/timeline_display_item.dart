@@ -159,7 +159,10 @@ TimelineDisplayProjection _projectBaseTimeline(
 
   final sources = refinementTimelineSources(timeline);
   final fingerprint = sourceTimelineFingerprint(sources);
+  final localFrom = document.localFromSample;
   if (document.composerVersion != refinedTimelineComposerVersion ||
+      (localFrom != null &&
+          (localFrom < 0 || localFrom >= document.sourceAudioSamples)) ||
       document.sourceTimelineFingerprint != fingerprint) {
     return _liveProjection(
       timeline,
@@ -191,7 +194,8 @@ TimelineDisplayProjection _projectBaseTimeline(
   var refinedCount = 0;
   final items = timeline
       .map((item) {
-        if (!item.isTranscript) {
+        if (!item.isTranscript ||
+            (localFrom != null && item.sampleOffset < localFrom)) {
           return TimelineDisplayItem(
             source: item,
             displayText: item.text,
@@ -222,15 +226,17 @@ TimelineDisplayProjection _projectBaseTimeline(
       })
       .toList(growable: false);
 
-  // A file imported without live captions still has timed ASR windows.
-  // These are reading/playback anchors, never original live transcript rows.
+  // An imported file or a switched local tail may have no live captions.
+  // Only that part needs the decoder windows as reading/playback anchors.
   final showWindows =
-      includePostSegments && sources.isEmpty && document.segments.isNotEmpty;
+      includePostSegments &&
+      document.segments.isNotEmpty &&
+      !sources.any((s) => s.startSample >= (localFrom ?? 0));
   final displayed = showWindows
       ? [
           ...items,
           for (final (index, segment) in document.segments.indexed)
-            if (segment.startSample >= 0 &&
+            if (segment.startSample >= (localFrom ?? 0) &&
                 segment.endSample > segment.startSample &&
                 segment.endSample <= document.sourceAudioSamples &&
                 segment.text.trim().isNotEmpty)
@@ -295,6 +301,17 @@ String continuousTextWithGapFills(
   String original,
   List<TimelineDisplayItem> rows,
 ) {
+  if (!rows.any((row) => row.source.type == gapTranscriptType)) return original;
+  // If the paragraphs map exactly to timed rows, their IDs settle even
+  // repeated phrases unambiguously. Imports can already contain the fills.
+  final captions = rows.where((row) => row.source.isTranscript);
+  final withFills = captions.map((row) => row.displayText).join('\n\n');
+  if (original == withFills) return original;
+  final withoutFills = captions
+      .where((row) => row.source.type != gapTranscriptType)
+      .map((row) => row.displayText)
+      .join('\n\n');
+  if (original == withoutFills) return withFills;
   final addAt = <int, List<String>>{};
   final pending = <String>[];
   var cursor = 0;
@@ -316,7 +333,6 @@ String continuousTextWithGapFills(
     pending.clear();
   }
 
-  if (!rows.any((row) => row.source.type == gapTranscriptType)) return original;
   for (final row in rows) {
     if (!row.source.isTranscript) continue;
     final text = row.displayText.trim();

@@ -5,6 +5,7 @@ import 'package:momentai/l10n/app_localization.dart';
 import '../../core/asr/post_transcription.dart';
 import '../../core/models/local_model_manager.dart';
 import '../../core/system/product_system_gateway.dart';
+import '../../core/updates/update_controller.dart';
 import '../../l10n/language_controller.dart';
 import '../../l10n/language_picker.dart';
 import '../ai_services.dart';
@@ -15,14 +16,18 @@ import '../post_recording_ai_preference.dart';
 import '../product_formatters.dart';
 import '../product_theme.dart';
 import '../widgets/settings_navigation_row.dart';
+import 'ai_settings_page.dart';
+import 'help_center_page.dart';
 import 'local_models_page.dart';
 import 'settings_ai_section.dart';
+import 'update_page.dart';
 import 'usage_details_page.dart';
 
 class ProductSettingsPage extends StatelessWidget {
   const ProductSettingsPage({
     super.key,
     required this.coordinator,
+    required this.updates,
     required this.onOpenStorage,
     required this.onOpenPrivacy,
     this.openDiagnostics,
@@ -36,6 +41,7 @@ class ProductSettingsPage extends StatelessWidget {
   });
 
   final AppCoordinator coordinator;
+  final UpdateController updates;
   final VoidCallback onOpenStorage;
   final VoidCallback onOpenPrivacy;
   final VoidCallback? openDiagnostics;
@@ -53,6 +59,7 @@ class ProductSettingsPage extends StatelessWidget {
     return AnimatedBuilder(
       animation: Listenable.merge([
         coordinator,
+        updates,
         ?localModelManager,
         ?postPreference,
         ?postRecordingAiPreference,
@@ -175,12 +182,23 @@ class ProductSettingsPage extends StatelessWidget {
       ],
     ),
     SettingsGroup.gap,
-    SettingsNavigationRow(
-      key: const Key('settings-about'),
-      icon: Icons.info_outline_rounded,
-      title: l10n.about,
-      value: _versionLabel(),
-      onTap: () => _openAbout(context),
+    SettingsGroup(
+      indent: SettingsGroup.labelInset,
+      children: [
+        SettingsNavigationRow(
+          key: const Key('settings-help'),
+          icon: Icons.help_outline_rounded,
+          title: l10n.helpCenter,
+          onTap: () => _openHelp(context),
+        ),
+        SettingsNavigationRow(
+          key: const Key('settings-about'),
+          icon: Icons.info_outline_rounded,
+          title: l10n.aboutProduct,
+          value: updates.showBadge ? l10n.updatesReady : _versionLabel(),
+          onTap: () => _openAbout(context),
+        ),
+      ],
     ),
     if (!kReleaseMode && openDiagnostics != null) ...[
       const SizedBox(height: ProductMetrics.groupGap),
@@ -231,64 +249,41 @@ class ProductSettingsPage extends StatelessWidget {
     }
   }
 
-  Future<void> _openAbout(
-    BuildContext context,
-  ) => Navigator.of(context).push<void>(
-    MaterialPageRoute(
-      builder: (context) => Scaffold(
-        key: const Key('settings-about-page'),
-        appBar: settingsAppBar(context, context.strings.about),
-        body: SettingsBody(
-          child: ListView(
-            padding: const EdgeInsets.symmetric(
-              horizontal: ProductMetrics.gutter,
-              vertical: ProductMetrics.itemGap,
-            ),
-            children: [
-              const SizedBox(height: ProductMetrics.groupGap),
-              Icon(
-                Icons.graphic_eq_rounded,
-                size: 48,
-                color: context.productColors.primary,
+  Future<void> _openAbout(BuildContext context) =>
+      Navigator.of(context).push<void>(
+        MaterialPageRoute(
+          builder: (_) => AboutPage(updates: updates, version: _versionLabel()),
+        ),
+      );
+
+  Future<void> _openHelp(BuildContext context) =>
+      Navigator.of(context).push<void>(
+        MaterialPageRoute(
+          builder: (_) => HelpCenterPage(
+            actions: {
+              'privacy': (l10n.privacyPermissions, onOpenPrivacy),
+              'models': (
+                l10n.deviceSpeechModels,
+                () => _openLocalModels(context),
               ),
-              const SizedBox(height: ProductMetrics.inlineGap),
-              Text(
-                'MomentAI',
-                textAlign: TextAlign.center,
-                style: Theme.of(context).textTheme.titleLarge,
-              ),
-              const SizedBox(height: ProductMetrics.groupGap),
-              SettingsGroup(
-                indent: SettingsGroup.labelInset,
-                children: [
-                  ListenableBuilder(
-                    listenable: coordinator,
-                    builder: (context, _) => SettingsNavigationRow(
-                      key: const Key('about-version'),
-                      icon: Icons.info_outline_rounded,
-                      title: l10n.version,
-                      value: _versionLabel(),
+              'storage': (l10n.storageManagement, onOpenStorage),
+              'about': (l10n.aboutProduct, () => _openAbout(context)),
+              if (aiServices case final services?)
+                'services': (
+                  l10n.svcManagement,
+                  () => Navigator.of(context).push<void>(
+                    MaterialPageRoute(
+                      builder: (_) => AiSettingsPage(
+                        services: services,
+                        bailian: coordinator.bailian?.settings,
+                      ),
                     ),
                   ),
-                  SettingsNavigationRow(
-                    key: const Key('open-licenses'),
-                    icon: Icons.description_outlined,
-                    title: MaterialLocalizations.of(context).licensesPageTitle,
-                    onTap: () => showLicensePage(
-                      context: context,
-                      applicationName: 'MomentAI',
-                      applicationLegalese:
-                          'Copyright 2026 MomentAI contributors.\nLogo © 2026 hohu.org.',
-                    ),
-                  ),
-                ],
-              ),
-            ],
+                ),
+            },
           ),
         ),
-      ),
-    ),
-  );
+      );
 
   String? _storageSummary() {
     if (coordinator.storageError != null) return l10n.couldNotRead;

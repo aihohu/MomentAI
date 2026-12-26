@@ -80,6 +80,9 @@ android {
             enableSplit = false
         }
     }
+    if (providers.gradleProperty("momentaiDirectDistribution").orNull == "true") {
+        sourceSets.getByName("release").manifest.srcFile("src/direct/AndroidManifest.xml")
+    }
     sourceSets.getByName("androidTest").assets.srcDirs("../../test/fixtures/m2", "../../test/fixtures/audio_import")
 }
 

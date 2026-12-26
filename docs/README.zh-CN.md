@@ -2,7 +2,7 @@
 
 [English](README.md) · [文档目录](README.zh-CN.md)
 
-指南对应当前选中的源码修订。[应用版本](../pubspec.yaml)为 `0.2.1+1`，[Android 构建号为 14](../android/gradle.properties)，iOS 构建号为 1。
+指南对应当前选中的源码修订。[应用版本](../pubspec.yaml)为 `0.2.2+1`，[Android 构建号为 15](../android/gradle.properties)，iOS 构建号为 1。
 发行包的兼容性和设备验证范围见该版本的发行说明。仓库没有文档站构建，README 的官网链接不代表自动生成站点。
 
 | 读者 | 阅读顺序 |
