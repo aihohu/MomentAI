@@ -416,6 +416,20 @@ void main() {
         final firstUsage = receipts[first.id]!,
             secondUsage = receipts[second.id]!,
             thirdUsage = receipts[third.id]!;
+        expect(firstUsage.failure?.reason, SpeechFailureReason.socketClosed);
+        expect(firstUsage.failure?.stage, SpeechStage.streaming);
+        expect(firstUsage.failure?.at.isUtc, isTrue);
+        expect(secondUsage.failure, isNull);
+        expect(thirdUsage.failure, isNull);
+        // Only the second task was retried. The third follows a user pause.
+        expect(
+          [
+            firstUsage.retryIndex,
+            secondUsage.retryIndex,
+            thirdUsage.retryIndex,
+          ],
+          [null, 1, null],
+        );
         expect(
           [
             firstUsage.sentSamples,
@@ -454,7 +468,12 @@ void main() {
             'sentSamples',
             'reportedSeconds',
             'status',
+            'failure',
           ]),
+        );
+        expect(
+          (raw['failure'] as Map).keys,
+          unorderedEquals(['reason', 'stage', 'at']),
         );
         expect(tasks.map((task) => task.frames.map((f) => f.first).toList()), [
           [1, 2],
@@ -477,9 +496,11 @@ void main() {
           'synthetic',
         );
       var attempts = 0;
+      final usage = <SpeechUsage>[];
       final live = BailianRecording(
         store,
         settings,
+        saveUsage: (_, attempt) async => usage.add(attempt),
         pcmEvents: pcm.stream,
         retryDelay: Duration.zero,
         connect: (_) async {
@@ -496,6 +517,9 @@ void main() {
       });
       await live.observe(snapshot('completed', 1600));
       expect(attempts, 1);
+      expect(usage.last.failure?.stage, SpeechStage.connecting);
+      expect(usage.last.failure?.code, SpeechFailureCode.http401);
+      expect(usage.last.retryIndex, isNull);
       expect(store.gaps, [(0, 1600)]);
       expect(store.segments, isEmpty);
       live.dispose();
@@ -614,6 +638,8 @@ void main() {
       }).toList();
       expect(readable.single.id, entry.id);
       expect(readable.single.reportedSeconds, 0);
+      expect(readable.single.failure, isNull);
+      expect(readable.single.retryIndex, isNull);
       expect(errors, 1);
       await record.delete(recursive: true);
       await expectLater(

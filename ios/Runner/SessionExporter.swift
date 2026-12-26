@@ -68,11 +68,11 @@ private struct ExportTextProjection {
 // The v1 canonical segments correspond one-to-one with live transcripts.
 // File transcription has its own windows; keep those anchors separate.
 enum PortablePostTranscription {
-  static func windows(_ raw: Any, samples: Int64) throws -> [[String: Any]] {
+  static func windows(_ raw: Any, samples: Int64, from: Int64 = 0) throws -> [[String: Any]] {
     let invalid = SessionExportError.invalidArchive(
       NativeStrings.text("native_invalid_source_fingerprint_or_segment_mapping_170"))
     guard let rows = raw as? [[String: Any]], rows.count <= 100_000 else { throw invalid }
-    var previousEnd: Int64 = 0
+    var previousEnd = from
     return try rows.map { row in
       func sample(_ key: String) throws -> Int64 {
         guard let value = row[key] as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID(),
@@ -89,6 +89,119 @@ enum PortablePostTranscription {
       previousEnd = end
       return ["startSample": start, "endSample": end, "text": text]
     }
+  }
+}
+
+// Only for reading and Markdown. v1 stores gap events separately from transcript
+// rows so their sample anchors and the original transcript fingerprint survive.
+enum PortableGapText {
+  typealias Row = [String: Any]
+  private static let gap = "bailian_transcription_gap"
+  private static let repair = "bailian_transcription_gap_filled"
+  private static let patch = "gapTranscript"
+
+  private static func range(_ row: Row) -> Range<Int64>? {
+    guard let payload = row["payload"] as? Row,
+      let start = payload["fromSample"] as? Int64, let end = payload["toSample"] as? Int64,
+      row["sampleOffset"] as? Int64 == start, start >= 0, end > start
+    else { return nil }
+    return start..<end
+  }
+
+  static func readingRows(_ timeline: [Row], local: [Row] = []) -> [Row] {
+    guard !local.isEmpty || timeline.contains(where: { $0["type"] as? String == repair }) else {
+      return timeline
+    }
+    let gaps = Set(timeline.filter { $0["type"] as? String == gap }.compactMap(range))
+    var fills: [Range<Int64>: [Row]] = [:]
+    for row in timeline where row["type"] as? String == repair {
+      guard let key = range(row), gaps.contains(key), fills[key] == nil,
+        let data = row["payload"] as? Row,
+        let model = data["modelId"] as? String,
+        !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+        let raw = data["segments"],
+        let segments = try? PortablePostTranscription.windows(
+          raw, samples: key.upperBound),
+        let start = segments.first?["startSample"] as? Int64, start >= key.lowerBound
+      else { continue }
+      fills[key] = segments.map { segment in
+        [
+          "kind": "transcript", "type": patch, "sampleOffset": segment["startSample"]!,
+          "displayText": (segment["text"] as? String ?? "").trimmingCharacters(
+            in: .whitespacesAndNewlines),
+        ]
+      }
+    }
+    let kept = timeline.filter { row in
+      if row["type"] as? String == repair { return false }
+      if row["type"] as? String == gap, let key = range(row) { return fills[key] == nil }
+      return true
+    }
+    let tail: [Row] = local.map {
+      ["kind": "transcript", "sampleOffset": $0["startSample"]!, "displayText": $0["text"]!]
+    }
+    return (kept + tail + fills.values.flatMap { $0 }).sorted {
+      ($0["sampleOffset"] as? Int64 ?? 0) < ($1["sampleOffset"] as? Int64 ?? 0)
+    }
+  }
+
+  // Match continuousTextWithGapFills. A saved continuous transcript can
+  // already contain a supplement or have rewritten surrounding words.
+  static func fullText(_ reading: [Row], original: String = "") -> String {
+    let rows = reading.filter { $0["kind"] as? String == "transcript" }
+    if !original.isEmpty, !rows.contains(where: { $0["type"] as? String == patch }) {
+      return original
+    }
+    let all = rows.compactMap { $0["displayText"] as? String }.joined(separator: "\n\n")
+    if original.isEmpty || original == all { return all }
+    let base = rows.filter { $0["type"] as? String != patch }
+      .compactMap { $0["displayText"] as? String }.joined(separator: "\n\n")
+    if original == base { return all }
+    var out = ""
+    var pending: [String] = []
+    var start = original.startIndex
+    var cursor = start
+    func insertBefore(_ index: String.Index) {
+      if pending.isEmpty { return }
+      var after = cursor
+      let missing = pending.filter { text in
+        guard let match = original.range(of: text, options: .literal, range: after..<index)
+        else { return true }
+        after = match.upperBound
+        return false
+      }
+      pending.removeAll()
+      if missing.isEmpty { return }
+      out += original[start..<index]
+      if !out.isEmpty, !out.hasSuffix("\n\n") { out += "\n\n" }
+      out += missing.joined(separator: "\n\n")
+      if index < original.endIndex { out += "\n\n" }
+      start = index
+    }
+    for row in rows {
+      guard
+        let text = (row["displayText"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+        !text.isEmpty
+      else { continue }
+      if row["type"] as? String == patch {
+        pending.append(text)
+        continue
+      }
+      guard
+        let match = original.range(of: text, options: .literal, range: cursor..<original.endIndex)
+      else { continue }
+      if !pending.isEmpty,
+        original.range(
+          of: text, options: .literal,
+          range: original.index(after: match.lowerBound)..<original.endIndex) != nil
+      {
+        continue
+      }
+      insertBefore(match.lowerBound)
+      cursor = match.upperBound
+    }
+    insertBefore(original.endIndex)
+    return out + original[start...]
   }
 }
 
@@ -767,10 +880,6 @@ final class SessionExporter {
     let segments = canonicalTextSegments(enrichedTimeline)
     let persistedFullText = (payload["fullText"] as? String ?? "")
       .trimmingCharacters(in: .whitespacesAndNewlines)
-    let fullText =
-      persistedFullText.isEmpty
-      ? segments.compactMap { $0["text"] as? String }.joined(separator: "\n\n")
-      : persistedFullText
     var canonicalText: [String: Any] = [
       "schemaVersion": Self.canonicalTextSchemaVersion,
       "format": "org.hohu.momentai.canonical-text",
@@ -782,16 +891,34 @@ final class SessionExporter {
       "sourceAudioSamples": sourceAudioSamples,
       "sampleRate": sampleRate,
       "createdAt": payload["createdAt"] as? String ?? "",
-      "fullText": fullText,
       "segmentCount": segments.count,
       "refinedSegmentCount": refinedTextByID.count,
       "fallbackSegmentCount": fallbackCount,
       "segments": segments,
     ]
-    if sources.isEmpty, let raw = payload["segments"] {
+    if let raw = payload["localFromSample"] {
+      guard let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+        let start = raw as? Int64, start >= 0, start < sourceAudioSamples
+      else {
+        throw SessionExportError.invalidArchive(
+          NativeStrings.text("native_invalid_source_fingerprint_or_segment_mapping_170"))
+      }
+      // Preserve v1's fallback rows for the original cloud prefix. The local
+      // tail needs independent anchors only when no live row covers it.
+      canonicalText["localFromSample"] = start
+      if !sources.contains(where: { $0.startSample >= start }) {
+        let windows = try PortablePostTranscription.windows(
+          payload["segments"] ?? [], samples: sourceAudioSamples, from: start)
+        if !windows.isEmpty { canonicalText["localTranscriptionSegments"] = windows }
+      }
+    } else if sources.isEmpty, let raw = payload["segments"] {
       let windows = try PortablePostTranscription.windows(raw, samples: sourceAudioSamples)
       if !windows.isEmpty { canonicalText["postTranscriptionSegments"] = windows }
     }
+    let reading = PortableGapText.readingRows(
+      enrichedTimeline,
+      local: canonicalText["localTranscriptionSegments"] as? [[String: Any]] ?? [])
+    canonicalText["fullText"] = PortableGapText.fullText(reading, original: persistedFullText)
     return ExportTextProjection(
       timeline: enrichedTimeline,
       canonicalText: canonicalText,
@@ -820,7 +947,7 @@ final class SessionExporter {
       return item
     }
     let segments = canonicalTextSegments(enrichedTimeline)
-    let fullText = segments.compactMap { $0["text"] as? String }.joined(separator: "\n\n")
+    let fullText = PortableGapText.fullText(PortableGapText.readingRows(enrichedTimeline))
     let canonicalText: [String: Any] = [
       "schemaVersion": Self.canonicalTextSchemaVersion,
       "format": "org.hohu.momentai.canonical-text",
@@ -952,6 +1079,9 @@ final class SessionExporter {
       NativeStrings.text("export_timeline"),
       "",
     ]
+    var reading = PortableGapText.readingRows(
+      timeline,
+      local: canonicalText["localTranscriptionSegments"] as? [[String: Any]] ?? [])
     if let speakerText {
       lines += [SpeakerTextContract.notice, ""]
       // Full continuous text is kept when its composition differs from segments.
@@ -961,17 +1091,20 @@ final class SessionExporter {
       {
         lines += [canonicalText["fullText"] as? String ?? "", ""]
       }
-    } else if !timeline.contains(where: {
-      $0["kind"] as? String == "transcript" && !(($0["displayText"] as? String) ?? "").isEmpty
-    }), let fullText = canonicalText["fullText"] as? String, !fullText.isEmpty {
-      // Imported audio can have a complete post-transcription but no live rows.
+    } else if !timeline.contains(where: { $0["kind"] as? String == "transcript" }),
+      let fullText = canonicalText["fullText"] as? String, !fullText.isEmpty,
+      PortableGapText.fullText(reading) != fullText
+    {
+      // A file can contain a complete continuous transcript but only a gap
+      // supplement in the timeline. Show the complete text exactly once.
       lines += [fullText, ""]
+      reading.removeAll { $0["kind"] as? String == "transcript" }
     }
     let speakerRows = Dictionary(
       uniqueKeysWithValues: ((speakerText?["segments"] as? [[String: Any]]) ?? []).map {
         ($0["segmentId"] as! String, $0)
       })
-    for item in timeline {
+    for item in reading {
       let sample = (item["sampleOffset"] as? NSNumber)?.int64Value ?? 0
       let atMs =
         (item["atMs"] as? NSNumber)?.int64Value

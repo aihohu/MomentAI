@@ -114,6 +114,7 @@ class FullTextRefinementRequest {
     required this.timeline,
     this.forceRebuild = false,
     this.run,
+    this.localFromSample,
   });
 
   final String sessionId;
@@ -122,6 +123,40 @@ class FullTextRefinementRequest {
   final List<TimelineItem> timeline;
   final bool forceRebuild;
   final PostTranscriptionRun? run;
+
+  /// Only automatic refinement after switching from cloud to local ASR.
+  /// Explicit retranscription and gap repair have their own ranges.
+  final int? localFromSample;
+
+  int? get automaticLocalStart {
+    final boundary = localFromSample;
+    if (run != null || boundary == null) return null;
+    if (boundary < 0) {
+      throw PostTranscriptionError(PostTranscriptionIssue.incompleteAudio);
+    }
+    // A late cloud final can extend beyond the switch notification. Its
+    // entire interval is protected, including its original id and wording.
+    var start = boundary;
+    for (final item in timeline) {
+      if (item.isBailianFinal && item.endSample > start) start = item.endSample;
+    }
+    return start;
+  }
+
+  List<FullTextRefinementRange> rangesFor(int sourceAudioSamples) {
+    final gap = run?.gap;
+    if (gap != null) return _gapRanges(this, gap, sourceAudioSamples);
+    if (run != null) return _fixedRanges(0, sourceAudioSamples);
+    final start = automaticLocalStart;
+    if (start != null && start >= sourceAudioSamples) {
+      throw PostTranscriptionError(PostTranscriptionIssue.incompleteAudio);
+    }
+    return planFullTextRefinementRanges(
+      timeline: timeline,
+      sourceAudioSamples: sourceAudioSamples,
+      localFromSample: start,
+    );
+  }
 }
 
 abstract interface class FullTextRefinementService {
@@ -212,8 +247,11 @@ class SenseVoiceFullTextRefinementService implements FullTextRefinementService {
             shouldRewrite = true;
           }
         }
-        if (schemaVersion < refinedFullTextSchemaVersion ||
-            document.canonicalTokens.isEmpty) {
+        // Mixed documents keep the cloud prefix in fullText, not in the
+        // local decoder's segments. Rebuilding from those would lose it.
+        if (document.localFromSample == null &&
+            (schemaVersion < refinedFullTextSchemaVersion ||
+                document.canonicalTokens.isEmpty)) {
           final recomposed = composeRefinedFullText(document.segments);
           if (recomposed.isNotEmpty && recomposed != document.fullText) {
             document = _copyWithFullText(document, recomposed);
@@ -287,14 +325,15 @@ class SenseVoiceFullTextRefinementService implements FullTextRefinementService {
     final timelineSources = refinementTimelineSources(request.timeline);
     final timelineFingerprint = sourceTimelineFingerprint(timelineSources);
     final gap = run?.gap;
-    final missing = gap == null
-        ? null
-        : _gapRanges(request, gap, sourceAudioSamples);
+    final localFrom = request.automaticLocalStart;
+    final ranges = request.rangesFor(sourceAudioSamples);
     final existingDocument = gap == null
         ? (await _readPersistedSnapshot(request.directory)).document
         : null;
     if (!request.forceRebuild &&
         existingDocument != null &&
+        existingDocument.localFromSample == localFrom &&
+        existingDocument.sessionId == request.sessionId &&
         existingDocument.modelId == senseVoiceFullTextModelId &&
         existingDocument.requestedLanguage == (run?.language.name ?? 'auto') &&
         existingDocument.sourceAudioSamples == sourceAudioSamples &&
@@ -319,22 +358,13 @@ class SenseVoiceFullTextRefinementService implements FullTextRefinementService {
             modelPath: runtimeFiles.modelPath,
             tokensPath: runtimeFiles.tokensPath,
           );
-    // Explicit transcription covers the whole recording, including stretches
-    // without live captions. Automatic cleanup retains the v1 range policy.
-    final ranges =
-        missing ??
-        (run != null
-            ? _fixedRanges(0, sourceAudioSamples)
-            : planFullTextRefinementRanges(
-                timeline: request.timeline,
-                sourceAudioSamples: sourceAudioSamples,
-              ));
     final message = <String, Object?>{
       'sessionId': request.sessionId,
       'directory': request.directory,
       'language': run?.language.name ?? 'auto',
       'wholeRecording': run != null,
       'gapOnly': gap != null,
+      'localFromSample': ?localFrom,
       'modelPath': modelFiles.modelPath,
       'tokensPath': modelFiles.tokensPath,
       'modelId': modelFiles.modelId,
@@ -454,20 +484,25 @@ class FullTextRefinementRange {
 List<FullTextRefinementRange> planFullTextRefinementRanges({
   required Iterable<TimelineItem> timeline,
   required int sourceAudioSamples,
+  int? localFromSample,
 }) {
   if (sourceAudioSamples <= 0) return const [];
+  final start = localFromSample ?? 0;
+  if (start < 0 || start >= sourceAudioSamples) return const [];
   final transcriptRanges =
       timeline
           .where(
             (item) =>
                 item.isTranscript &&
+                (localFromSample == null ||
+                    (!item.isBailianFinal && item.sampleOffset >= start)) &&
                 item.endSample > item.sampleOffset &&
                 item.sampleOffset < sourceAudioSamples,
           )
           .map(
             (item) => FullTextRefinementRange(
               startSample: (item.sampleOffset - _edgePaddingSamples)
-                  .clamp(0, sourceAudioSamples)
+                  .clamp(start, sourceAudioSamples)
                   .toInt(),
               endSample: (item.endSample + _edgePaddingSamples)
                   .clamp(0, sourceAudioSamples)
@@ -478,7 +513,7 @@ List<FullTextRefinementRange> planFullTextRefinementRanges({
         ..sort((left, right) => left.startSample.compareTo(right.startSample));
 
   if (transcriptRanges.isEmpty) {
-    return _fixedRanges(0, sourceAudioSamples);
+    return _fixedRanges(start, sourceAudioSamples);
   }
 
   final merged = <FullTextRefinementRange>[];
@@ -621,6 +656,7 @@ List<RefinedTimelineSegment> projectRefinedTimeline({
   required Iterable<RefinedFullTextToken> canonicalTokens,
   required Iterable<RefinementTimelineSource> sources,
   int edgeToleranceSamples = _edgePaddingSamples,
+  int? localFromSample,
 }) {
   final orderedSources = sources.toList(growable: false);
   orderedSources.sort((left, right) {
@@ -631,8 +667,14 @@ List<RefinedTimelineSegment> projectRefinedTimeline({
   final buckets = <String, List<RefinedFullTextToken>>{
     for (final source in orderedSources) source.segmentId: [],
   };
+  // Do not assign a token near the boundary (especially punctuation) to
+  // the last cloud sentence via the usual edge tolerance.
+  final targets = localFromSample == null
+      ? orderedSources
+      : orderedSources.where((s) => s.startSample >= localFromSample).toList();
   for (final token in canonicalTokens) {
-    final source = _sourceForToken(token, orderedSources, edgeToleranceSamples);
+    if (localFromSample != null && token.atSample < localFromSample) continue;
+    final source = _sourceForToken(token, targets, edgeToleranceSamples);
     if (source != null) buckets[source.segmentId]!.add(token);
   }
 
@@ -722,6 +764,51 @@ String composeProjectedRefinedFullText({
     buffer.write(text);
   }
   return _normalizeRefinedTextSpacing(_cleanRecognizedText(buffer.toString()));
+}
+
+/// Keep settled cloud sentences verbatim, including repeated short phrases.
+/// Gap fills are separate events, added once by the canonical text reader.
+String composeMixedFullText({
+  required int localFromSample,
+  required List<RefinedTimelineSegment> projection,
+  required List<RefinedFullTextSegment> segments,
+}) {
+  final hasLocalCaptions = projection.any(
+    (s) => s.startSample >= localFromSample,
+  );
+  return [
+    for (final source in projection) source.refinedText,
+    if (!hasLocalCaptions)
+      for (final segment in segments)
+        if (segment.startSample >= localFromSample) segment.text,
+  ].join('\n\n');
+}
+
+final _speechSymbol = RegExp(r'[\p{L}\p{N}]', unicode: true);
+final _modelTag = RegExp(r'<\|[^|]*\|>');
+
+bool hasRecognizedSpeech(String text) =>
+    _speechSymbol.hasMatch(text.replaceAll(_modelTag, ''));
+
+/// A fill event applies to its entire missing interval. Do not mark an
+/// unrelated empty range as filled because another range had words.
+String composeGapText({
+  required List<FullTextRefinementRange> ranges,
+  required List<RefinedFullTextSegment> segments,
+}) {
+  if (ranges.isEmpty || ranges.length != segments.length) {
+    throw PostTranscriptionError(PostTranscriptionIssue.noGapSpeech);
+  }
+  for (final (index, part) in segments.indexed) {
+    if (!hasRecognizedSpeech(part.text)) {
+      throw PostTranscriptionError(PostTranscriptionIssue.noGapSpeech);
+    }
+    if (part.startSample != ranges[index].startSample ||
+        part.endSample != ranges[index].endSample) {
+      throw PostTranscriptionError(PostTranscriptionIssue.gapChanged);
+    }
+  }
+  return segments.map((part) => part.text).join('\n\n');
 }
 
 RefinementTimelineSource? _sourceForToken(
@@ -912,6 +999,8 @@ Future<Map<String, dynamic>> _runSenseVoiceWorker(
       )
       .toList(growable: false);
   final sampleRate = message['sampleRate']! as int;
+  final localFrom = message['localFromSample'] as int?;
+  final gapOnly = message['gapOnly'] == true;
   final segments = <RefinedFullTextSegment>[];
   final tokenCandidates = <RefinedFullTextToken>[];
   var decodeMs = 0;
@@ -934,7 +1023,11 @@ Future<Map<String, dynamic>> _runSenseVoiceWorker(
         decodeWatch.stop();
         decodeMs += decodeWatch.elapsedMilliseconds;
         final result = recognizer.getResult(stream);
-        final text = _cleanRecognizedText(result.text);
+        // A range with punctuation or model markers alone cannot be
+        // committed as a successful repair, even after text normalization.
+        final text = gapOnly && !hasRecognizedSpeech(result.text)
+            ? ''
+            : _cleanRecognizedText(result.text);
         if (_hasUsableTokenTimestamps(
           tokens: result.tokens,
           timestamps: result.timestamps,
@@ -999,31 +1092,35 @@ Future<Map<String, dynamic>> _runSenseVoiceWorker(
     canonicalTokens: canonicalTokens,
     sources: timelineSources,
     edgeToleranceSamples: _edgePaddingSamples,
+    localFromSample: localFrom,
   );
-  final canonicalFullText = composeCanonicalRefinedFullText(
-    canonicalTokens: canonicalTokens,
-    windows: publicRanges,
-  );
-  final projectedFullText = composeProjectedRefinedFullText(
-    projection: timelineProjection,
-    canonicalTokens: canonicalTokens,
-    sources: timelineSources,
-  );
-  final fullText = message['wholeRecording'] == true
-      ? (canonicalFullText.isNotEmpty
-            ? canonicalFullText
-            : composeRefinedFullText(segments))
-      : projectedFullText.isNotEmpty
-      ? projectedFullText
-      : canonicalFullText.isNotEmpty
-      ? canonicalFullText
-      : composeRefinedFullText(segments);
-  if (fullText.trim().isEmpty) {
-    throw PostTranscriptionError(
-      message['gapOnly'] == true
-          ? PostTranscriptionIssue.noGapSpeech
-          : PostTranscriptionIssue.noSpeech,
+  String fullText;
+  if (gapOnly) {
+    fullText = composeGapText(ranges: publicRanges, segments: segments);
+  } else if (localFrom != null) {
+    fullText = composeMixedFullText(
+      localFromSample: localFrom,
+      projection: timelineProjection,
+      segments: segments,
     );
+  } else {
+    fullText = message['wholeRecording'] == true
+        ? ''
+        : composeProjectedRefinedFullText(
+            projection: timelineProjection,
+            canonicalTokens: canonicalTokens,
+            sources: timelineSources,
+          );
+    if (fullText.isEmpty) {
+      fullText = composeCanonicalRefinedFullText(
+        canonicalTokens: canonicalTokens,
+        windows: publicRanges,
+      );
+    }
+    if (fullText.isEmpty) fullText = composeRefinedFullText(segments);
+  }
+  if (fullText.trim().isEmpty) {
+    throw PostTranscriptionError(PostTranscriptionIssue.noSpeech);
   }
   final decodedSamples = ranges.fold<int>(
     0,
@@ -1038,6 +1135,7 @@ Future<Map<String, dynamic>> _runSenseVoiceWorker(
     'requestedLanguage': message['language'],
     'fullText': fullText,
     'sourceAudioSamples': sourceAudioSamples,
+    'localFromSample': ?localFrom,
     'sampleRate': sampleRate,
     'createdAt': DateTime.now().toUtc().toIso8601String(),
     'initializationMs': initializationWatch.elapsedMilliseconds,
@@ -1086,6 +1184,7 @@ RefinedFullTextDocument _copyWithFullText(
   requestedLanguage: source.requestedLanguage,
   fullText: fullText,
   sourceAudioSamples: source.sourceAudioSamples,
+  localFromSample: source.localFromSample,
   sampleRate: source.sampleRate,
   createdAt: source.createdAt,
   segments: source.segments,
@@ -1349,6 +1448,10 @@ Float32List _readPcmRange(List<_WorkerChunk> chunks, _WorkerRange range) {
         ? chunk.endSample
         : range.endSample;
     if (overlapEnd <= overlapStart) continue;
+    if (overlapStart != range.startSample + writeOffset ||
+        chunk.fileStartSample > overlapStart) {
+      throw PostTranscriptionError(PostTranscriptionIssue.incompleteAudio);
+    }
     final sampleCount = overlapEnd - overlapStart;
     final fileSampleOffset = overlapStart - chunk.fileStartSample;
     final file = File(chunk.path).openSync();

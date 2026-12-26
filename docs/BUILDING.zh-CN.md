@@ -84,6 +84,14 @@ flutter build apk --release --target-platform android-arm64 --no-pub
 Release 标识为 `org.hohu.momentai`，输出为 `build/app/outputs/flutter-apk/app-release.apk`。
 不完整签名配置会被拒绝。不同密钥无法覆盖正式安装；保留记录，不通过卸载绕过签名冲突。
 
+### Android 分发渠道
+
+官方直装版的 release 构建默认启用 `momentaiDirectDistribution=true`。
+只有该配置合并 `src/direct/AndroidManifest.xml`，声明安装 APK 所需权限。
+不提供应用内安装的构建请设置 Gradle 项目属性 `momentaiDirectDistribution=false`。
+核对最终合并清单中的 `REQUEST_INSTALL_PACKAGES` 和版本号。调试版不申请此权限。
+测试覆盖安装时使用同一签名和递增的 Android 构建号。
+
 ## iOS
 
 CI 使用 GitHub 的 `xcode-27` Arm64 预览镜像，通过 `DEVELOPER_DIR` 显式选择

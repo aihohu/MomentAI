@@ -3,7 +3,7 @@
 [简体中文](README.zh-CN.md) · [Documentation](README.md)
 
 These guides describe the selected source revision. The [app version](../pubspec.yaml)
-is `0.2.1+1` with [Android build 14](../android/gradle.properties) and iOS build 1.
+is `0.2.2+1` with [Android build 15](../android/gradle.properties) and iOS build 1.
 See the release notes for compatibility and device coverage. This repository
 has no documentation-site build; the website link in README is not a generated copy.
 

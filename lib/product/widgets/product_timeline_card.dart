@@ -23,6 +23,7 @@ class ProductTimelineRow extends StatelessWidget {
     this.onPlay,
     this.onOpenImage,
     this.gapControls,
+    this.repairingGap = false,
     String? inactivePlaybackLabel = '',
     this.showImagePlaybackAction = true,
     this.displayText,
@@ -42,6 +43,7 @@ class ProductTimelineRow extends StatelessWidget {
   final VoidCallback? onPlay;
   final VoidCallback? onOpenImage;
   final Widget? gapControls;
+  final bool repairingGap;
   final String? _inactivePlaybackLabel;
   String? get inactivePlaybackLabel => _inactivePlaybackLabel == ''
       ? l10n.playbackUnavailable
@@ -61,7 +63,13 @@ class ProductTimelineRow extends StatelessWidget {
     final playable =
         committedAnchor &&
         (item.isTranscript || item.isThought || item.isBookmark);
-    final (icon, label, color) = _visuals(context, item);
+    final (icon, label, color) = repairingGap
+        ? (
+            Icons.subtitles_outlined,
+            l10n.gapTranscribing,
+            context.productColors.primary,
+          )
+        : _visuals(context, item);
     final time = formatDuration(item.atMs);
     return IntrinsicHeight(
       child: Row(
@@ -283,7 +291,13 @@ class ProductTimelineRow extends StatelessWidget {
                           ] else ...[
                             const SizedBox(height: 6),
                             Text(
-                              _systemEventLabel(item),
+                              repairingGap
+                                  ? transcriptionGapLabel(
+                                      item.sampleOffset,
+                                      _number(item.payload['toSample']),
+                                      rangeOnly: true,
+                                    )
+                                  : _systemEventLabel(item),
                               style: TextStyle(
                                 color: context.productColors.onSurfaceVariant,
                               ),

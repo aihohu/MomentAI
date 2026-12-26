@@ -1,5 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:momentai/core/asr/full_text_refinement_service.dart';
+import 'package:momentai/core/asr/gap_repair.dart';
 import 'package:momentai/domain/timeline/timeline_item.dart';
 import 'package:momentai/domain/timeline/transcription_gap.dart';
 import 'package:momentai/domain/transcript/refined_full_text.dart';
@@ -34,6 +35,36 @@ TimelineItem finalRow(int start, int end, String text) => TimelineItem.fromMap({
 });
 
 void main() {
+  test('only pending short gaps in the cloud interval are eligible', () {
+    const second = 16000;
+    final short = marker(0, second);
+    final thirty = marker(second, 31 * second);
+    final longer = marker(31 * second, 61 * second + 1);
+    expect(automaticGapRepairs([thirty, short, short, longer]), [
+      (start: 0, end: second),
+      (start: second, end: 31 * second),
+    ]);
+    expect(automaticGapRepairs([short, thirty], cloudEnd: second), [
+      (start: 0, end: second),
+    ]);
+    expect(
+      automaticGapRepairs([
+        short,
+        marker(0, second, result: [part(0, second, '已补')]),
+      ]),
+      isEmpty,
+    );
+    final limit = [
+      for (var i = 0; i < 4; i++)
+        marker(i * 30 * second, (i + 1) * 30 * second),
+    ];
+    expect(automaticGapRepairs(limit), hasLength(4));
+    expect(
+      automaticGapRepairs([...limit, marker(120 * second, 120 * second + 1)]),
+      isEmpty,
+    );
+  });
+
   test('only known final cloud sentences without gaps stand on their own', () {
     TimelineItem sentence({String? source, bool? isFinal}) =>
         TimelineItem.fromMap({
@@ -44,8 +75,27 @@ void main() {
         });
     final cloud = sentence(source: 'bailian', isFinal: true);
     expect(hasCompleteCloudTranscript([cloud]), isTrue);
+    expect(
+      hasCompleteCloudTranscript([
+        cloud,
+        marker(100, 200),
+        marker(100, 200, result: [part(100, 200, '补齐')]),
+      ]),
+      isTrue,
+    );
+    expect(
+      hasCompleteCloudTranscript([
+        marker(0, 16000),
+        marker(0, 16000, result: [part(0, 16000, '唯一一句')]),
+      ]),
+      isTrue,
+    );
     for (final items in <List<TimelineItem>>[
       [],
+      [marker(0, 16000)],
+      [
+        marker(0, 16000, result: [part(0, 16000, '孤立结果')]),
+      ],
       [cloud, sentence(source: 'bailian', isFinal: false)],
       [cloud, sentence(source: 'sherpa_onnx', isFinal: true)],
       [cloud, sentence()],

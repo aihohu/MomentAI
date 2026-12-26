@@ -370,6 +370,7 @@ class _Recording {
   final recentFinals = <int, TimelineItem>{};
   bool running = false, hold = false, rejected = false, saveFailed = false;
   int water = 0, nextSample = 0, failures = 0;
+  int _reconnections = 0;
   int? _gapStart;
   int _gapEnd = 0;
   final _tasks = <BailianTask>{};
@@ -410,7 +411,7 @@ class _Recording {
     _open();
   }
 
-  void _open() {
+  void _open({bool retry = false}) {
     if (!running || current != null) return;
     final target = config;
     if (rejected || target == null) {
@@ -422,6 +423,7 @@ class _Recording {
     );
     late final BailianTask task;
     task = BailianTask(
+      retryIndex: retry ? ++_reconnections : null,
       onUsage: saveUsage == null
           ? null
           : (entry) {
@@ -498,7 +500,10 @@ class _Recording {
             rejected ? BailianStatus.checkSettings : BailianStatus.reconnecting,
           );
           if (!rejected) {
-            _retry = Timer(retryDelay * (1 << min(failures - 1, 4)), _open);
+            _retry = Timer(
+              retryDelay * (1 << min(failures - 1, 4)),
+              () => _open(retry: true),
+            );
           }
         }
       },

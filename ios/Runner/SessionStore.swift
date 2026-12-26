@@ -1077,8 +1077,12 @@ final class SessionStore {
     let state = effectiveProductState(persistedState: persistedState)
     let sampleRate = max((snapshot["sampleRate"] as? NSNumber)?.int64Value ?? 16_000, 1)
     let durationSamples = (snapshot["lastCommittedSample"] as? NSNumber)?.int64Value ?? 0
+    let repairs = try transcriptionGapSummary(limit: durationSamples)
     let transcriptCount = try scalarInt64(
-      "SELECT COUNT(*) FROM transcript_segments WHERE is_final = 1;"
+      """
+      SELECT COUNT(*) FROM transcript_segments WHERE is_final = 1
+        AND end_sample <= (SELECT last_committed_sample FROM session);
+      """
     )
     let imageCount = try scalarInt64(
       "SELECT COUNT(*) FROM capture_events WHERE type = 'image' AND capture_state = 'committed';"
@@ -1109,13 +1113,13 @@ final class SessionStore {
       "durationSamples": durationSamples,
       "durationMs": durationSamples * 1_000 / sampleRate,
       "chunkCount": snapshot["chunkCount"] ?? 0,
-      "transcriptCount": transcriptCount,
+      "transcriptCount": transcriptCount + repairs.segmentCount,
       "imageCount": imageCount,
       "thoughtCount": thoughtCount,
       "bookmarkCount": bookmarkCount,
       "recoveryCount": snapshot["recoveryCount"] ?? 0,
       "hasConfirmedGaps": state == "completed_with_gaps",
-      "hasTranscriptionGaps": try hasPendingTranscriptionGaps(),
+      "hasTranscriptionGaps": repairs.pending,
       "exportAvailable": exportAvailable,
     ]
     // This is local recovery evidence only. Never reinterpret an imported
@@ -1129,40 +1133,49 @@ final class SessionStore {
     return summary
   }
 
-  private func hasPendingTranscriptionGaps() throws -> Bool {
+  private func transcriptionGapSummary(limit: Int64) throws -> (pending: Bool, segmentCount: Int64)
+  {
+    // JSON booleans and fractional values are not sample offsets.
+    func sample(_ value: Any?) -> Int64? {
+      guard let value = value as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID(),
+        !CFNumberIsFloatType(value)
+      else { return nil }
+      return value as? Int64
+    }
     let statement = try prepare(
       """
       SELECT type, sample_offset, payload_json FROM events
-      WHERE type IN ('bailian_transcription_gap', 'bailian_transcription_gap_filled');
+      WHERE type IN ('bailian_transcription_gap', 'bailian_transcription_gap_filled') ORDER BY seq;
       """)
     defer { sqlite3_finalize(statement) }
     var gaps = Set<Range<Int64>>()
-    var filled = Set<Range<Int64>>()
+    var filled: [Range<Int64>: Int64] = [:]
     var result = sqlite3_step(statement)
     while result == SQLITE_ROW {
       let data = Data(columnText(statement, 2).utf8)
       let payload = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
       let offset = sqlite3_column_int64(statement, 1)
-      if let payload, let start = payload["fromSample"] as? Int64,
-        let end = payload["toSample"] as? Int64, start == offset, start >= 0, end > start
+      if let payload, let start = sample(payload["fromSample"]),
+        let end = sample(payload["toSample"]), start == offset, start >= 0, end > start,
+        end <= limit
       {
         if columnText(statement, 0) == "bailian_transcription_gap" {
           gaps.insert(start..<end)
-        } else if let model = payload["modelId"] as? String,
+        } else if filled[start..<end] == nil, let model = payload["modelId"] as? String,
           !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
           let segments = payload["segments"] as? [[String: Any]], !segments.isEmpty
         {
           var cursor = start
           let valid = segments.allSatisfy { segment in
-            guard let first = segment["startSample"] as? Int64,
-              let last = segment["endSample"] as? Int64,
+            guard let first = sample(segment["startSample"]),
+              let last = sample(segment["endSample"]),
               first >= cursor, last > first, last <= end, let text = segment["text"] as? String,
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             else { return false }
             cursor = last
             return true
           }
-          if valid { filled.insert(start..<end) }
+          if valid { filled[start..<end] = Int64(segments.count) }
         }
       }
       result = sqlite3_step(statement)
@@ -1170,7 +1183,9 @@ final class SessionStore {
     guard result == SQLITE_DONE else {
       throw SessionStoreError.sqlite("Cannot read transcription gaps.")
     }
-    return !gaps.isSubset(of: filled)
+    // Retries and imports may repeat events. Only count the first valid repair
+    // for each distinct original range.
+    return (gaps.contains { filled[$0] == nil }, gaps.reduce(0) { $0 + (filled[$1] ?? 0) })
   }
 
   func completeRecovery(_ report: StoredRecoveryReport) throws {

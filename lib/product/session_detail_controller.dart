@@ -159,6 +159,12 @@ class SessionDetailController extends ChangeNotifier {
     }
   }
 
+  /// A poll started before the atomic fill may still contain the old gap.
+  Future<void> refreshAfterRepair() async {
+    await Future.wait([?_timelineRefresh, ?_fullTextRefresh]);
+    if (!_disposed) await refreshContent();
+  }
+
   Future<void> refreshContent() => Future.wait([
     refreshTimeline(),
     refreshFullTextRefinement(),

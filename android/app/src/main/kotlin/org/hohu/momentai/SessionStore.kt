@@ -320,6 +320,7 @@ class SessionStore(val directory: File, schema: String? = null, title: String = 
     fun summary(): Map<String, Any?> = db.rawQuery("SELECT * FROM session", null).use { c ->
         check(c.moveToFirst())
         val state = c.text("status")
+        val repairs = transcriptionGapSummary(c.long("last_committed_sample"))
         mapOf(
             "sessionId" to id, "directory" to directory.path, "title" to c.text("title"),
             "isAudioImport" to File(directory, "audio_import.json").isFile,
@@ -331,25 +332,28 @@ class SessionStore(val directory: File, schema: String? = null, title: String = 
             "chunkCount" to c.long("next_chunk_index"),
             "recoveryCount" to c.long("recovery_count"),
             "hasConfirmedGaps" to (state == "completed_with_gaps"),
-            "hasTranscriptionGaps" to hasPendingTranscriptionGaps(c.long("last_committed_sample")),
+            "hasTranscriptionGaps" to repairs.pending,
             "exportAvailable" to
                 (
                     state in setOf("completed", "completed_with_gaps") &&
                         c.long("last_committed_sample") > 0
                     ),
-            "transcriptCount" to number(
-                "SELECT COUNT(*) FROM transcript_segments WHERE is_final=1 AND end_sample<=(SELECT last_committed_sample FROM session)"
-            ),
+            "transcriptCount" to
+                number(
+                    "SELECT COUNT(*) FROM transcript_segments WHERE is_final=1 AND end_sample<=(SELECT last_committed_sample FROM session)"
+                ) + repairs.segmentCount,
             "imageCount" to captureCount("image"), "thoughtCount" to captureCount("thought"),
             "bookmarkCount" to captureCount("bookmark")
         )
     }
 
-    private fun hasPendingTranscriptionGaps(limit: Long): Boolean {
+    private data class GapSummary(val pending: Boolean, val segmentCount: Long)
+
+    private fun transcriptionGapSummary(limit: Long): GapSummary {
         val gaps = mutableSetOf<Pair<Long, Long>>()
-        val filled = mutableSetOf<Pair<Long, Long>>()
+        val filled = mutableMapOf<Pair<Long, Long>, Long>()
         val sql = """SELECT type,sample_offset,payload_json FROM events
-            WHERE type IN ('bailian_transcription_gap','bailian_transcription_gap_filled')"""
+            WHERE type IN ('bailian_transcription_gap','bailian_transcription_gap_filled') ORDER BY seq"""
         db.rawQuery(sql, null).use { rows ->
             while (rows.moveToNext()) {
                 val data = try {
@@ -364,7 +368,7 @@ class SessionStore(val directory: File, schema: String? = null, title: String = 
                     gaps.add(start to end)
                     continue
                 }
-                if ((data.opt("modelId") as? String).isNullOrBlank()) continue
+                if ((start to end) in filled || (data.opt("modelId") as? String).isNullOrBlank()) continue
                 val segments = data.optJSONArray("segments") ?: continue
                 var cursor = start
                 if (segments.length() > 0 && (0 until segments.length()).all { index ->
@@ -380,11 +384,13 @@ class SessionStore(val directory: File, schema: String? = null, title: String = 
                         true
                     }
                 ) {
-                    filled.add(start to end)
+                    filled[start to end] = segments.length().toLong()
                 }
             }
         }
-        return !filled.containsAll(gaps)
+        // A retry or portable import can repeat a repair. Only the first
+        // valid fill for each original range contributes visible captions.
+        return GapSummary(!filled.keys.containsAll(gaps), gaps.sumOf { filled[it] ?: 0L })
     }
 
     private fun JSONObject.sample(key: String): Long? = when (val value = opt(key)) {

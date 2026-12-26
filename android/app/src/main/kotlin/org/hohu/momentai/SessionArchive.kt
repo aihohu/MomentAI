@@ -818,7 +818,14 @@ internal class SessionArchive(
                         "sampleRate" to 16000, "createdAt" to (canonical["createdAt"] ?: ""),
                         "composerVersion" to 4,
                         "sourceTimelineFingerprint" to canonical["sourceTimelineFingerprint"],
-                        "segments" to if (canonical.containsKey("postTranscriptionSegments")) {
+                        "segments" to if (canonical.containsKey("localTranscriptionSegments")) {
+                            PortableText.postWindows(
+                                canonical,
+                                "localTranscriptionSegments",
+                                source.num("lastCommittedSample"),
+                                canonical.num("localFromSample")
+                            )
+                        } else if (canonical.containsKey("postTranscriptionSegments")) {
                             PortableText.postWindows(canonical, "postTranscriptionSegments", source.num("lastCommittedSample"))
                         } else {
                             emptyList<JsonMap>()
@@ -833,7 +840,7 @@ internal class SessionArchive(
                                 "fallback" to (it["textLayer"] != "refined")
                             )
                         }
-                    )
+                    ) + canonical.filterKeys { it == "localFromSample" }
                 )
             }
             if (source["isAudioImport"] == true) {
@@ -946,7 +953,7 @@ internal class SessionArchive(
                 ""
             )
         val byId = speaker?.rows("segments")?.associateBy { it.str("segmentId") } ?: emptyMap()
-        for (row in timeline) {
+        for (row in PortableGapText.readingRows(timeline, canonical)) {
             val stamp = time(row.num("sampleOffset"))
             lines.add("<!-- sample_offset: " + row.num("sampleOffset") + " -->")
             when {

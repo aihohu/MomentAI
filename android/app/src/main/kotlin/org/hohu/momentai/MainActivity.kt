@@ -30,6 +30,9 @@ class MainActivity : FlutterActivity() {
             { productBridge?.audioBusyForDictation != false },
             ::requestDictationPermission
         )
+        UpdateBridge(this, flutterEngine.dartExecutor.binaryMessenger) {
+            productBridge?.audioBusyForDictation != false
+        }
         NativeStrings.initialize(this)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "org.hohu.momentai/provider_docs")
             .setMethodCallHandler { call, result ->

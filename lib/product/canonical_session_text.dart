@@ -73,6 +73,7 @@ CanonicalSessionText canonicalSessionText({
     timeline: timeline,
     refinement: refinement,
     preference: TimelineTextPreference.refined,
+    includePostSegments: refinement.document?.localFromSample != null,
   );
   final sourceSegments = refinementTimelineSources(timeline);
   final sourceFingerprint = sourceTimelineFingerprint(sourceSegments);
@@ -94,9 +95,12 @@ CanonicalSessionText canonicalSessionText({
           segmentId: item.source.eventId,
           startSample: item.source.sampleOffset,
           endSample: item.source.endSample,
-          liveText: item.source.text,
+          liveText:
+              item.textLayer == TimelineTextLayer.refined && refined == null
+              ? ''
+              : item.source.text,
           refinedText: item.textLayer == TimelineTextLayer.refined
-              ? refined?.refinedText
+              ? refined?.refinedText ?? item.displayText
               : null,
           text: item.displayText,
           textLayer: item.textLayer,

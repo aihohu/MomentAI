@@ -479,6 +479,21 @@ final class SessionImporter {
         NativeStrings.text("native_unsupported_text_layer_state_171"), kind: .unsupported)
     }
     let refined = status == "ready" || status == "partial"
+    if canonical["localFromSample"] != nil || canonical["localTranscriptionSegments"] != nil {
+      let start = try number(canonical, "localFromSample")
+      let invalid = SessionImportError(
+        NativeStrings.text("native_invalid_source_fingerprint_or_segment_mapping_170"))
+      guard refined, start >= 0, start < samples, canonical["postTranscriptionSegments"] == nil,
+        !transcripts.contains(where: {
+          ($0["startSample"] as? Int64 ?? 0) < start && $0["textLayer"] as? String == "refined"
+        })
+      else { throw invalid }
+      if let raw = canonical["localTranscriptionSegments"] {
+        guard !transcripts.contains(where: { ($0["startSample"] as? Int64 ?? 0) >= start })
+        else { throw invalid }
+        _ = try PortablePostTranscription.windows(raw, samples: samples, from: start)
+      }
+    }
     if let raw = canonical["postTranscriptionSegments"] {
       guard refined, transcripts.isEmpty else {
         throw SessionImportError(
@@ -647,7 +662,7 @@ final class SessionImporter {
             "refinedText": $0["displayText"]!, "fallback": $0["textLayer"] as? String != "refined",
           ]
         }
-      let refinement: [String: Any] = [
+      var refinement: [String: Any] = [
         "schemaVersion": 4, "status": "ready", "sessionId": sessionID,
         "modelId": canonical["modelId"] as? String ?? "import", "fullText": canonical["fullText"]!,
         "sourceAudioSamples": source["lastCommittedSample"]!, "sampleRate": 16_000,
@@ -655,10 +670,12 @@ final class SessionImporter {
         "sourceTimelineFingerprint": canonical["sourceTimelineFingerprint"]!,
         "timelineProjection": projection,
         "segments": try PortablePostTranscription.windows(
-          canonical["postTranscriptionSegments"] ?? [],
-          samples: (source["lastCommittedSample"] as! NSNumber).int64Value),
+          canonical["localTranscriptionSegments"] ?? canonical["postTranscriptionSegments"] ?? [],
+          samples: (source["lastCommittedSample"] as! NSNumber).int64Value,
+          from: canonical["localFromSample"] as? Int64 ?? 0),
         "canonicalTokens": [], "imported": true,
       ]
+      refinement["localFromSample"] = canonical["localFromSample"]
       try JSONSerialization.data(withJSONObject: refinement, options: [.sortedKeys]).write(
         to: directory.appendingPathComponent("full_text_refinement.json"), options: .atomic)
     }

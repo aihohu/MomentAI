@@ -90,6 +90,14 @@ Release uses `org.hohu.momentai` and produces `build/app/outputs/flutter-apk/app
 Incomplete signing configuration is rejected. A different signing key cannot update
 an official installation; preserve recordings and do not uninstall to bypass a conflict.
 
+### Android distribution
+
+The official direct release uses `momentaiDirectDistribution=true`.
+Only this configuration merges `src/direct/AndroidManifest.xml` for the APK installation permission.
+Set the Gradle project property `momentaiDirectDistribution=false` for builds without in-app installation.
+Check `REQUEST_INSTALL_PACKAGES` and the version in the final merged manifest.
+Debug builds omit this permission. Test upgrades with the same signer and a higher Android version code.
+
 ## iOS
 
 CI uses GitHub's `xcode-27` Arm64 preview image and explicitly selects

@@ -4,6 +4,7 @@ import '../../domain/speaker/speaker_diarization.dart';
 import '../../domain/timeline/timeline_item.dart';
 import '../../domain/transcript/refined_full_text.dart';
 import '../asr/full_text_refinement_service.dart';
+import '../asr/gap_repair.dart';
 import '../asr/post_transcription.dart';
 import '../asr/stage1_transcription_controller.dart';
 import '../speaker/speaker_diarization_service.dart';
@@ -55,8 +56,27 @@ abstract interface class SessionTextRevisions {
   int textRevision(String sessionId);
 }
 
+abstract interface class SessionGapProgress {
+  GapRepairActivity? get gapActivity;
+}
+
+extension AutomaticGapProgress on SessionExperienceGateway {
+  GapRepairActivity? get gapRepairs {
+    final gateway = this;
+    return gateway is SessionGapProgress
+        ? (gateway as SessionGapProgress).gapActivity
+        : null;
+  }
+}
+
 class ProductSessionExperienceGateway
-    implements SessionExperienceGateway, SessionTextRevisions {
+    implements
+        SessionExperienceGateway,
+        SessionTextRevisions,
+        SessionGapProgress {
+  @override
+  GapRepairActivity? get gapActivity => transcriptionController?.gapActivity;
+
   const ProductSessionExperienceGateway(
     this._bridge, {
     this.transcriptionController,

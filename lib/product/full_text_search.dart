@@ -44,7 +44,11 @@ class FullTextSearchDocument {
           return FullTextSearchHit(
             text: text,
             range: range,
-            sourceLabel: item?.isThought == true ? l10n.note : sourceLabel,
+            sourceLabel: switch (item) {
+              TimelineItem(isThought: true) => l10n.note,
+              TimelineItem(type: gapTranscriptType) => l10n.gapTranscriptSource,
+              _ => sourceLabel,
+            },
             playbackItem: item,
           );
         })
@@ -152,8 +156,9 @@ FullTextSearchDocument projectFullTextForSearch({
     }
     return FullTextSearchDocument(
       text: buffer.toString(),
-      sourceLabel:
-          paragraphs.any((p) => p.textLayer == TimelineTextLayer.refined)
+      sourceLabel: document?.localFromSample != null
+          ? l10n.fullText
+          : paragraphs.any((p) => p.textLayer == TimelineTextLayer.refined)
           ? l10n.refinedTranscriptSegments
           : l10n.liveTranscriptSegments,
       anchors: anchors,
@@ -202,7 +207,9 @@ FullTextSearchDocument projectFullTextForSearch({
       : document.fullText;
   return _readingDocument(
     text: text,
-    sourceLabel: l10n.refinedTranscript,
+    sourceLabel: document.localFromSample == null
+        ? l10n.refinedTranscript
+        : l10n.fullText,
     anchors: verified
         ? _exactProjectionAnchors(document, projection, text)
         : const [],

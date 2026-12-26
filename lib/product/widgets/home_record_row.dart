@@ -52,6 +52,7 @@ class _HomeRecordRowState extends State<HomeRecordRow>
   late final AnimationController _slide;
   bool _dragging = false;
   bool _awaitingTranscript = false;
+  bool _hasLocalFullText = false;
   int _statusRequest = 0;
 
   String _overview = '';
@@ -81,16 +82,27 @@ class _HomeRecordRowState extends State<HomeRecordRow>
   Future<void> _readTranscriptStatus() async {
     final r = widget.session, revision = ++_statusRequest;
     _awaitingTranscript = false;
+    _hasLocalFullText = false;
     if (r.status != SessionStatus.completed ||
         r.hasConfirmedGaps ||
-        r.hasTranscriptionGaps ||
-        r.transcriptCount != 0) {
+        (!r.hasTranscriptionGaps && r.transcriptCount != 0) ||
+        (widget.gateway.gapRepairs?.running(r.sessionId) ?? false)) {
       return;
     }
     try {
       final snapshot = await widget.gateway.fullTextRefinement(r.directory);
-      if (mounted &&
-          revision == _statusRequest &&
+      if (!mounted || revision != _statusRequest) return;
+      final document = snapshot.document;
+      // A previous full-text pass does not prove that it covered a live gap.
+      if (r.hasTranscriptionGaps &&
+          snapshot.status == FullTextRefinementStatus.ready &&
+          document != null &&
+          document.sessionId == r.sessionId &&
+          document.sourceAudioSamples == r.durationSamples &&
+          document.localFromSample == null &&
+          document.fullText.trim().isNotEmpty) {
+        setState(() => _hasLocalFullText = true);
+      } else if (!r.hasTranscriptionGaps &&
           snapshot.status == FullTextRefinementStatus.unavailable) {
         setState(() => _awaitingTranscript = true);
       }
@@ -211,14 +223,25 @@ class _HomeRecordRowState extends State<HomeRecordRow>
           s.status != SessionStatus.completedWithGaps)
         sessionStatusLabel(s.status),
     ].join(' · ');
+    final repairing = widget.gateway.gapRepairs?.running(s.sessionId) ?? false;
     final gaps = [
-      if (s.hasTranscriptionGaps)
-        (Icons.subtitles_off_outlined, l10n.homeRealtimeTextGap),
+      if (repairing)
+        (Icons.subtitles_outlined, l10n.homeRepairingText)
+      else if (s.hasTranscriptionGaps)
+        (
+          Icons.subtitles_off_outlined,
+          _hasLocalFullText
+              ? l10n.homeGapWithLocalText
+              : l10n.homeRealtimeTextGap,
+        ),
       if (s.recoveryGapUnconfirmed)
         (Icons.history_rounded, l10n.recoveryInterrupted)
       else if (s.showAudioGapWarning)
         (Icons.volume_off_outlined, l10n.homeOriginalAudioGap),
     ];
+    Color noticeColor(IconData icon) => icon == Icons.subtitles_outlined
+        ? context.productColors.primary
+        : context.productColors.tertiary;
     final counts = [
       if (s.imageCount > 0) l10n.photos858(s.imageCount.toString()),
       if (s.thoughtCount > 0) l10n.notes(s.thoughtCount.toString()),
@@ -370,7 +393,7 @@ class _HomeRecordRowState extends State<HomeRecordRow>
                                   Icon(
                                     warning.$1,
                                     size: 16,
-                                    color: context.productColors.tertiary,
+                                    color: noticeColor(warning.$1),
                                   ),
                                   const SizedBox(width: 5),
                                   Expanded(
@@ -380,8 +403,7 @@ class _HomeRecordRowState extends State<HomeRecordRow>
                                           .textTheme
                                           .bodySmall
                                           ?.copyWith(
-                                            color:
-                                                context.productColors.tertiary,
+                                            color: noticeColor(warning.$1),
                                             fontWeight: FontWeight.w600,
                                           ),
                                     ),
