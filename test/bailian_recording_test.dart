@@ -221,9 +221,13 @@ void main() {
     }
   }
 
-  for (final model in [bailianModel, bailianParaformerModel]) {
+  for (final (model, language) in [
+    (bailianModel, BailianLanguage.auto),
+    for (final option in BailianLanguage.values)
+      (bailianParaformerModel, option),
+  ]) {
     test(
-      '$model live handshake, partial/final, offline gap, reconnect clock and pause gate',
+      '$model ${language.name} live handshake, partial/final, offline gap, reconnect clock and pause gate',
       () async {
         final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
         final usageDirectory = await Directory.systemTemp.createTemp(
@@ -252,7 +256,12 @@ void main() {
                 'task': 'asr',
                 'function': 'recognition',
                 'model': model,
-                'parameters': {'format': 'pcm', 'sample_rate': 16000},
+                'parameters': {
+                  'format': 'pcm',
+                  'sample_rate': 16000,
+                  if (language != BailianLanguage.auto)
+                    'language_hints': [language.name],
+                },
                 'input': {},
               });
               tasks.add(task);
@@ -269,6 +278,7 @@ void main() {
           bailianEndpoint('ws-review.cn-beijing.maas.aliyuncs.com')!,
           'synthetic-test-key',
           modelId: model,
+          language: language,
         );
         final settings = BailianSettings()
           ..enabled = model == bailianModel
@@ -483,6 +493,46 @@ void main() {
       },
     );
   }
+
+  test(
+    'a lookup error retries once before an explicit rejection stops retries',
+    () async {
+      final target = BailianConnection(
+        bailianEndpoint('ws-401.cn-beijing.maas.aliyuncs.com')!,
+        'synthetic',
+      );
+      final settings = BailianSettings()
+        ..enabled = true
+        ..connection = target;
+      final usage = <SpeechUsage>[];
+      var attempts = 0;
+      final live = BailianRecording(
+        _Store(),
+        settings,
+        retryDelay: Duration.zero,
+        saveUsage: (_, attempt) async => usage.add(attempt),
+        connect: (config) async {
+          if (++attempts == 1) {
+            throw SocketException(
+              "Failed host lookup: '${config.endpoint.host}'",
+            );
+          }
+          throw const WebSocketException('Access denied', 403);
+        },
+      );
+      addTearDown(live.dispose);
+      await live.authorizeNewRecording(snapshot('recording', 0));
+      await until(() => live.status == BailianStatus.checkSettings);
+      await live.observe(snapshot('completed', 0));
+      expect(attempts, 2);
+      final failed = usage.where((u) => u.status == SpeechAttemptStatus.failed);
+      expect(failed.map((u) => u.retryIndex), [null, 1]);
+      expect(failed.map((u) => u.failure?.code), [
+        null,
+        SpeechFailureCode.http403,
+      ]);
+    },
+  );
 
   test(
     'failed credentials never loop and original range can still be transcribed locally',

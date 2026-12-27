@@ -11,6 +11,56 @@ import '../widgets/settings_navigation_row.dart';
 
 enum _AccountIssue implements Exception { duplicateModel, incompatibleRegion }
 
+Future<BailianLanguage?> showBailianLanguagePicker(
+  BuildContext context,
+  BailianLanguage selected,
+) {
+  final s = context.strings;
+  return showPreferencePicker(
+    context,
+    title: s.liveLanguage,
+    keyPrefix: 'live-language',
+    options: BailianLanguage.values,
+    selected: selected,
+    label: (language) => bailianLanguageLabel(language, s),
+    showClose: true,
+  );
+}
+
+/// Keep the language next to the model name so the use case stays visible.
+class BailianModelTitle extends StatelessWidget {
+  const BailianModelTitle({
+    super.key,
+    required this.modelId,
+    required this.language,
+    this.alias = '',
+  });
+
+  final String modelId;
+  final BailianLanguage language;
+  final String alias;
+
+  @override
+  Widget build(BuildContext context) {
+    final s = context.strings;
+    final name = Text(bailianModelLabel(modelId, s, alias: alias));
+    if (modelId != bailianParaformerModel) return name;
+    return OverflowBar(
+      alignment: MainAxisAlignment.spaceBetween,
+      spacing: ProductMetrics.inlineGap,
+      children: [
+        name,
+        Text(
+          bailianLanguageLabel(language, s),
+          style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+            color: context.productColors.onSurfaceVariant,
+          ),
+        ),
+      ],
+    );
+  }
+}
+
 class BailianSettingsPage extends StatefulWidget {
   const BailianSettingsPage({
     super.key,
@@ -69,7 +119,23 @@ class _BailianSettingsPageState extends State<BailianSettingsPage> {
                     .firstOrNull ??
                 bailianModel);
   late String? modelId = _initialModel;
+  late BailianLanguage language = member?.language ?? BailianLanguage.auto;
   Uri? _typedKeyEndpoint;
+
+  Future<void> _selectModel(String? value) async {
+    final previous = modelId;
+    setState(() => modelId = value);
+    if (value != bailianParaformerModel) return;
+    final selected = await showBailianLanguagePicker(context, language);
+    if (!mounted) return;
+    setState(() {
+      if (selected == null) {
+        modelId = previous;
+      } else {
+        language = selected;
+      }
+    });
+  }
 
   void _addressChanged(String value) {
     final info = BailianEndpointInfo.parse(value);
@@ -151,6 +217,7 @@ class _BailianSettingsPageState extends State<BailianSettingsPage> {
             memberId,
             modelId!,
             modelName.text.trim(),
+            language: language,
           );
           if (members.any(
             (m) =>
@@ -218,6 +285,8 @@ class _BailianSettingsPageState extends State<BailianSettingsPage> {
           !saving &&
               address.text == _initialAddress &&
               modelId == _initialModel &&
+              (modelId != bailianParaformerModel ||
+                  language == (member?.language ?? BailianLanguage.auto)) &&
               keyField.text.isEmpty &&
               accountName.text == (owner?.name ?? '') &&
               modelName.text == (member?.name ?? ''),
@@ -375,6 +444,7 @@ class _BailianSettingsPageState extends State<BailianSettingsPage> {
                       isExpanded: true,
                       isDense: false,
                       itemHeight: null,
+                      style: Theme.of(context).textTheme.titleMedium,
                       decoration: InputDecoration(
                         labelText: s.bailianLiveModel,
                       ),
@@ -391,17 +461,18 @@ class _BailianSettingsPageState extends State<BailianSettingsPage> {
                                 mainAxisSize: MainAxisSize.min,
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
-                                  Text(
-                                    bailianModelLabel(id, s),
-                                    style: Theme.of(
-                                      context,
-                                    ).textTheme.titleMedium,
+                                  BailianModelTitle(
+                                    modelId: id,
+                                    language: language,
                                   ),
                                   Text(
                                     bailianModelHint(id, s),
-                                    style: Theme.of(
-                                      context,
-                                    ).textTheme.bodyMedium,
+                                    style: Theme.of(context).textTheme.bodySmall
+                                        ?.copyWith(
+                                          color: context
+                                              .productColors
+                                              .onSurfaceVariant,
+                                        ),
                                   ),
                                   Text(
                                     id,
@@ -417,9 +488,7 @@ class _BailianSettingsPageState extends State<BailianSettingsPage> {
                             ),
                           ),
                       ],
-                      onChanged: saving || info == null
-                          ? null
-                          : (value) => setState(() => modelId = value),
+                      onChanged: saving || info == null ? null : _selectModel,
                       validator: (value) =>
                           info == null || info.supportedModelIds.contains(value)
                           ? null

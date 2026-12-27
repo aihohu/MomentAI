@@ -17,6 +17,125 @@ void main() {
   if (output != null) setUpAll(loadAcceptanceFonts);
 
   test(
+    'mixed model language migrates the previous preference and ignores unknown codes',
+    () {
+      final data = {'id': 'a', 'name': '', 'modelId': bailianParaformerModel};
+      BailianSpeechModel read(Map<String, Object> extra) =>
+          BailianSpeechModel.fromMap({...data, ...extra});
+      expect(read({}).language, BailianLanguage.auto);
+      expect(read({'preferCantonese': false}).language, BailianLanguage.auto);
+      final legacy = read({'preferCantonese': true});
+      expect(legacy.language, BailianLanguage.yue);
+      expect(legacy.toMap(), {...data, 'language': 'yue'});
+      expect(read({'language': 'invalid'}).language, BailianLanguage.auto);
+      expect(
+        read({'modelId': bailianModel, 'language': 'yue'}).language,
+        BailianLanguage.auto,
+      );
+      for (final code in ['zh', 'en', 'ja', 'yue', 'ko', 'de', 'fr', 'ru']) {
+        expect(read({'language': code}).language.name, code);
+      }
+    },
+  );
+
+  test(
+    'language is opt-in per mixed model and retains the existing grant',
+    () async {
+      FlutterSecureStorage.setMockInitialValues({});
+      final settings = BailianSettings();
+      final account = BailianAccount(
+        'a',
+        '',
+        Uri.parse(defaultBailianEndpoint),
+        'fixture',
+        [
+          const BailianSpeechModel('p', bailianParaformerModel, 'A'),
+          const BailianSpeechModel('q', bailianParaformerModel, 'B'),
+          const BailianSpeechModel('f', bailianModel, 'C'),
+        ],
+      );
+      await settings.storeAccount(account, useCloud: true);
+      final previous = settings.connection!;
+      expect(previous.language, BailianLanguage.auto);
+      await settings.rememberRecordingConsent(previous);
+      await settings.selectModel(
+        account,
+        account.models.first,
+        language: BailianLanguage.yue,
+      );
+      expect(settings.isConfirmedTarget(previous), isFalse);
+      await expectLater(
+        settings.selectModel(
+          account,
+          account.models.first,
+          language: BailianLanguage.en,
+        ),
+        throwsA(isA<BailianConfirmationChanged>()),
+      );
+      final restored = BailianSettings();
+      await restored.initialize();
+      expect(restored.hasRememberedConsent, isTrue);
+      expect(restored.connection!.language, BailianLanguage.yue);
+      final saved = restored.selectedAccount!;
+      await restored.selectModel(
+        saved,
+        saved.models[1],
+        language: BailianLanguage.de,
+      );
+      expect(restored.hasRememberedConsent, isFalse);
+      expect(restored.connection!.language, BailianLanguage.de);
+      final current = restored.selectedAccount!;
+      await restored.selectModel(current, current.models.last);
+      expect(restored.connection!.language, BailianLanguage.auto);
+      await restored.selectModel(current, current.models.first);
+      expect(restored.connection!.language, BailianLanguage.yue);
+      await restored.selectModel(
+        current,
+        current.models.first,
+        language: BailianLanguage.auto,
+      );
+      expect(restored.hasRememberedConsent, isFalse);
+      final reopened = BailianSettings();
+      await reopened.initialize();
+      expect(reopened.connection!.language, BailianLanguage.auto);
+      expect(reopened.selectedAccount!.models[1].language, BailianLanguage.de);
+    },
+  );
+
+  test(
+    'automatic fallback persists independently of target and consent',
+    () async {
+      FlutterSecureStorage.setMockInitialValues({});
+      final settings = BailianSettings();
+      final target = BailianConnection(
+        Uri.parse(defaultBailianEndpoint),
+        'fixture',
+      );
+      await settings.save(useCloud: true, updated: target);
+      expect(settings.autoFallback, isTrue);
+      await Future.wait([
+        settings.rememberRecordingConsent(target),
+        settings.setAutoFallback(false),
+      ]);
+      final reopened = BailianSettings();
+      await reopened.initialize();
+      expect(reopened.enabled, isTrue);
+      expect(reopened.connection!.matches(target), isTrue);
+      expect(reopened.hasRememberedConsent, isTrue);
+      expect(reopened.autoFallback, isFalse);
+      await reopened.save(useCloud: false);
+      await reopened.save(useCloud: true);
+      expect(reopened.autoFallback, isFalse);
+      expect(reopened.hasRememberedConsent, isFalse);
+      await reopened.setAutoFallback(true);
+      final restored = BailianSettings();
+      await restored.initialize();
+      expect(restored.autoFallback, isTrue);
+      expect(restored.hasRememberedConsent, isFalse);
+    },
+  );
+
+  test(
     'remembered recording consent is scoped to the confirmed connection',
     () async {
       FlutterSecureStorage.setMockInitialValues({});
@@ -89,6 +208,7 @@ void main() {
       final old = BailianSettings();
       await old.initialize();
       expect(old.enabled, isTrue);
+      expect(old.autoFallback, isTrue);
       expect(old.connection!.modelId, bailianModel);
       await expectLater(
         old.save(
@@ -252,6 +372,16 @@ void main() {
       expect(find.text(l10n.liveMixedHint), findsOneWidget);
       await frame('options');
       await tap(find.text(bailianParaformerModel).last);
+      await t.binding.handlePopRoute();
+      await t.pumpAndSettle();
+      expect(find.text(l10n.liveGeneral), findsOneWidget);
+      expect(settings.connection, isNull);
+      await tap(dropdown);
+      await tap(find.text(bailianParaformerModel).last);
+      await tap(find.byKey(const ValueKey('live-language-ja')));
+      expect(find.text(l10n.speechLanguageJa), findsOneWidget);
+      expect(find.text(l10n.liveMixedHint), findsOneWidget);
+      expect(settings.connection, isNull);
       await t.enterText(key, 'saved-fixture');
       FocusManager.instance.primaryFocus?.unfocus();
       await t.pumpAndSettle();
@@ -263,6 +393,7 @@ void main() {
       final restored = BailianSettings();
       await restored.initialize();
       expect(restored.connection!.modelId, bailianParaformerModel);
+      expect(restored.connection!.language, BailianLanguage.ja);
       expect(
         restored.connection!.endpoint.host,
         'ws-review.cn-beijing.maas.aliyuncs.com',

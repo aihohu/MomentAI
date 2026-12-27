@@ -46,6 +46,8 @@ class SessionAiSummaryPane extends StatefulWidget {
 class _SessionAiSummaryPaneState extends State<SessionAiSummaryPane> {
   late final AiSessionEngine _engine;
   StreamSubscription<void>? _subscription;
+  final _preview = ValueNotifier<AiRun?>(null);
+  Timer? _previewTimer;
   AiSourceSnapshot? _source;
   Set<String> _displayVersions = const {};
   Set<String>? _originalTitleVersions;
@@ -142,10 +144,32 @@ class _SessionAiSummaryPaneState extends State<SessionAiSummaryPane> {
     _engine =
         widget.engine ??
         widget.services.createDetailEngine(widget.sessionId, widget.store);
-    _subscription = _engine.changes.listen((_) {
-      if (mounted) setState(() {});
-    });
+    _preview.value = _engine.runningSummary;
+    _subscription = _engine.changes.listen((_) => _onEngineChanged());
     unawaited(_load());
+  }
+
+  void _onEngineChanged() {
+    if (!mounted) return;
+    final running = _engine.runningSummary;
+    final previous = _preview.value;
+    if (running != null && previous != null && previous.id == running.id) {
+      // Paint the first text immediately. Only the preview is sampled; saving,
+      // stopping and switching to the final result use the full engine state.
+      if (previous.text.isEmpty) {
+        _preview.value = running;
+      } else {
+        _previewTimer ??= Timer(const Duration(milliseconds: 100), () {
+          _previewTimer = null;
+          _preview.value = _engine.runningSummary;
+        });
+      }
+      return;
+    }
+    _previewTimer?.cancel();
+    _previewTimer = null;
+    _preview.value = running;
+    setState(() {});
   }
 
   Future<void> _load() async {
@@ -328,6 +352,8 @@ class _SessionAiSummaryPaneState extends State<SessionAiSummaryPane> {
   void dispose() {
     _reportBusy(false);
     unawaited(_subscription?.cancel());
+    _previewTimer?.cancel();
+    _preview.dispose();
     if (widget.engine == null) _engine.dispose();
     super.dispose();
   }
@@ -515,34 +541,31 @@ class _SessionAiSummaryPaneState extends State<SessionAiSummaryPane> {
               style: Theme.of(context).textTheme.bodySmall,
             ),
           ),
-        if (latest != null && latest != saved)
+        if (_engine.runningSummary != null)
+          ValueListenableBuilder<AiRun?>(
+            valueListenable: _preview,
+            builder: (context, run, _) => run == null
+                ? const SizedBox.shrink()
+                : AiSummaryResult(run: run, sourceChanged: false),
+          )
+        else if (latest != null && latest != saved)
           AiSummaryResult(run: latest, sourceChanged: false),
         if (saved != null && saved != latest)
           const SizedBox(height: ProductMetrics.itemGap),
         if (saved != null)
           AiSummaryResult(
+            key: ValueKey(saved.id),
             run: saved,
             sourceChanged:
                 _displayVersions.isNotEmpty &&
                 !_displayVersions.contains(saved.sourceFingerprint) &&
                 !_matchesGeneratedTitle(saved),
           ),
-        if (_preparing || _engine.busy)
+        if (_preparing && !_engine.busy)
           const Padding(
             padding: EdgeInsets.only(top: 12),
             child: LinearProgressIndicator(),
           ),
-        if (_engine.busy) ...[
-          const SizedBox(height: 12),
-          Align(
-            alignment: Alignment.centerRight,
-            child: OutlinedButton(
-              key: const Key('ai-stop'),
-              onPressed: _engine.cancel,
-              child: Text(l10n.stopGenerating),
-            ),
-          ),
-        ],
       ],
     );
   }

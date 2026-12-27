@@ -933,7 +933,7 @@ final class SessionStore {
       """
     )
     defer { sqlite3_finalize(transcriptStatement) }
-    while sqlite3_step(transcriptStatement) == SQLITE_ROW {
+    while try stepRow(transcriptStatement) {
       items.append([
         "kind": "transcript",
         "segmentId": columnText(transcriptStatement, 0),
@@ -966,7 +966,7 @@ final class SessionStore {
       """
     )
     defer { sqlite3_finalize(captureStatement) }
-    while sqlite3_step(captureStatement) == SQLITE_ROW {
+    while try stepRow(captureStatement) {
       items.append(captureEventDictionary(captureStatement))
     }
 
@@ -974,7 +974,7 @@ final class SessionStore {
       "SELECT seq, type, sample_offset, wall_time, payload_json FROM events ORDER BY seq;"
     )
     defer { sqlite3_finalize(eventStatement) }
-    while sqlite3_step(eventStatement) == SQLITE_ROW {
+    while try stepRow(eventStatement) {
       let payloadJSON = columnText(eventStatement, 4)
       let payloadData = payloadJSON.data(using: .utf8) ?? Data()
       let payload = (try? JSONSerialization.jsonObject(with: payloadData)) ?? [:]

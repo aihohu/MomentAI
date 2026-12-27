@@ -383,6 +383,7 @@ class _Fixture {
     PostRecordingAiPreference? autoPreference,
     PostLanguagePreference? postPreference,
     Locale locale = const Locale('zh', 'CN'),
+    Brightness brightness = Brightness.light,
   }) async {
     t.view.physicalSize = Size(
       w.toDouble(),
@@ -403,7 +404,7 @@ class _Fixture {
     addTearDown(() => setApplicationLocale(previousLocale));
     final language = LanguageController(systemLocale: () => locale);
     addTearDown(language.dispose);
-    final theme = buildProductTheme();
+    final theme = buildProductTheme(brightness: brightness);
     await t.pumpWidget(
       RepaintBoundary(
         key: acceptanceRenderBoundary,
@@ -757,8 +758,28 @@ void main() {
         );
         await _snap(t, w, 'named-live-choices');
         await _tap(t, choice);
+        await tap('live-language-fr');
         expect(speech.connection!.displayName, '会议备用');
-        expect(find.text('北京共享 · 会议备用'), findsOneWidget);
+        expect(speech.connection!.language, BailianLanguage.fr);
+        expect(find.byType(BottomSheet), findsOneWidget);
+        final selected = _key('live-model-bailian');
+        expect(t.widget<ListTile>(selected).selected, isTrue);
+        for (final label in [
+          '会议备用',
+          l10n.speechLanguageFr,
+          l10n.liveMixedHint,
+        ]) {
+          expect(
+            find.descendant(of: selected, matching: find.text(label)),
+            findsOneWidget,
+          );
+        }
+        await _snap(t, w, 'named-live-selected');
+        await _pop(t);
+        expect(
+          find.text('北京共享 · 会议备用 · ${l10n.speechLanguageFr}'),
+          findsOneWidget,
+        );
         expect(speech.connection!.key, 'shared-key');
         await tap('product-ai-settings');
         await tap('ai-vendor-dashscope');
@@ -779,6 +800,7 @@ void main() {
         expect(reopened.accounts.last.id, office.id);
         expect(reopened.enabled, isTrue);
         expect(reopened.connection!.profileId, backup.id);
+        expect(reopened.connection!.language, BailianLanguage.fr);
         expect(f.provider.calls, 0);
       },
     );
@@ -851,23 +873,58 @@ void main() {
           updated: BailianConnection(endpoint, 'fixture-only'),
         );
         final fixture = _Fixture();
-        await fixture.mount(t, w, speech: speech);
+        if (w == 402) {
+          const insets = FakeViewPadding(top: 62, bottom: 34);
+          t.view.viewPadding = insets;
+          t.view.padding = insets;
+          addTearDown(t.view.resetViewPadding);
+          addTearDown(t.view.resetPadding);
+        }
+        final brightness = w == 390 ? Brightness.dark : Brightness.light;
+        await fixture.mount(t, w, speech: speech, brightness: brightness);
         final live = _key('settings-default-live');
         final onDevice = _key('live-model-$lightweightRealtimeModelId');
         final cloud = _key('live-model-bailian');
+        final fallback = _key('live-auto-fallback');
+        final mixed = _key('live-model-$bailianParaformerModel');
+        final auto = _key('live-language-auto');
+        final cantonese = _key('live-language-yue');
         Finder cloudText(String text) =>
             find.descendant(of: cloud, matching: find.textContaining(text));
+        void expectLanguageInLiveSheet(String label) {
+          expect(find.byType(BottomSheet), findsOneWidget);
+          expect(auto, findsNothing);
+          expect(t.widget<ListTile>(cloud).selected, isTrue);
+          expect(t.widget<ListTile>(cloud).enabled, isTrue);
+          expect(cloudText(l10n.liveMixed), findsOneWidget);
+          expect(cloudText(label), findsOneWidget);
+          expect(cloudText(l10n.liveMixedHint), findsOneWidget);
+          expect(
+            t.getTopLeft(cloudText(l10n.liveMixedHint)).dy,
+            greaterThan(t.getTopLeft(cloudText(l10n.liveMixed)).dy),
+          );
+        }
+
         await _tap(t, find.byType(NavigationDestination).last);
         expect(find.text('实时语言'), findsNothing);
         await _snap(t, w, 'settings');
         await t.tap(live);
         await t.pumpAndSettle();
         expect(t.widget<ListTile>(onDevice).selected, isTrue);
+        expect(fallback, findsNothing);
+        expect(cantonese, findsNothing);
         expect(find.text(l10n.settingsBundledModel), findsOneWidget);
         expect(cloudText(l10n.liveGeneral), findsOneWidget);
         expect(cloudText(l10n.liveGeneralHint), findsOneWidget);
         expect(find.text(l10n.liveMixed), findsOneWidget);
         expect(find.text(l10n.liveMixedHint), findsOneWidget);
+        expect(
+          find.descendant(
+            of: mixed,
+            matching: find.text(l10n.speechLanguageAuto),
+          ),
+          findsOneWidget,
+        );
         expect(find.text(l10n.liveCloudHint), findsOneWidget);
         expect(find.text(bailianModel), findsNothing);
         expect(find.text(bailianParaformerModel), findsNothing);
@@ -894,29 +951,145 @@ void main() {
         expect(speech.enabled, isTrue);
         expect(speech.connection!.modelId, bailianModel);
         await _tap(t, live);
-        await _tap(t, _key('live-model-$bailianParaformerModel'));
+        await _reveal(t, find.text(l10n.speechAutoFallbackHint));
+        await t.pumpAndSettle();
+        expect(t.widget<SwitchListTile>(fallback).value, isTrue);
+        expect(cantonese, findsNothing);
+        expect(
+          find.descendant(
+            of: fallback,
+            matching: find.text(
+              OfficialLocalModelCatalog.models
+                  .singleWhere((m) => m.id == lightweightRealtimeModelId)
+                  .name,
+            ),
+          ),
+          findsOneWidget,
+        );
+        await _snap(t, w, 'cloud-fallback');
+        await _tap(t, fallback);
+        expect(speech.autoFallback, isFalse);
+        expect(speech.enabled, isTrue);
+        expect(find.text(l10n.speechAutoFallbackHint), findsNothing);
+        await _tap(t, mixed);
+        expect(t.widget<ListTile>(auto).selected, isTrue);
+        expect(speech.connection!.modelId, bailianModel);
+        expect(speech.selectedAccount!.models, hasLength(1));
+        expect(
+          t.getBottomLeft(_key('live-language-ru')).dy,
+          lessThanOrEqualTo(
+            t.view.physicalSize.height / t.view.devicePixelRatio,
+          ),
+        );
+        await _snap(t, w, 'live-language-default');
+        await _pop(t);
+        expect(t.widget<ListTile>(cloud).selected, isTrue);
+        expect(speech.connection!.modelId, bailianModel);
+        expect(speech.selectedAccount!.models, hasLength(1));
+        await _tap(t, mixed);
+        await _tap(t, auto);
+        expectLanguageInLiveSheet(l10n.speechLanguageAuto);
+        await _snap(t, w, 'live-return-auto');
+        await _tap(t, find.byType(CloseButton));
+        expect(find.byType(BottomSheet), findsNothing);
         expect(
           find.descendant(
             of: live,
-            matching: find.text(l10n.liveCloudSelection(l10n.liveMixed)),
+            matching: find.text(
+              l10n.liveCloudSelection(
+                '${l10n.liveMixed} · ${l10n.speechLanguageAuto}',
+              ),
+            ),
           ),
           findsOneWidget,
         );
         expect(speech.connection!.modelId, bailianParaformerModel);
+        expect(speech.connection!.language, BailianLanguage.auto);
         await _snap(t, w, 'cloud-selected');
+        await _tap(t, live);
+        await _tap(t, cloud);
+        expect(t.widget<ListTile>(auto).selected, isTrue);
+        for (final (code, label) in [
+          ('zh', l10n.speechLanguageZh),
+          ('en', l10n.speechLanguageEn),
+          ('ja', l10n.speechLanguageJa),
+          ('yue', l10n.speechLanguageYue),
+          ('ko', l10n.speechLanguageKo),
+          ('de', l10n.speechLanguageDe),
+          ('fr', l10n.speechLanguageFr),
+          ('ru', l10n.speechLanguageRu),
+        ]) {
+          final option = _key('live-language-$code');
+          await _reveal(t, option);
+          await t.pumpAndSettle();
+          expect(t.widget<ListTile>(option).selected, isFalse);
+          expect(
+            find.descendant(of: option, matching: find.text(label)),
+            findsOneWidget,
+          );
+        }
+        await _tap(t, cantonese);
+        expectLanguageInLiveSheet(l10n.speechLanguageYue);
+        expect(speech.connection!.language, BailianLanguage.yue);
+        await _snap(t, w, 'live-return-yue');
+        await _tap(t, cloud);
+        expect(t.widget<ListTile>(cantonese).selected, isTrue);
+        await _snap(t, w, 'live-language-yue');
+        await _tap(t, find.byType(CloseButton).last);
+        expectLanguageInLiveSheet(l10n.speechLanguageYue);
+        expect(speech.connection!.language, BailianLanguage.yue);
+        await _pop(t);
+        await _snap(t, w, 'live-language-saved');
+        expect(
+          find.descendant(
+            of: live,
+            matching: find.textContaining(l10n.speechLanguageYue),
+          ),
+          findsWidgets,
+        );
         expect(fixture.provider.calls, 0);
 
         await t.pumpWidget(const SizedBox());
         await t.pumpAndSettle();
         final restored = BailianSettings();
         await restored.initialize();
-        await fixture.mount(t, w, speech: restored, locale: const Locale('en'));
+        await fixture.mount(
+          t,
+          w,
+          speech: restored,
+          locale: const Locale('en'),
+          brightness: brightness,
+        );
         await _tap(t, find.byType(NavigationDestination).last);
         expect(find.text('Live transcription language'), findsNothing);
         await _tap(t, live);
         await _reveal(t, cloud);
         expect(t.widget<ListTile>(cloud).selected, isTrue);
         expect(cloudText('Mixed languages'), findsOneWidget);
+        expect(cloudText('Cantonese'), findsOneWidget);
+        await _tap(t, cloud);
+        await _reveal(t, cantonese);
+        await t.pumpAndSettle();
+        expect(t.widget<ListTile>(cantonese).selected, isTrue);
+        await _snap(t, w, 'live-language-en');
+        await _tap(t, _key('live-language-ru'));
+        expect(restored.connection!.language, BailianLanguage.ru);
+        expectLanguageInLiveSheet('Russian');
+        await _snap(t, w, 'live-return-en');
+        await _tap(t, cloud);
+        await _reveal(t, _key('live-language-ru'));
+        expect(t.widget<ListTile>(_key('live-language-ru')).selected, isTrue);
+        await _tap(t, auto);
+        expect(restored.connection!.language, BailianLanguage.auto);
+        expectLanguageInLiveSheet(l10n.speechLanguageAuto);
+        await _reveal(t, fallback);
+        await t.pumpAndSettle();
+        expect(t.widget<SwitchListTile>(fallback).value, isFalse);
+        await _tap(t, fallback);
+        expect(restored.autoFallback, isTrue);
+        await _reveal(t, find.text(l10n.speechAutoFallbackHint));
+        await t.pumpAndSettle();
+        await _snap(t, w, 'cloud-fallback-en');
         await _tap(t, onDevice);
         expect(find.byType(BottomSheet), findsNothing);
         expect(restored.enabled, isFalse);

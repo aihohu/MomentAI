@@ -248,14 +248,18 @@ class _ProductHomePageState extends State<ProductHomePage> {
               if (target == null)
                 Text(s.speechStorageError)
               else ...[
-                Text(s.speechCloudScope),
+                Text(
+                  settings?.autoFallback == true && !target.temporarySelection
+                      ? s.speechCloudAutoScope
+                      : s.speechCloudScope,
+                ),
                 const SizedBox(height: ProductMetrics.itemGap),
                 if (accountName != null &&
                     accountName.isNotEmpty &&
                     accountName != target.endpoint.host)
                   Text(accountName, style: muted),
                 Text(
-                  bailianModelLabel(target.modelId, s, alias: target.alias),
+                  bailianTargetLabel(target, s),
                   style: Theme.of(context).textTheme.titleMedium,
                 ),
                 Text(target.modelId, style: muted),
@@ -416,13 +420,7 @@ class _ProductHomePageState extends State<ProductHomePage> {
                                   key: ValueKey(
                                     'temporary-${c.serviceId}-${c.profileId}',
                                   ),
-                                  title: Text(
-                                    bailianModelLabel(
-                                      c.modelId,
-                                      l10n,
-                                      alias: c.alias,
-                                    ),
-                                  ),
+                                  title: Text(bailianTargetLabel(c, l10n)),
                                   subtitle: Text(
                                     [
                                       bailianModelHint(c.modelId, l10n),

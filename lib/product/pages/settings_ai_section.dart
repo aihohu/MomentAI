@@ -17,6 +17,7 @@ import '../product_theme.dart';
 import '../widgets/model_capability_panel.dart';
 import '../widgets/settings_navigation_row.dart';
 import 'ai_settings_page.dart';
+import 'bailian_settings_page.dart';
 import 'local_models_page.dart';
 
 class SettingsAiSection extends StatefulWidget {
@@ -347,6 +348,7 @@ class _SettingsAiSectionState extends State<SettingsAiSection> {
     ].join(' · ');
     return ListTile(
       key: ValueKey('live-model-$id'),
+      titleAlignment: detail.isEmpty ? null : ListTileTitleAlignment.top,
       title: Text(name),
       subtitle: detail.isEmpty ? null : Text(detail),
       trailing: needsRepair
@@ -394,12 +396,44 @@ class _SettingsAiSectionState extends State<SettingsAiSection> {
             if (sheet.mounted) update(() => error = null);
           }
 
+          Future<void> savePreference(Future<void> Function() write) async {
+            if (speech == null || saving || _speechBusy) return;
+            update(() {
+              saving = true;
+              error = null;
+            });
+            try {
+              await write();
+            } catch (_) {
+              error = l10n.speechStorageError;
+            } finally {
+              if (sheet.mounted) update(() => saving = false);
+            }
+          }
+
           Future<void> choose({
             String? localModel,
             BailianAccount? account,
             BailianSpeechModel? cloudModel,
           }) async {
             if (saving || _speechBusy) return;
+            BailianLanguage? language;
+            if (cloudModel != null &&
+                cloudModel.modelId == bailianParaformerModel) {
+              language = await showBailianLanguagePicker(
+                context,
+                cloudModel.language,
+              );
+              if (language == null ||
+                  !sheet.mounted ||
+                  !mounted ||
+                  ModalRoute.of(sheet)?.isCurrent != true ||
+                  speech != _speech ||
+                  saving ||
+                  _speechBusy) {
+                return;
+              }
+            }
             update(() {
               saving = true;
               error = null;
@@ -414,11 +448,19 @@ class _SettingsAiSectionState extends State<SettingsAiSection> {
                 switched = localModel != previous;
               }
               if (speech != null && cloudModel != null && account != null) {
-                await speech.selectModel(account, cloudModel);
+                await speech.selectModel(
+                  account,
+                  cloudModel,
+                  language: language,
+                );
               } else if (speech?.enabled == true) {
                 await speech!.save(useCloud: false);
               }
-              if (sheet.mounted && ModalRoute.of(sheet)?.isCurrent == true) {
+              if (!sheet.mounted) return;
+              if (language != null) {
+                // The nested picker already closed. Refresh the parent in place.
+                update(() => saving = false);
+              } else if (ModalRoute.of(sheet)?.isCurrent == true) {
                 Navigator.pop(sheet);
               }
             } catch (failure) {
@@ -518,32 +560,35 @@ class _SettingsAiSectionState extends State<SettingsAiSection> {
                           : account.models)
                     Builder(
                       builder: (context) {
-                        final current =
-                            speech.connection?.matches(
-                              account.target(member),
-                            ) ==
-                            true;
+                        final target = account.target(member);
+                        final current = target.matches(speech.connection);
                         final key = current
                             ? 'live-model-bailian'
                             : speech.accounts.length == 1 &&
                                   !account.models.contains(member)
                             ? 'live-model-${member.modelId}'
                             : 'live-model-${account.id}-${member.id}';
+                        final mixed = member.modelId == bailianParaformerModel;
+                        final selected = speech.enabled && current;
                         return ListTile(
                           key: Key(key),
-                          title: Text(
-                            bailianModelLabel(
-                              member.modelId,
-                              l10n,
-                              alias: member.name,
-                            ),
+                          titleAlignment: ListTileTitleAlignment.top,
+                          title: BailianModelTitle(
+                            modelId: member.modelId,
+                            alias: member.name,
+                            language: member.language,
                           ),
                           subtitle: Text(
                             bailianModelHint(member.modelId, l10n),
+                            style: TextStyle(
+                              color: context.productColors.onSurfaceVariant,
+                            ),
                           ),
-                          selected: speech.enabled && current,
-                          trailing: speech.enabled && current
+                          selected: selected,
+                          trailing: selected
                               ? const Icon(Icons.check_rounded)
+                              : mixed
+                              ? const Icon(Icons.chevron_right_rounded)
                               : null,
                           enabled:
                               !saving && !_speechBusy && !speech.loadFailed,
@@ -563,6 +608,32 @@ class _SettingsAiSectionState extends State<SettingsAiSection> {
                     if (sheet.mounted) update(() {});
                   },
                 ),
+                if (speech.enabled && speech.connection != null) ...[
+                  const Divider(height: ProductMetrics.gutter),
+                  SwitchListTile.adaptive(
+                    key: const Key('live-auto-fallback'),
+                    title: Text(l10n.speechAutoFallback),
+                    subtitle: Text(_localDefaultLabel),
+                    value: speech.autoFallback,
+                    onChanged: saving || _speechBusy || speech.loadFailed
+                        ? null
+                        : (value) => savePreference(
+                            () => speech.setAutoFallback(value),
+                          ),
+                  ),
+                  if (speech.autoFallback && !needsRepair(_localId))
+                    Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: ProductMetrics.compactGap,
+                      ),
+                      child: Text(
+                        l10n.speechAutoFallbackHint,
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                          color: context.productColors.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                ],
               ],
               if (error != null) _PickerError(error!),
             ],
@@ -602,7 +673,7 @@ class _SettingsAiSectionState extends State<SettingsAiSection> {
     if (speech.loadFailed) return l10n.speechStorageError;
     final target = speech.connection;
     if (!speech.enabled || target == null) return _localDefaultLabel;
-    final name = bailianModelLabel(target.modelId, l10n, alias: target.alias);
+    final name = bailianTargetLabel(target, l10n);
     final account = speech.selectedAccount;
     if (speech.accounts.length > 1 &&
         account != null &&

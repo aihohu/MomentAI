@@ -74,6 +74,8 @@ class TimelineItem {
       kind == 'event' &&
       const {
         'audio_route_changed',
+        'asr_queue_overflow',
+        'asr_worker_native_resources_released',
         'stage1_s1_5_application_background',
         'stage1_s1_5_application_foreground',
         'stage1_s1_5_protected_data_unavailable',

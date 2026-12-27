@@ -132,6 +132,26 @@ String bailianModelLabel(String id, AppLocalizations s, {String alias = ''}) {
   };
 }
 
+String bailianLanguageLabel(BailianLanguage language, AppLocalizations s) =>
+    switch (language) {
+      BailianLanguage.auto => s.speechLanguageAuto,
+      BailianLanguage.zh => s.speechLanguageZh,
+      BailianLanguage.en => s.speechLanguageEn,
+      BailianLanguage.ja => s.speechLanguageJa,
+      BailianLanguage.yue => s.speechLanguageYue,
+      BailianLanguage.ko => s.speechLanguageKo,
+      BailianLanguage.de => s.speechLanguageDe,
+      BailianLanguage.fr => s.speechLanguageFr,
+      BailianLanguage.ru => s.speechLanguageRu,
+    };
+
+String bailianTargetLabel(BailianConnection target, AppLocalizations s) {
+  final model = bailianModelLabel(target.modelId, s, alias: target.alias);
+  return target.modelId == bailianParaformerModel
+      ? '$model · ${bailianLanguageLabel(target.language, s)}'
+      : model;
+}
+
 String bailianModelHint(String id, AppLocalizations s) => switch (id) {
   bailianModel => s.liveGeneralHint,
   bailianParaformerModel => s.liveMixedHint,

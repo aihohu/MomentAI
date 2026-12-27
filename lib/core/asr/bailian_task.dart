@@ -87,6 +87,8 @@ class BailianTask {
   static final _random = Random.secure();
   WebSocket? _socket;
   Timer? _deadline;
+  bool _timedOut = false;
+  bool get timedOut => _timedOut;
   bool _ready = false;
   bool _finishing = false;
   bool _closed = false;
@@ -133,30 +135,43 @@ class BailianTask {
         'task': 'asr',
         'function': 'recognition',
         'model': config.modelId,
-        'parameters': {'format': 'pcm', 'sample_rate': 16000},
+        'parameters': {
+          'format': 'pcm',
+          'sample_rate': 16000,
+          if (config.modelId == bailianParaformerModel &&
+              config.language != BailianLanguage.auto)
+            'language_hints': [config.language.name],
+        },
         'input': {},
       });
     } catch (e) {
       if (_closed) return;
-      // Prefer the HTTP status to digits that may be part of the endpoint.
-      // Older socket implementations only expose the status as an exception.
-      final status = e is WebSocketException ? e.httpStatusCode : null;
-      final code =
-          status?.toString() ??
-          RegExp(r'\b(401|403)\b').firstMatch(e.toString())?.group(1);
       _close(
         reason: e is TimeoutException
             ? SpeechFailureReason.timeout
             : _socket == null
             ? SpeechFailureReason.connection
             : SpeechFailureReason.send,
-        code: switch (code) {
-          '401' => SpeechFailureCode.http401,
-          '403' => SpeechFailureCode.http403,
-          _ => null,
-        },
+        code: _socket == null ? handshakeCode(e) : null,
       );
     }
+  }
+
+  static SpeechFailureCode? handshakeCode(Object error) {
+    if (error is! WebSocketException) return null;
+    // A workspace name can contain 401 or 403. Only accept an explicit
+    // HTTP status from older handshakes that lack the structured field.
+    final status =
+        error.httpStatusCode?.toString() ??
+        RegExp(
+          r'\bHTTP(?:/\d(?:\.\d)?| status code:?)?\s+(401|403)\b',
+          caseSensitive: false,
+        ).firstMatch(error.message)?.group(1);
+    return switch (status) {
+      '401' => SpeechFailureCode.http401,
+      '403' => SpeechFailureCode.http403,
+      _ => null,
+    };
   }
 
   void _command(String action, Map<String, Object?> payload) {
@@ -217,7 +232,13 @@ class BailianTask {
           }
           final start = base + beginMs * 16;
           final isFinal = sentence['sentence_end'] == true;
-          final endMs = sentence['end_time'];
+          // Paraformer can finalize with a null sentence end but timed words.
+          // Never extend an untimed final to the end of all buffered audio.
+          final endMs =
+              sentence['end_time'] ??
+              (isFinal
+                  ? _wordEnd(sentence['words'], beginMs, (sentEnd - base) ~/ 16)
+                  : null);
           if (isFinal && endMs is! int) return;
           final end = endMs is int ? min(base + endMs * 16, sentEnd) : sentEnd;
           if (end <= start || start < finalEnd) return;
@@ -245,6 +266,23 @@ class BailianTask {
     } catch (_) {
       _close(reason: SpeechFailureReason.invalidResponse);
     }
+  }
+
+  static int? _wordEnd(Object? words, int beginMs, int sentMs) {
+    if (words is! List) return null;
+    for (final word in words.reversed) {
+      if (word is! Map || word['end_time'] == null) continue;
+      final end = word['end_time'];
+      final start = word['begin_time'];
+      if (end is! int ||
+          end <= beginMs ||
+          end > sentMs ||
+          (start != null && (start is! int || start < 0 || start > end))) {
+        return null;
+      }
+      return end;
+    }
+    return null;
   }
 
   bool send(int start, Uint8List bytes) {
@@ -284,6 +322,7 @@ class BailianTask {
   void _close({SpeechFailureReason? reason, SpeechFailureCode? code}) {
     if (_closed) return;
     _closed = true;
+    _timedOut = reason == SpeechFailureReason.timeout;
     _deadline?.cancel();
     unawaited(_socket?.close().catchError((Object _) => null));
     _publishUsage(

@@ -32,9 +32,8 @@ class _ProductCapturePageState extends State<ProductCapturePage> {
   var _allowPop = false;
   var _followTimelineTail = true;
   var _userDraggingTimeline = false;
-  var _lastTimelineItemCount = 0;
   var _followRequest = 0;
-  var _lastDraft = '';
+  (int, String, String)? _lastTail;
   String? _detailNavigationSessionId;
   Object? _detailNavigationError;
 
@@ -122,14 +121,14 @@ class _ProductCapturePageState extends State<ProductCapturePage> {
     final timeline = (cloud?.liveTimeline(snapshot.sessionId, saved) ?? saved)
         .where((item) => !item.isRoutineDeviceEvent)
         .toList(growable: false);
-    final showsTimelineItems = coordinator.timelineError == null;
+    final readError = coordinator.timelineError != null && timeline.isNotEmpty;
     final hasHeader =
-        cloud == null ||
-        paused ||
-        interrupted ||
-        timeline.isEmpty ||
-        !showsTimelineItems;
-    _scheduleTimelineTailFollow(timeline.length, cloud?.partial ?? '');
+        cloud == null || paused || interrupted || timeline.isEmpty;
+    _scheduleTimelineTailFollow(
+      timeline.length,
+      timeline.lastOrNull?.text ?? '',
+      cloud?.partial ?? '',
+    );
 
     final content = Stack(
       children: [
@@ -140,11 +139,15 @@ class _ProductCapturePageState extends State<ProductCapturePage> {
             controller: _captureScrollController,
             padding: const EdgeInsets.fromLTRB(20, 10, 20, 28),
             itemCount:
-                (hasHeader ? 1 : 0) +
-                (showsTimelineItems ? timeline.length : 0),
+                (hasHeader ? 1 : 0) + timeline.length + (readError ? 1 : 0),
             itemBuilder: (context, index) {
               if (!hasHeader || index > 0) {
                 final rowIndex = hasHeader ? index - 1 : index;
+                if (rowIndex == timeline.length) {
+                  return _TimelineReadError(
+                    onRetry: coordinator.refreshCaptureTimeline,
+                  );
+                }
                 final item = timeline[rowIndex];
                 return ProductTimelineRow(
                   item: item,
@@ -177,8 +180,7 @@ class _ProductCapturePageState extends State<ProductCapturePage> {
                     ),
                   if (cloud == null)
                     _RecordingStatusPanel(coordinator: coordinator),
-                  if (timeline.isEmpty || coordinator.timelineError != null)
-                    _LiveTimeline(coordinator: coordinator),
+                  if (timeline.isEmpty) _LiveTimeline(coordinator: coordinator),
                 ],
               );
             },
@@ -229,14 +231,16 @@ class _ProductCapturePageState extends State<ProductCapturePage> {
     setState(() => _followTimelineTail = value);
   }
 
-  void _scheduleTimelineTailFollow(int itemCount, String draft) {
-    final itemCountChanged =
-        itemCount != _lastTimelineItemCount || draft != _lastDraft;
-    _lastDraft = draft;
-    _lastTimelineItemCount = itemCount;
-    if (!itemCountChanged || !_followTimelineTail) {
-      return;
-    }
+  void _scheduleTimelineTailFollow(
+    int itemCount,
+    String lastText,
+    String draft,
+  ) {
+    // A final can replace a shorter preview without adding another row.
+    final tail = (itemCount, lastText, draft);
+    if (_lastTail == tail) return;
+    _lastTail = tail;
+    if (!_followTimelineTail) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted && _followTimelineTail) {
         unawaited(_scrollToTimelineTail());
@@ -288,9 +292,7 @@ class _ProductCapturePageState extends State<ProductCapturePage> {
     final busy = coordinator.isBusy || snapshot.state == 'finalizing';
     final colors = context.productColors;
     final label = busy ? l10n.finishingSafely464 : l10n.captureEndLabel;
-    final compact =
-        MediaQuery.sizeOf(context).width < 360 ||
-        MediaQuery.textScalerOf(context).scale(16) > 19;
+    final compact = _compactCaptureLabels(context);
     return FilledButton.icon(
       key: const Key('end-product-recording'),
       style: FilledButton.styleFrom(
@@ -748,6 +750,10 @@ class _CaptureAppBarTitle extends StatelessWidget {
   }
 }
 
+bool _compactCaptureLabels(BuildContext context) =>
+    MediaQuery.sizeOf(context).width < 360 ||
+    MediaQuery.textScalerOf(context).scale(16) > 19;
+
 class _CaptureActions extends StatelessWidget {
   const _CaptureActions({
     required this.coordinator,
@@ -791,7 +797,9 @@ class _CaptureActions extends StatelessWidget {
           child: _CaptureActionButton(
             buttonKey: const Key('product-capture-bookmark'),
             icon: Icons.outlined_flag_rounded,
-            label: l10n.highlight,
+            label: _compactCaptureLabels(context)
+                ? l10n.captureHighlightShort
+                : l10n.highlight,
             busy: coordinator.captureAction == 'bookmark',
             onTap: enabled ? onBookmark : null,
           ),
@@ -973,35 +981,55 @@ class _RecordingStatusPanel extends StatelessWidget {
     }
   }
 
+  String? _status(CaptureSnapshot snapshot, BailianRecording? cloud) {
+    if (cloud == null) {
+      if (snapshot.recordingOnly) return l10n.recordOnlyState;
+      return snapshot.asrMode != 'normal'
+          ? l10n.transcriptionUnavailable
+          : null;
+    }
+    if (snapshot.localFromSample != null &&
+        cloud.localWorkerActive?.call(snapshot.sessionId) == true) {
+      return l10n.speechLocalAfterCloud;
+    }
+    if (!cloud.isAuthorized(snapshot.sessionId)) return l10n.speechCloudStopped;
+    if (snapshot.state == 'paused' || snapshot.state == 'interrupted') {
+      return l10n.speechCloudPaused;
+    }
+    if (cloud.automaticLocal) {
+      if (cloud.status == BailianStatus.checkSettings) {
+        return l10n.speechAutoLocalRejected;
+      }
+      return cloud.fallbackExtended
+          ? l10n.speechAutoLocalExtended
+          : l10n.speechAutoLocal;
+    }
+    return switch (cloud.status) {
+      BailianStatus.connecting => l10n.speechCloudConnecting,
+      BailianStatus.live => l10n.speechCloudLive,
+      BailianStatus.reconnecting =>
+        cloud.fallbackUnavailable
+            ? l10n.speechLocalUnavailable
+            : l10n.speechCloudReconnecting,
+      BailianStatus.checkSettings => l10n.speechCloudCheckSettings,
+      BailianStatus.paused => l10n.speechCloudPaused,
+    };
+  }
+
   @override
   Widget build(BuildContext context) {
     context.strings; // Rebuild when the application language changes.
     final snapshot = coordinator.capture;
     final cloud = snapshot.bailianRealtime ? coordinator.bailian : null;
-    final gap = cloud?.missingRange;
-    final stopped = cloud != null && !cloud.isAuthorized(snapshot.sessionId);
-    final status =
-        snapshot.localFromSample != null &&
-            cloud?.localWorkerActive?.call(snapshot.sessionId) == true
-        ? l10n.speechLocalAfterCloud
-        : stopped
-        ? l10n.speechCloudStopped
-        : switch (cloud?.status) {
-            BailianStatus.connecting => l10n.speechCloudConnecting,
-            BailianStatus.live => l10n.speechCloudLive,
-            BailianStatus.reconnecting => l10n.speechCloudReconnecting,
-            BailianStatus.checkSettings => l10n.speechCloudCheckSettings,
-            BailianStatus.paused => l10n.speechCloudPaused,
-            null =>
-              snapshot.recordingOnly
-                  ? l10n.recordOnlyState
-                  : snapshot.asrMode != 'normal'
-                  ? l10n.transcriptionUnavailable
-                  : null,
-          };
+    // Pending audio may be covered by on-device catch-up. The reconnect
+    // status already explains it. Confirmed gaps appear at their timestamps.
+    final gap = cloud?.status == BailianStatus.reconnecting
+        ? null
+        : cloud?.missingRange;
+    final status = _status(snapshot, cloud);
     if (status == null) return const SizedBox.shrink();
-    final statusText = Text(
-      status,
+    Text label(String value) => Text(
+      value,
       style: Theme.of(context).textTheme.bodySmall?.copyWith(
         color: context.productColors.onSurfaceVariant,
       ),
@@ -1009,34 +1037,70 @@ class _RecordingStatusPanel extends StatelessWidget {
     if (cloud == null) {
       return Padding(
         padding: const EdgeInsets.only(bottom: ProductMetrics.inlineGap),
-        child: statusText,
+        child: label(status),
       );
     }
     final canSwitch = snapshot.canStop && snapshot.localFromSample == null;
-    final actions = <Widget>[
-      if (canSwitch && snapshot.cloudStoppedAtSample == null)
-        TextButton(
-          key: const Key('capture-stop-cloud'),
-          onPressed: cloud.changingRoute
-              ? null
-              : () => _changeRoute(context, cloud, snapshot, false),
-          child: Text(
-            l10n.speechStopCloudShort,
-            semanticsLabel: l10n.speechStopCloudUpload,
+    final keepLocal =
+        cloud.automaticLocal && cloud.isAuthorized(snapshot.sessionId);
+    Widget controls(
+      String message, {
+      required bool local,
+      required bool stacked,
+    }) {
+      final actions = <Widget>[
+        if (canSwitch && snapshot.cloudStoppedAtSample == null)
+          TextButton(
+            key: const Key('capture-stop-cloud'),
+            onPressed: cloud.changingRoute
+                ? null
+                : () => _changeRoute(context, cloud, snapshot, local),
+            child: Text(
+              local ? l10n.speechKeepLocal : l10n.speechStopCloudShort,
+              semanticsLabel: local
+                  ? l10n.speechKeepLocalLabel
+                  : l10n.speechStopCloudUpload,
+            ),
           ),
-        ),
-      if (canSwitch && cloud.canUseLocal)
-        TextButton(
-          key: const Key('capture-switch-local'),
-          onPressed: cloud.changingRoute
-              ? null
-              : () => _changeRoute(context, cloud, snapshot, true),
-          child: Text(
-            l10n.speechLocalShort,
-            semanticsLabel: l10n.speechUseLocalFromNow,
+        if (canSwitch && !local && cloud.canUseLocal)
+          TextButton(
+            key: const Key('capture-switch-local'),
+            onPressed: cloud.changingRoute
+                ? null
+                : () => _changeRoute(context, cloud, snapshot, true),
+            child: Text(
+              cloud.fallbackUnavailable &&
+                      cloud.isAuthorized(snapshot.sessionId)
+                  ? l10n.speechRetryLocal
+                  : l10n.speechLocalShort,
+              semanticsLabel: l10n.speechUseLocalFromNow,
+            ),
           ),
-        ),
-    ];
+      ];
+
+      if (stacked) {
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            label(message),
+            if (actions.isNotEmpty)
+              Row(
+                children: [
+                  for (final button in actions) Flexible(child: button),
+                ],
+              ),
+          ],
+        );
+      }
+      return Row(
+        children: [
+          Expanded(child: label(message)),
+          ...actions,
+        ],
+      );
+    }
+
     return DecoratedBox(
       decoration: BoxDecoration(
         border: Border(
@@ -1052,6 +1116,38 @@ class _RecordingStatusPanel extends StatelessWidget {
           builder: (context, constraints) {
             final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
             final stacked = constraints.maxWidth < 336 * scale;
+            // Measure both routes at the current font scale. Only the active
+            // row participates in hit testing, focus and accessibility.
+            final stable =
+                canSwitch &&
+                cloud.hasAutomaticFallback &&
+                cloud.isAuthorized(snapshot.sessionId) &&
+                !cloud.fallbackUnavailable;
+            final bar = stable
+                ? IndexedStack(
+                    alignment: AlignmentDirectional.centerStart,
+                    index: keepLocal ? 1 : 0,
+                    children: [
+                      controls(
+                        keepLocal ? l10n.speechCloudLive : status,
+                        local: false,
+                        stacked: stacked,
+                      ),
+                      controls(
+                        keepLocal ? status : l10n.speechAutoLocal,
+                        local: true,
+                        stacked: stacked,
+                      ),
+                      if (keepLocal ||
+                          cloud.status != BailianStatus.reconnecting)
+                        controls(
+                          l10n.speechCloudReconnecting,
+                          local: false,
+                          stacked: stacked,
+                        ),
+                    ],
+                  )
+                : controls(status, local: keepLocal, stacked: stacked);
             final warning = cloud.saveFailed
                 ? l10n.speechCloudSaveFailed
                 : gap != null
@@ -1066,21 +1162,7 @@ class _RecordingStatusPanel extends StatelessWidget {
                 mainAxisAlignment: MainAxisAlignment.center,
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  if (stacked) ...[
-                    statusText,
-                    if (actions.isNotEmpty)
-                      Row(
-                        children: [
-                          for (final button in actions) Flexible(child: button),
-                        ],
-                      ),
-                  ] else
-                    Row(
-                      children: [
-                        Expanded(child: statusText),
-                        ...actions,
-                      ],
-                    ),
+                  bar,
                   if (warning != null)
                     Padding(
                       padding: const EdgeInsets.only(

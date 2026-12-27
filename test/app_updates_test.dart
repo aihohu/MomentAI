@@ -51,8 +51,8 @@ class _Headers extends Fake implements HttpHeaders {
 }
 
 class _Response extends StreamView<List<int>> implements HttpClientResponse {
-  _Response(this.statusCode, List<int> data)
-    : contentLength = data.length,
+  _Response(this.statusCode, List<int> data, {int? declaredLength})
+    : contentLength = declaredLength ?? data.length,
       super(Stream.value(data));
   @override
   final int statusCode;
@@ -96,11 +96,13 @@ class _Http extends Fake implements HttpClient {
 class _Client extends ReleaseClient {
   int checks = 0;
   bool fail = false;
+  bool pauseAfterPrefix = false;
+  AppRelease? next;
   @override
   Future<AppRelease> latest(UpdatePlatform platform) async {
     checks++;
     if (fail) throw const HttpException('Unavailable');
-    return _item(platform);
+    return next ?? _item(platform);
   }
 
   @override
@@ -110,6 +112,11 @@ class _Client extends ReleaseClient {
     void Function(int) progress,
   ) async {
     await file.parent.create(recursive: true);
+    if (pauseAfterPrefix) {
+      await file.writeAsBytes(_bytes.sublist(0, 2));
+      progress(2);
+      throw const DownloadPaused();
+    }
     await file.writeAsBytes(_bytes);
     progress(_bytes.length);
   }
@@ -126,6 +133,7 @@ void main() {
   late bool busy, direct;
   late List<String> calls;
   String? reject;
+  late Future<Directory> Function() cache;
   UpdateController controller([UpdatePlatform platform = _android]) {
     final c = UpdateController(
       platform: platform,
@@ -133,7 +141,7 @@ void main() {
       busy: () => busy,
       now: () => time,
       support: () async => root,
-      cache: () async => root,
+      cache: () => cache(),
       system: () => ProductSystemOverview.fromMap({
         'appVersion': '0.2.2',
         'buildNumber': '15',
@@ -147,6 +155,7 @@ void main() {
     time = DateTime.utc(2026, 1, 1);
     root = await Directory.systemTemp.createTemp('update-test-');
     client = _Client();
+    cache = () async => root;
     calls = [];
     busy = false;
     direct = true;
@@ -244,6 +253,64 @@ void main() {
     },
   );
   test(
+    'rejected or inconsistent resume retries once without a range',
+    () async {
+      final file = File('${root.path}/update.apk');
+      for (final rejected in [
+        _Response(416, []),
+        _Response(206, [5, 8, 9])..headers.set('content-range', 'bytes 1-3/4'),
+        _Response(206, [8])..headers.set('content-range', 'bytes 2-3/4'),
+      ]) {
+        await file.writeAsBytes(_bytes.sublist(0, 2));
+        final resume = _Http(rejected);
+        final restart = _Http(_Response(200, _bytes));
+        final requests = [resume, restart];
+        final transfer = ReleaseClient(client: () => requests.removeAt(0));
+        final progress = <int>[];
+        await transfer.download(_item(_android), file, progress.add);
+        expect(progress.first, 2);
+        expect(progress.last, _bytes.length);
+        expect(resume.request.headers.value('range'), 'bytes=2-');
+        expect(restart.request.headers.value('range'), isNull);
+        expect(restart.uri, resume.uri);
+        expect(restart.request.followRedirects, isFalse);
+        expect(await file.readAsBytes(), _bytes);
+      }
+    },
+  );
+
+  test(
+    'failed full retry keeps the saved prefix for the next resume',
+    () async {
+      final file = File('${root.path}/update.apk');
+      final prefix = _bytes.sublist(0, 2);
+      for (final failure in [
+        _Response(416, []),
+        _Response(302, []),
+        _Response(200, [7], declaredLength: -1),
+      ]) {
+        await file.writeAsBytes(prefix);
+        final requests = [_Http(_Response(416, [])), _Http(failure)];
+        final transfer = ReleaseClient(client: () => requests.removeAt(0));
+        await expectLater(
+          transfer.download(_item(_android), file, (_) {}),
+          throwsA(isA<HttpException>()),
+        );
+        expect(requests, isEmpty);
+        expect(await file.readAsBytes(), prefix);
+        final valid = _Response(206, _bytes.sublist(2))
+          ..headers.set('content-range', 'bytes 2-3/4');
+        final retry = _Http(valid);
+        await ReleaseClient(
+          client: () => retry,
+        ).download(_item(_android), file, (_) {});
+        expect(retry.request.headers.value('range'), 'bytes=2-');
+        expect(await file.readAsBytes(), _bytes);
+      }
+    },
+  );
+
+  test(
     'pause, invalid offset, and checksum failure never admit corrupt bytes',
     () async {
       final file = File('${root.path}/update.apk');
@@ -339,6 +406,90 @@ void main() {
       expect(calls, ['info', 'verify']);
     },
   );
+
+  test(
+    'manual refresh keeps a matching transfer and resets a replacement',
+    () async {
+      final c = controller();
+      await c.check();
+      client.pauseAfterPrefix = true;
+      await c.download();
+      time = time.add(const Duration(days: 1));
+      await c.check();
+      expect(client.checks, 1);
+      await c.check(manual: true);
+      expect(c.stage, UpdateStage.paused);
+      expect(c.downloaded, 2);
+      client.pauseAfterPrefix = false;
+      final resumed = c.download();
+      expect(c.downloaded, 2);
+      await resumed;
+      time = time.add(const Duration(days: 1));
+      await c.check();
+      expect(client.checks, 2);
+      await c.check(manual: true);
+      expect(c.stage, UpdateStage.ready);
+      expect(c.downloaded, _bytes.length);
+      client.fail = true;
+      await c.check(manual: true);
+      expect(c.issue, UpdateIssue.check);
+      expect(c.stage, UpdateStage.ready);
+      expect(c.downloaded, _bytes.length);
+      client.fail = false;
+      final replacement = _feed(_android);
+      (replacement['download'] as Map)['sha256'] = 'f' * 64;
+      client.next = AppRelease.parse(jsonEncode(replacement), _android);
+      await c.check(manual: true);
+      expect(c.stage, UpdateStage.idle);
+      expect(c.downloaded, 0);
+      await c.install();
+      expect(calls, ['info', 'verify']);
+    },
+  );
+
+  test('a rejected package is cleaned up before a retry can start', () async {
+    final c = controller();
+    await c.check();
+    final cleaning = Completer<void>();
+    final cleanup = Completer<Directory>();
+    var opens = 0;
+    cache = () async {
+      if (++opens != 2) return root;
+      cleaning.complete();
+      return cleanup.future;
+    };
+    reject = 'invalid';
+    final first = c.download();
+    await cleaning.future.timeout(const Duration(seconds: 5));
+    reject = null;
+    final retry = c.download();
+    final blocked = c.working;
+    cleanup.complete(root);
+    await Future.wait([first, retry]);
+    expect(blocked, isTrue);
+    expect(calls, ['info', 'verify']);
+    expect(c.issue, UpdateIssue.invalid);
+    expect(c.downloaded, 0);
+    await c.download();
+    expect(c.stage, UpdateStage.ready);
+  });
+
+  test('cache unavailability during cleanup does not block retries', () async {
+    final c = controller();
+    await c.check();
+    var opens = 0;
+    cache = () async {
+      if (++opens == 2) throw PlatformException(code: 'unavailable');
+      return root;
+    };
+    reject = 'invalid';
+    await c.download();
+    expect(c.stage, UpdateStage.idle);
+    expect(c.issue, UpdateIssue.invalid);
+    reject = null;
+    await c.download();
+    expect(c.stage, UpdateStage.ready);
+  });
 
   test('skipping a paused update allows daily and manual checks', () async {
     final c = controller();

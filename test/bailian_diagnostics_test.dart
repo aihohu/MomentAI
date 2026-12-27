@@ -44,15 +44,19 @@ void main() {
   late _Socket socket;
   late BailianTask task;
   late List<SpeechUsage> receipts;
+  late List<(int, int, String)> sentences;
   late bool rejected;
 
   setUp(() {
     socket = _Socket();
     receipts = [];
+    sentences = [];
     task = BailianTask(
       onUsage: receipts.add,
       onReady: () {},
-      onSentence: (_, _, _, _) {},
+      onSentence: (start, end, text, isFinal) {
+        if (isFinal) sentences.add((start, end, text));
+      },
       onClose: ({required clean, required credentialsRejected}) {
         rejected = credentialsRejected;
       },
@@ -69,6 +73,65 @@ void main() {
       },
     }),
   );
+
+  test('a final without a sentence end uses the last timed word', () async {
+    await task.open(
+      BailianConnection(
+        target.endpoint,
+        target.key,
+        modelId: bailianParaformerModel,
+      ),
+      (_) async => socket,
+    );
+    emit('task-started');
+    await Future<void>.delayed(Duration.zero);
+    expect(task.send(32000, Uint8List(32000)), isTrue);
+    void result(int start, int? end, Object? words) {
+      socket.input.add(
+        jsonEncode({
+          'header': {'event': 'result-generated', 'task_id': receipts.first.id},
+          'payload': {
+            'output': {
+              'sentence': {
+                'begin_time': start,
+                'end_time': end,
+                'sentence_end': true,
+                'text': 'segment $start',
+                'words': words,
+              },
+            },
+          },
+        }),
+      );
+    }
+
+    result(0, null, []);
+    result(10, null, 'invalid');
+    result(20, null, [
+      {'end_time': 10},
+    ]);
+    result(40, null, [
+      {'end_time': 1200},
+    ]);
+    for (var i = 0; i < 2; i++) {
+      result(170, null, [
+        {'begin_time': 170, 'end_time': 295},
+        {'begin_time': 711, 'end_time': 920},
+      ]);
+    }
+    result(920, 980, [
+      {'end_time': 1000},
+    ]);
+    await Future<void>.delayed(Duration.zero);
+    task.finish();
+    emit('task-finished');
+    await task.done.future;
+    expect(sentences, [
+      (34720, 46720, 'segment 170'),
+      (46720, 47680, 'segment 920'),
+    ]);
+    expect(receipts.last.status, SpeechAttemptStatus.complete);
+  });
 
   for (final (code, expected, reject) in [
     ('InvalidApiKey', SpeechFailureCode.invalidApiKey, true),
@@ -126,6 +189,32 @@ void main() {
     expect(rejected, isTrue);
     expect(receipts.last.failure?.code, SpeechFailureCode.http403);
     expect(jsonEncode(receipts.last.toJson()), isNot(contains('private')));
+  });
+
+  test(
+    'workspace digits in a lookup failure do not block reconnection',
+    () async {
+      const host = 'ws-401.cn-beijing.maas.aliyuncs.com';
+      await task.open(
+        target,
+        (_) async => throw const SocketException("Failed host lookup: '$host'"),
+      );
+      expect(rejected, isFalse);
+      expect(receipts.last.failure?.reason, SpeechFailureReason.connection);
+      expect(receipts.last.failure?.code, isNull);
+      expect(jsonEncode(receipts.last.toJson()), isNot(contains(host)));
+    },
+  );
+
+  test('legacy handshake errors keep only the explicit HTTP status', () async {
+    await task.open(
+      target,
+      (_) async => throw const WebSocketException(
+        "Connection to 'ws-401.cn-beijing.maas.aliyuncs.com' failed, HTTP status code: 403",
+      ),
+    );
+    expect(rejected, isTrue);
+    expect(receipts.last.failure?.code, SpeechFailureCode.http403);
   });
 
   test('a malformed response never persists the response body', () async {
