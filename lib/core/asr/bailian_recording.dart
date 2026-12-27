@@ -13,6 +13,9 @@ import '../session/recording_ports.dart';
 import 'bailian_settings.dart';
 import 'bailian_task.dart';
 import 'speech_usage.dart';
+import 'transcription_provider.dart' show TranscriptPartial;
+
+part 'bailian_fallback.dart';
 
 enum BailianStatus { connecting, live, reconnecting, checkSettings, paused }
 
@@ -26,6 +29,7 @@ class BailianRecording extends ChangeNotifier {
     this.saveUsage,
     this.localWorkerActive,
     this.retryDelay = const Duration(seconds: 1),
+    this.fallbackDelay = const Duration(seconds: 3),
   });
   final CloudRecordingPort bridge;
   final BailianSettings settings;
@@ -37,7 +41,26 @@ class BailianRecording extends ChangeNotifier {
   String? _revokedSession;
   String? _changingSession;
 
-  bool get canUseLocal => localModelReady?.call() == true;
+  final Duration fallbackDelay;
+  PrepareLocal? _prepare;
+  void attachFallback(PrepareLocal prepare) => _prepare = prepare;
+  bool get hasAutomaticFallback => _active?.fallback != null;
+  bool get automaticLocal => _active?.fallback?.active ?? false;
+  bool get fallbackExtended => _active?.fallback?.extended ?? false;
+  bool get fallbackUnavailable => _active?.fallback?.unavailable ?? false;
+  List<LocalWindow> localWindows(String sessionId) {
+    final rec = _active;
+    if (rec == null || rec.id != sessionId || rec.fallback == null) {
+      return const [];
+    }
+    return List.unmodifiable(rec.fallback!.windows);
+  }
+
+  void localFailed(String sessionId) {
+    if (_active?.id == sessionId) _active?.fallback?.workerFailed();
+  }
+
+  bool get canUseLocal => automaticLocal || localModelReady?.call() == true;
   bool get changingRoute => _changingSession != null;
   bool isAuthorized(String sessionId) => _authorizedSession == sessionId;
 
@@ -71,19 +94,21 @@ class BailianRecording extends ChangeNotifier {
     required bool useLocal,
   }) async {
     final id = snapshot.sessionId;
-    if (_changingSession != null ||
+    if ((_active != null && _active!.id != id) ||
+        _changingSession != null ||
         !snapshot.bailianRealtime ||
         !snapshot.canStop ||
         (useLocal && !canUseLocal)) {
       return;
     }
+    final keepLocal = useLocal || automaticLocal;
     _changingSession = id;
     _revokedSession = id;
     _authorizedSession = null;
     if (_active?.id == id) _active!.suspend(requested: true);
     notifyListeners();
     try {
-      await bridge.stopCloudAudio(id, useLocal: useLocal);
+      await bridge.stopCloudAudio(id, useLocal: keepLocal);
     } finally {
       _changingSession = null;
       notifyListeners();
@@ -100,7 +125,75 @@ class BailianRecording extends ChangeNotifier {
   StreamSubscription<dynamic>? _frames;
 
   BailianStatus get status => _active?.status ?? BailianStatus.paused;
-  String get partial => _active?.draft?.text ?? '';
+  String get partial =>
+      _active?.fallback?.interruptedDraft?.text ??
+      localPartial?.text ??
+      _active?.draft?.text ??
+      '';
+  TranscriptPartial? get localPartial =>
+      automaticLocal && _authorizedSession == _active?.id
+      ? _active?.fallback?.draft
+      : null;
+
+  void updateLocalPartial(TranscriptPartial value) {
+    final active = _active;
+    final local = active?.fallback;
+    if (active == null ||
+        active.id != value.sessionId ||
+        !isAuthorized(active.id) ||
+        local == null ||
+        !local.active ||
+        value.startSample < local.windows.last.start ||
+        value.endSample <= value.startSample ||
+        value.text.trim().isEmpty) {
+      return;
+    }
+    if (active.recentFinals.containsKey(value.startSample)) return;
+    local.draft = value;
+    // A worker acknowledgement only means audio was consumed. Keep the
+    // visible sentence until its replacement covers the same audio.
+    final pending = local.interruptedDraft;
+    if (pending != null && value.endSample >= pending.endSample) {
+      local.interruptedDraft = null;
+    }
+    notifyListeners();
+  }
+
+  void localFinal(TranscriptSegment segment) {
+    final rec = _active;
+    if (rec == null ||
+        segment.sessionId != rec.id ||
+        segment.directory != rec.directory ||
+        !segment.isFinal ||
+        rec.fallback == null) {
+      return;
+    }
+    final route = rec.fallback!;
+    if (route.draft?.startSample == segment.startSample) route.draft = null;
+    if (route.drainingDraft?.startSample == segment.startSample) {
+      route.drainingDraft = null;
+    }
+    rec.rememberFinal(
+      TimelineItem.fromMap({
+        ...segment.toMap(),
+        'kind': 'transcript',
+        'sampleOffset': segment.startSample,
+      }),
+    );
+    final pending = route.interruptedDraft;
+    if (pending != null && segment.endSample >= pending.endSample) {
+      route.interruptedDraft = null;
+    }
+    notifyListeners();
+  }
+
+  void localDrained(String id, int end) {
+    final route = _active?.fallback;
+    final pending = route?.drainingDraft;
+    if (_active?.id != id || pending == null || pending.endSample > end) return;
+    route!.drainingDraft = null;
+    notifyListeners();
+  }
 
   /// Native history is authoritative. The short live tail bridges the interval
   /// between the sentence ending, the audio watermark, and the next UI read.
@@ -111,11 +204,54 @@ class BailianRecording extends ChangeNotifier {
     final active = _active;
     if (active == null || active.id != sessionId) return history;
     final tail = Map.of(active.recentFinals);
-    final draft = active.draft;
-    if (draft != null) tail[draft.sampleOffset] = draft;
+    final route = active.fallback;
+    final interrupted = route?.interruptedDraft;
+    if (interrupted != null && route!.active) {
+      // A long cloud preview may become several shorter local sentences.
+      // Swap them in together, without flashing just the first sentence.
+      // Only defer new overlapping text, never prior history or annotations.
+      final start = route.windows.last.start;
+      bool replacing(TimelineItem row) =>
+          row.isTranscript &&
+          !row.isBailianFinal &&
+          row.sampleOffset >= start &&
+          row.endSample > interrupted.sampleOffset &&
+          row.endSample < interrupted.endSample;
+      tail.removeWhere((_, row) => replacing(row));
+      if (history.any(replacing)) {
+        history = history.where((row) => !replacing(row)).toList();
+      }
+    }
+    final draft = interrupted ?? active.draft;
+    if (draft != null) tail[draft.sampleOffset] ??= draft;
+    final local = interrupted == null ? localPartial : null;
+    final draining = active.fallback?.drainingDraft;
+    for (final part in [draining, local].nonNulls) {
+      tail[part.startSample] ??= TimelineItem.fromMap({
+        'kind': 'transcript',
+        'type': 'liveDraft',
+        'sampleOffset': part.startSample,
+        'endSample': part.endSample,
+        'segmentId': 'local_${sessionId}_${part.startSample}',
+        'text': part.text,
+      });
+    }
     if (tail.isEmpty) return history;
     for (final row in history.reversed) {
-      if (row.isTranscript && tail[row.sampleOffset]?.eventId == row.eventId) {
+      if (row.isTranscript &&
+          (row.sampleOffset == local?.startSample ||
+              row.sampleOffset == draining?.startSample ||
+              row.sampleOffset == interrupted?.sampleOffset ||
+              tail[row.sampleOffset]?.eventId == row.eventId)) {
+        if (row.sampleOffset == local?.startSample) {
+          active.fallback?.draft = null;
+        }
+        if (row.sampleOffset == draining?.startSample) {
+          active.fallback?.drainingDraft = null;
+        }
+        if (row.sampleOffset == interrupted?.sampleOffset) {
+          active.fallback?.interruptedDraft = null;
+        }
         tail.remove(row.sampleOffset);
         active.recentFinals.remove(row.sampleOffset);
       }
@@ -142,7 +278,14 @@ class BailianRecording extends ChangeNotifier {
   }
 
   bool get saveFailed =>
-      _active?.saveFailed ?? _unwrittenGaps.containsKey(_lastClosedDirectory);
+      _active?.saveFailed == true ||
+      _unwrittenGaps.containsKey(_active?.directory ?? _lastClosedDirectory);
+
+  void rememberUnwrittenGap(String directory, GapRange gap) {
+    if (gap.start < gap.end) {
+      (_unwrittenGaps[directory] ??= <GapRange>{}).add(gap);
+    }
+  }
 
   // If even the gap event could not be saved, keep its coordinates (never
   // audio or text) until storage recovers. Detail, AI and local ASR must all
@@ -216,7 +359,9 @@ class BailianRecording extends ChangeNotifier {
 
   void suspend(String sessionId) {
     final active = _active;
-    if (active?.id == sessionId) active!.suspend(requested: true);
+    if (active?.id == sessionId) {
+      active!.suspend(requested: true, userAction: true);
+    }
   }
 
   void restoreAfterFailedAction(CaptureSnapshot snapshot) {
@@ -271,6 +416,26 @@ class BailianRecording extends ChangeNotifier {
     final active = rec!;
     // A native snapshot may precede the user-authorized start reply.
     active.config ??= grant;
+    final prepare = _prepare;
+    // Temporary Bailian selections are offered when the chosen on-device
+    // model is missing. They have no authorized automatic switching path.
+    if (grant != null &&
+        !grant.temporarySelection &&
+        settings.autoFallback &&
+        prepare != null) {
+      final wasEnabled = settings.enabled;
+      active.fallback ??= _LocalFallback(
+        active,
+        prepare,
+        () =>
+            _active == active &&
+            isAuthorized(active.id) &&
+            (!wasEnabled || settings.enabled) &&
+            settings.isConfirmedTarget(grant),
+        fallbackDelay,
+        localWorkerActive,
+      );
+    }
     active.advanceWater(
       max(snapshot.committedSamples, snapshot.committedChunk?.endSample ?? 0),
     );
@@ -279,7 +444,10 @@ class BailianRecording extends ChangeNotifier {
         _authorizedSession == active.id) {
       _authorizedSession = null;
     }
-    if (localFrom != null) active.closeCoverage(localFrom);
+    if (localFrom != null) {
+      active.fallback?.closeAt(localFrom);
+      active.closeCoverage(localFrom);
+    }
     if (terminal) {
       if (_authorizedSession == active.id) _authorizedSession = null;
       _lastClosed = active.id;
@@ -287,6 +455,10 @@ class BailianRecording extends ChangeNotifier {
       return _finish(
         active,
         min(active.water, localFrom ?? active.water),
+        normalStop:
+            snapshot.state == 'completed' &&
+            snapshot.cloudStoppedAtSample == null &&
+            active.hold,
         onUnsavedTranscript: onUnsavedTranscript,
       ).whenComplete(() {
         if (_active == active) {
@@ -301,6 +473,7 @@ class BailianRecording extends ChangeNotifier {
       active.suspend();
       if (snapshot.state == 'paused' || snapshot.state == 'interrupted') {
         active.hold = false;
+        active._stoppingTask = null;
       }
     }
     return Future.value();
@@ -309,13 +482,17 @@ class BailianRecording extends ChangeNotifier {
   Future<void> _finish(
     _Recording recording,
     int committed, {
+    bool normalStop = false,
     VoidCallback? onUnsavedTranscript,
   }) async {
     final missing = await recording.end(
       committed,
+      normalStop: normalStop,
       onUnsavedTranscript: onUnsavedTranscript,
     );
-    if (missing.isNotEmpty) _unwrittenGaps[recording.directory] = missing;
+    for (final gap in missing) {
+      rememberUnwrittenGap(recording.directory, gap);
+    }
   }
 
   @override
@@ -368,6 +545,13 @@ class _Recording {
   BailianStatus status = BailianStatus.paused;
   TimelineItem? draft;
   final recentFinals = <int, TimelineItem>{};
+
+  void rememberFinal(TimelineItem item) {
+    recentFinals[item.sampleOffset] = item;
+    // The view may stay closed for hours. Persisted history is read on return.
+    if (recentFinals.length > 32) recentFinals.remove(recentFinals.keys.first);
+  }
+
   bool running = false, hold = false, rejected = false, saveFailed = false;
   int water = 0, nextSample = 0, failures = 0;
   int _reconnections = 0;
@@ -375,6 +559,8 @@ class _Recording {
   int _gapEnd = 0;
   final _tasks = <BailianTask>{};
   BailianTask? current;
+  BailianTask? _stoppingTask;
+  _LocalFallback? fallback;
   Timer? _retry;
   // Only the initial handshake may buffer up to one second. Reconnection
   // starts with fresh microphone input and never replays offline audio.
@@ -407,12 +593,17 @@ class _Recording {
 
   void resume() {
     if (running) return;
+    _stoppingTask = null;
     running = true;
+    fallback?.resume();
     _open();
   }
 
-  void _open({bool retry = false}) {
+  void _open({bool retry = false, bool returning = false}) {
     if (!running || current != null) return;
+    final route = fallback;
+    if (route?.active == true && !returning) return;
+    if (route != null && !route.allowed()) return;
     final target = config;
     if (rejected || target == null) {
       _setStatus(BailianStatus.checkSettings);
@@ -434,6 +625,11 @@ class _Recording {
             },
       onReady: () {
         if (current != task || !running) return;
+        if (route != null && !route.allowed()) {
+          suspend(requested: true);
+          return;
+        }
+        route?.cloudReady(retry: retry);
         for (final (start, bytes) in _openingFrames.toList()) {
           if (!task.send(start, bytes)) _gap(start, start + bytes.length ~/ 2);
         }
@@ -450,13 +646,7 @@ class _Recording {
             'segmentId': 'bailian_${id}_$start',
             'text': text,
           });
-          if (finalSentence) {
-            recentFinals[start] = item;
-            // The view may stay closed for hours; persisted history is read on return.
-            if (recentFinals.length > 32) {
-              recentFinals.remove(recentFinals.keys.first);
-            }
-          }
+          if (finalSentence) rememberFinal(item);
           if (current == task) draft = finalSentence ? null : item;
           changed();
         }
@@ -483,6 +673,7 @@ class _Recording {
       },
       onClose: ({required clean, required credentialsRejected}) {
         _tasks.remove(task);
+        if (!clean && _stoppingTask == task) _stoppingTask = null;
         if (!clean && task.firstSample != null) {
           _gap(max(task.finalEnd, task.firstSample!), task.sentEnd);
         }
@@ -492,6 +683,9 @@ class _Recording {
         }
         current = null;
         _discardOpening();
+        if (running && route != null && !route.unavailable && draft != null) {
+          route.interruptedDraft = draft;
+        }
         draft = null;
         rejected |= credentialsRejected;
         if (running) {
@@ -499,7 +693,8 @@ class _Recording {
           _setStatus(
             rejected ? BailianStatus.checkSettings : BailianStatus.reconnecting,
           );
-          if (!rejected) {
+          fallback?.connectionFailed(timedOut: task.timedOut);
+          if (!rejected && fallback?.active != true) {
             _retry = Timer(
               retryDelay * (1 << min(failures - 1, 4)),
               () => _open(retry: true),
@@ -515,6 +710,13 @@ class _Recording {
 
   void frame(int start, Uint8List bytes) {
     if (bytes.isEmpty || bytes.length.isOdd || start < nextSample) return;
+    // The native recorder can still have packets in flight after a user
+    // action. Reconcile against committed audio, never forward those packets.
+    if (_stoppingTask != null) return;
+    if (fallback?.active == true) {
+      nextSample = start + bytes.length ~/ 2;
+      return;
+    }
     if (start > nextSample) {
       // Joining two discontinuous microphone ranges on the same connection
       // would shift every following sentence to the wrong playback position.
@@ -529,6 +731,7 @@ class _Recording {
     final task = current;
     if (running && task != null && task.ready && task.send(start, bytes)) {
       failures = 0;
+      fallback?.cloudProgress(task);
       _flushGap();
     } else if (running &&
         task != null &&
@@ -573,9 +776,19 @@ class _Recording {
     task?.finish();
   }
 
-  void suspend({bool requested = false}) {
+  void suspend({bool requested = false, bool userAction = false}) {
+    fallback?.suspend();
     if (requested) hold = true;
     if (!running && current == null) return;
+    final task = current;
+    if (userAction &&
+        task != null &&
+        task.ready &&
+        task.firstSample != null &&
+        task.sentEnd == nextSample &&
+        _gapStart == null) {
+      _stoppingTask = task;
+    }
     running = false;
     _stopTask();
     _flushGap();
@@ -584,6 +797,7 @@ class _Recording {
 
   void loseFeed() {
     if (!running) return;
+    fallback?.suspend();
     _stopTask();
     running = false;
     _setStatus(BailianStatus.reconnecting);
@@ -591,11 +805,20 @@ class _Recording {
 
   Future<Set<GapRange>> end(
     int committed, {
+    required bool normalStop,
     VoidCallback? onUnsavedTranscript,
   }) async {
+    fallback?.closeAt(committed);
     suspend();
     await Future.wait(_tasks.map((task) => task.done.future).toList());
-    _gap(nextSample, committed);
+    // Only a clean, user-initiated stop may leave a sub-frame capture tail.
+    // Never suppress gaps from a dropped socket, failed write or earlier audio.
+    const maxStopTail = 20 * 16; // 20 ms at 16 kHz.
+    if (!normalStop ||
+        _stoppingTask?.sentEnd != nextSample ||
+        committed - nextSample > maxStopTail) {
+      _gap(nextSample, committed);
+    }
     _flushGap();
     advanceWater(committed);
     await Future.wait([_writes, _usageWrites]);
@@ -630,6 +853,7 @@ class _Recording {
   }
 
   void detach() {
+    fallback?.suspend();
     changed = () {};
     running = false;
     _retry?.cancel();
@@ -656,6 +880,7 @@ class _Recording {
     if (start == null) return;
     _gapStart = null;
     _gapEnd = 0;
+    if (end <= start) return;
     final range = (start: start, end: end);
     _queue(range, () => _commitGap(bridge, directory, range));
   }
@@ -675,6 +900,7 @@ class _Recording {
 
   void advanceWater(int committed) {
     water = max(water, committed);
+    if (fallback?.active == true) nextSample = max(nextSample, water);
     final ready = _pendingWrites
         .where((item) => item.range.end <= water)
         .toList();

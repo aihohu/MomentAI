@@ -158,7 +158,8 @@ class UpdateController extends ChangeNotifier {
           'checked': _checked?.toIso8601String(),
           'skip': _skip,
           'reminded': _reminded,
-          if (available) 'offer': release!.encode(),
+          if (available && issue != UpdateIssue.check)
+            'offer': release!.encode(),
         }),
         flush: true,
       );
@@ -219,6 +220,8 @@ class UpdateController extends ChangeNotifier {
       _notify();
       return;
     }
+    final previous = release;
+    var nextStage = stage;
     stage = UpdateStage.checking;
     issue = null;
     _notify();
@@ -230,13 +233,24 @@ class UpdateController extends ChangeNotifier {
       if (_disposed) return;
       _accept(item);
       if (manual) _reminded = item.id;
-      downloaded = 0;
+      if (!available ||
+          previous == null ||
+          previous.id != item.id ||
+          previous.bytes != item.bytes ||
+          previous.sha256Hex != item.sha256Hex) {
+        nextStage = UpdateStage.idle;
+        downloaded = 0;
+      }
     } catch (_) {
-      status = null;
-      release = null;
+      // An offline refresh must not discard an existing pause or verified APK.
+      if (nextStage == UpdateStage.idle) {
+        status = null;
+        release = null;
+        downloaded = 0;
+      }
       issue = UpdateIssue.check;
     } finally {
-      stage = UpdateStage.idle;
+      stage = nextStage;
       await _save();
       _notify();
     }
@@ -255,8 +269,8 @@ class UpdateController extends ChangeNotifier {
         '${directory.path}/${item.build}-${item.sha256Hex}.apk',
       );
       if (await file.exists()) await file.delete();
-    } on FileSystemException {
-      // Verification remains mandatory even if the OS did not release the file.
+    } on Exception {
+      // The platform cache may be unavailable. Every retry must verify again.
     }
   }
 
@@ -269,7 +283,7 @@ class UpdateController extends ChangeNotifier {
       return;
     }
     issue = null;
-    downloaded = 0;
+    if (stage != UpdateStage.paused) downloaded = 0;
     _pauseRequested = false;
     stage = UpdateStage.downloading;
     _notify();
@@ -295,13 +309,16 @@ class UpdateController extends ChangeNotifier {
     } on DownloadPaused {
       stage = UpdateStage.paused;
     } catch (error) {
-      stage = UpdateStage.idle;
-      issue =
+      final invalid =
           error is InvalidPackage ||
-              error is PlatformException && error.code == 'invalid'
-          ? UpdateIssue.invalid
-          : UpdateIssue.download;
-      if (issue == UpdateIssue.invalid) await _discardInvalid(item);
+          error is PlatformException && error.code == 'invalid';
+      // Keep retries blocked until cleanup can no longer delete the next file.
+      if (invalid) {
+        await _discardInvalid(item);
+        downloaded = 0;
+      }
+      issue = invalid ? UpdateIssue.invalid : UpdateIssue.download;
+      stage = UpdateStage.idle;
     }
     _notify();
   }
@@ -328,7 +345,10 @@ class UpdateController extends ChangeNotifier {
     } catch (_) {
       issue = UpdateIssue.install;
     }
-    if (issue == UpdateIssue.invalid) await _discardInvalid(release!);
+    if (issue == UpdateIssue.invalid) {
+      await _discardInvalid(release!);
+      downloaded = 0;
+    }
     stage = issue == UpdateIssue.invalid ? UpdateStage.idle : UpdateStage.ready;
     _notify();
   }

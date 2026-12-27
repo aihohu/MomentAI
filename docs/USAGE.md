@@ -22,11 +22,16 @@ recompressed, encrypted, split archives and files over 2 GiB are unsupported.
 
 - **On-device transcription** uses models on your device. Manage downloads under **Settings → On-device speech models**. Downloads contact the model host. With Bailian selected, **On-device default** identifies the model to use when you switch back.
 - **Bailian live transcription** sends microphone audio to Bailian after you select the connection in **Settings → Live transcription** and authorize it. Pausing stops transmission. The original audio stays on your device. If you skip future prompts for this connection, you can restore them in its settings.
-- **Stop sending audio** stops further streaming for this recording. Audio already sent cannot be recalled. After a disconnect, streaming resumes with new audio only.
-- **On-device refinement** preserves final Bailian text. If you switch to on-device transcription mid-recording, only the on-device portion is refined.
+- **Mixed languages** is available for Beijing connections under **Settings → Live transcription**. Keep **Auto-detect** or choose Chinese, English, Japanese, Cantonese, Korean, German, French or Russian. The selection appears beside the model and does not change on-device or post-recording transcription.
+- **Use device if Bailian fails** is on by default under **Settings → Live transcription**. During an outage, the app tries your installed on-device default. Language support depends on that model. Recording continues even if the model is unavailable.
+- **During the switch**, the device tries to transcribe up to the last 60 seconds of consecutive audio without final text. The timeline preview may change as results arrive. This audio is never resent to Bailian.
+- **Returning to Bailian** involves periodic checks of the original connection without sending audio. After 30 seconds of stable connectivity, streaming resumes with new audio only once the service is ready. Starting with the fifth automatic switch to the device in one recording, the connection must remain stable for five minutes. Failed reconnection attempts do not count as switches. Five uninterrupted minutes of Bailian streaming reset the count.
+- **Stay on device** or **Stop sending audio** prevents automatic uploads from resuming for this recording. Audio already sent cannot be recalled.
+- **On-device refinement** preserves final Bailian text and live text from earlier on-device intervals. If you finish on the device, only the last continuous on-device interval is automatically refined.
 - **Transcript gaps** appear on the timeline. On save, if SenseVoice is installed and pending gaps total at most two minutes, the app tries to fill gaps of up to 30 seconds each on your device. For remaining gaps, choose **Transcribe this gap** on the timeline.
 - **Transcription diagnostics** stay with the recording on your device. They include the Bailian retry count and, for failed tasks, the time, stage, reason, and any recognized error code. They exclude audio, transcripts, keys, and raw server messages. Exports omit diagnostics.
 - **Post-recording language** sets a language preference for recognizing saved audio. AI summaries use existing text.
+- **AI summaries** can be scrolled while they are being generated. Tap **Stop generating** above the player to stop. When you regenerate a summary, the last complete version remains available.
 
 Keys use platform secure storage.
 `.momentai` excludes keys, model files, AI conversations, and app settings.
@@ -57,6 +62,8 @@ standard request information. Manual checks still work when automatic checks are
   the app checks the file, package identity, build number and signer. Tap Install and follow the system
   prompts. If asked, allow installation from this source, return and tap Install again.
   A browser download is also available.
+  Starting with 0.2.3, you can check again while a download is paused or ready to install.
+  A failed check preserves your progress. If the package is unchanged, you can resume or install it.
 - Export important recordings first. If installation fails, keep the app installed and its data intact.
 
 ## Permissions and a first recording

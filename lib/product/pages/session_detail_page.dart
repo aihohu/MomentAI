@@ -109,7 +109,7 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
   late final AiServices _aiServices;
   late final AiDocumentStore _aiDocumentStore;
   late final AiSessionEngine _aiEngine;
-  StreamSubscription<void>? _aiSubscription;
+  StreamSubscription<Object>? _aiSubscription;
   var _aiOpen = false;
   var _openingLegacyCitation = false;
   var _aiSummaryBusy = false;
@@ -260,9 +260,21 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
           widget.session.sessionId,
           _aiDocumentStore,
         );
-    _aiSubscription = _aiEngine.changes.listen((_) {
-      if (mounted) setState(() {});
-    });
+    // The summary pane owns the live text. Rebuild the surrounding detail
+    // and player only when one of their controls actually changes.
+    _aiSubscription = _aiEngine.changes
+        .map(
+          (_) => (
+            _aiEngine.busy,
+            _aiEngine.dirty,
+            _aiEngine.runningSummary?.id,
+            _aiEngine.document.conversations.isNotEmpty,
+          ),
+        )
+        .distinct()
+        .listen((_) {
+          if (mounted) setState(() {});
+        });
     _session = widget.session;
     widget.coordinator.addListener(_syncSessionTitle);
     widget.gateway.gapRepairs?.addListener(_onGapRepair);
@@ -985,6 +997,9 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
                       ],
                     ),
                   ),
+                  if (_selectedView == RecordContentView.aiSummary &&
+                      _aiEngine.runningSummary != null)
+                    _SummaryProgressBar(onStop: _aiEngine.cancel),
                 ],
               ),
             ),
@@ -2365,6 +2380,76 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
         SnackBar(content: Text(l10n.couldNotDeleteOriginalContentIsPreserved)),
       );
     }
+  }
+}
+
+class _SummaryProgressBar extends StatelessWidget {
+  const _SummaryProgressBar({required this.onStop});
+
+  final VoidCallback onStop;
+
+  @override
+  Widget build(BuildContext context) {
+    final strings = context.strings;
+    return SafeArea(
+      top: false,
+      bottom: false,
+      child: Padding(
+        padding: const EdgeInsetsDirectional.only(
+          start: ProductMetrics.gutter,
+          end: ProductMetrics.inlineGap,
+        ),
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final style = Theme.of(context).textTheme.bodyMedium;
+            final labelWidth = TextPainter.computeWidth(
+              text: TextSpan(text: strings.generating, style: style),
+              textScaler: MediaQuery.textScalerOf(context),
+              textDirection: Directionality.of(context),
+            );
+            // Favor the full action label on narrow screens and large type.
+            final compact =
+                labelWidth >
+                (constraints.maxWidth -
+                        ProductMetrics.iconSmall -
+                        ProductMetrics.inlineGap) /
+                    3;
+            return Row(
+              children: [
+                SizedBox.square(
+                  dimension: ProductMetrics.iconSmall,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    semanticsLabel: compact ? strings.generating : null,
+                  ),
+                ),
+                const SizedBox(width: ProductMetrics.inlineGap),
+                if (!compact) Text(strings.generating, style: style),
+                Expanded(
+                  child: Align(
+                    alignment: AlignmentDirectional.centerEnd,
+                    child: TextButton.icon(
+                      key: const Key('ai-stop'),
+                      onPressed: onStop,
+                      style: TextButton.styleFrom(
+                        minimumSize: const Size.square(
+                          ProductMetrics.touchTarget,
+                        ),
+                      ),
+                      icon: const Icon(
+                        Icons.stop_rounded,
+                        size: ProductMetrics.icon,
+                      ),
+                      label: Text(strings.stopGenerating),
+                    ),
+                  ),
+                ),
+              ],
+            );
+          },
+        ),
+      ),
+    );
   }
 }
 

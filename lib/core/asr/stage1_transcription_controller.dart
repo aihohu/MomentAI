@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
 import 'package:momentai/l10n/app_localization.dart';
 
+import '../../domain/audio/committed_audio_chunk.dart';
 import '../../domain/session/capture_snapshot.dart';
 import '../../domain/timeline/timeline_item.dart';
 import '../../domain/timeline/transcription_gap.dart';
@@ -14,6 +15,8 @@ import 'full_text_refinement_service.dart';
 import 'gap_repair.dart';
 import 'post_transcription.dart';
 import 'transcription_provider.dart';
+
+part 'fallback_transcription.dart';
 
 class Stage1TranscriptionController extends ChangeNotifier {
   Stage1TranscriptionController({
@@ -103,8 +106,10 @@ class Stage1TranscriptionController extends ChangeNotifier {
   int? _catchUpFromSample;
   String? _localWorkerSession;
   int _localBoundary = 0;
+  _FallbackTranscription? _fallback;
   bool isLocalWorkerActive(String sessionId) =>
-      _localWorkerSession == sessionId &&
+      (_localWorkerSession == sessionId ||
+          (_fallback?.sessionId == sessionId && _fallback!.started)) &&
       workerState.status == TranscriptionWorkerStatus.transcribing;
 
   bool _disposed = false;
@@ -142,8 +147,16 @@ class Stage1TranscriptionController extends ChangeNotifier {
   }
 
   Future<void> _initializeOnce() async {
+    bailian?.attachFallback(_prepareFallback);
     bailian?.listen();
+    String? endedCloudSession;
     _runtimeSubscription = bridge.events.listen((snapshot) {
+      // A native status refresh can repeat the terminal snapshot before
+      // the cloud task drains. Schedule the last local ranges only once.
+      if (snapshot.bailianRealtime && snapshot.sessionId.isNotEmpty) {
+        if (snapshot.sessionId == endedCloudSession) return;
+        if (!snapshot.isActiveCapture) endedCloudSession = snapshot.sessionId;
+      }
       if (snapshot.isActiveCapture &&
           snapshot.sessionId.isNotEmpty &&
           _latestCapture != snapshot.sessionId) {
@@ -163,8 +176,13 @@ class Stage1TranscriptionController extends ChangeNotifier {
               },
             )
           : null;
+      // Freeze route boundaries with their native audio event. Processing may
+      // lag a subsequent handover or even the beginning of another capture.
+      final windows = cloudWrites == null
+          ? const <LocalWindow>[]
+          : bailian!.localWindows(snapshot.sessionId);
       _runtimeTail = _runtimeTail
-          .then((_) => _handleRuntime(snapshot, cloudWrites))
+          .then((_) => _handleRuntime(snapshot, cloudWrites, windows))
           .catchError((Object value) {
             _setError(
               l10n.couldNotProcessARecordingEventAudio((value).toString()),
@@ -173,7 +191,15 @@ class Stage1TranscriptionController extends ChangeNotifier {
     }, onError: (Object value) => _setError('$value'));
     _stateSubscription = provider.states.listen((value) {
       workerState = value;
-      if ((value.status == TranscriptionWorkerStatus.failed ||
+      if (_fallback != null) {
+        // A full queue is retried with bounded slices. A reset with no
+        // pending chunks means the recognizer lost its in-flight stream.
+        if (value.status == TranscriptionWorkerStatus.failed ||
+            (value.status == TranscriptionWorkerStatus.catchUpRequired &&
+                value.pendingChunks == 0)) {
+          _fallback!.workerFailed();
+        }
+      } else if ((value.status == TranscriptionWorkerStatus.failed ||
               value.status == TranscriptionWorkerStatus.catchUpRequired) &&
           activeSessionId != null) {
         catchUpRequired = true;
@@ -185,8 +211,12 @@ class Stage1TranscriptionController extends ChangeNotifier {
       notifyListeners();
     });
     _partialSubscription = provider.partials.listen((value) {
-      if (value.sessionId != activeSessionId) return;
+      if (value.sessionId != activeSessionId ||
+          _fallback?.accepts(value.startSample, value.endSample) == false) {
+        return;
+      }
       partial = value;
+      if (_fallback != null) bailian?.updateLocalPartial(value);
       notifyListeners();
     });
     _segmentSubscription = provider.segments.listen(_commitSegment);
@@ -546,9 +576,51 @@ class Stage1TranscriptionController extends ChangeNotifier {
         message.contains('database is busy');
   }
 
+  Future<bool> _prepareFallback(String sessionId, String directory) {
+    final result = _runtimeTail.then((_) async {
+      bool eligible() =>
+          !_disposed &&
+          !recoveryCatchUpInProgress &&
+          (activeSessionId == null || _latestCapture == sessionId) &&
+          bailian!.isAuthorized(sessionId) &&
+          bailian!.status != BailianStatus.paused &&
+          bailian!.status != BailianStatus.live;
+      if (!eligible() || sessionId.isEmpty || directory.isEmpty) return false;
+      // The authorized start reply can precede the first audio event.
+      if (activeSessionId == null) {
+        _automaticGapRun?.cancel();
+        _latestCapture = activeSessionId = sessionId;
+        _beginTimeline(directory);
+      }
+      if (activeSessionId != sessionId ||
+          activeDirectory != directory ||
+          _segmentWriteError != null) {
+        return false;
+      }
+      // Validate the selected model even if a previous stream reported ready.
+      if (await shouldWarmUpRealtime?.call() == false || !eligible()) {
+        return false;
+      }
+      final fallback = _fallback ??= _FallbackTranscription(
+        this,
+        sessionId,
+        directory,
+      );
+      if (!await fallback.prepare()) return false;
+      if (eligible()) return true;
+      await fallback.cancelUnused();
+      return false;
+    });
+    // Report a failed preparation to Bailian without breaking subsequent
+    // native events on the same runtime queue.
+    _runtimeTail = result.then<void>((_) {}, onError: (Object _) {});
+    return result;
+  }
+
   Future<void> _handleRuntime(
     CaptureSnapshot snapshot,
     Future<void>? cloudWrites,
+    List<LocalWindow> windows,
   ) async {
     if (_disposed || snapshot.sessionId.isEmpty || snapshot.directory.isEmpty) {
       return;
@@ -561,7 +633,11 @@ class Stage1TranscriptionController extends ChangeNotifier {
       return;
     }
     if (activeSessionId == null) {
-      if (!snapshot.isActiveCapture && snapshot.committedChunk == null) return;
+      if (!snapshot.isActiveCapture &&
+          snapshot.committedChunk == null &&
+          windows.isEmpty) {
+        return;
+      }
       if (activeDirectory != snapshot.directory) {
         _beginTimeline(snapshot.directory);
       }
@@ -577,18 +653,34 @@ class Stage1TranscriptionController extends ChangeNotifier {
       }
       return;
     }
-    if (snapshot.bailianRealtime && snapshot.localFromSample == null) {
-      if (snapshot.isActiveCapture) {
+    if (snapshot.bailianRealtime &&
+        (snapshot.localFromSample == null || windows.isNotEmpty)) {
+      if (snapshot.isActiveCapture || windows.isNotEmpty) {
         activeSessionId = snapshot.sessionId;
-      } else if (activeSessionId == snapshot.sessionId) {
+      }
+      if (activeSessionId != snapshot.sessionId) return;
+      // A fast reconnect can leave a closed local range even though the
+      // cloud never handed live capture to a local worker.
+      if (windows.isNotEmpty) {
+        _fallback ??= _FallbackTranscription(
+          this,
+          snapshot.sessionId,
+          snapshot.directory,
+        );
+      }
+      final fallback = _fallback;
+      await fallback?.handle(snapshot, windows);
+      if (!snapshot.isActiveCapture) {
         try {
           await cloudWrites;
           await _finalizeTimeline(
             sessionId: snapshot.sessionId,
             directory: snapshot.directory,
             capture: snapshot,
+            automaticTail: fallback?.tailStart,
           );
         } finally {
+          _fallback = null;
           activeSessionId = null;
           partial = null;
           notifyListeners();
@@ -597,6 +689,11 @@ class Stage1TranscriptionController extends ChangeNotifier {
       return;
     }
 
+    // An explicit selection can preempt a pending automatic takeover.
+    if (_fallback != null) {
+      await _fallback!.cancelUnused();
+      _fallback = null;
+    }
     final keepsLiveSession = const {
       'recording',
       'pausing',
@@ -869,6 +966,7 @@ class Stage1TranscriptionController extends ChangeNotifier {
     required String directory,
     List<TimelineItem>? savedTimeline,
     CaptureSnapshot? capture,
+    int? automaticTail,
   }) async {
     // Only a successful read for this session may seed an automatic job.
     // A locked database leaves the original audio available for a later retry.
@@ -885,7 +983,7 @@ class Stage1TranscriptionController extends ChangeNotifier {
         _refiningSessions.contains(sessionId)) {
       return;
     }
-    final localFrom = capture?.localFromSample;
+    final localFrom = automaticTail ?? capture?.localFromSample;
     final cloud =
         capture?.bailianRealtime ??
         sourceTimeline.any(
@@ -1043,6 +1141,7 @@ class Stage1TranscriptionController extends ChangeNotifier {
   void _commitSegment(TranscriptSegment segment) {
     if (segment.sessionId != activeSessionId ||
         segment.directory != activeDirectory ||
+        _fallback?.accepts(segment.startSample, segment.endSample) == false ||
         _segmentWriteError != null) {
       return;
     }
@@ -1052,17 +1151,23 @@ class Stage1TranscriptionController extends ChangeNotifier {
       if (_segmentWriteError != null) return;
       try {
         await bridge.commitTranscriptSegment(segment);
+        _fallback?.writtenThrough = segment.endSample;
+        if (_fallback != null && !_disposed) bailian?.localFinal(segment);
       } catch (error) {
         _segmentWriteError = error;
         _unsavedTranscripts[segment.sessionId] = (
           start: segment.startSample,
           end: segment.endSample,
         );
-        _catchUpFromSample = math.min(
-          _catchUpFromSample ?? segment.startSample,
-          segment.startSample,
-        );
-        catchUpRequired = true;
+        if (_fallback != null) {
+          _fallback!.workerFailed();
+        } else {
+          _catchUpFromSample = math.min(
+            _catchUpFromSample ?? segment.startSample,
+            segment.startSample,
+          );
+          catchUpRequired = true;
+        }
         _setError(l10n.couldNotSaveATranscriptSegmentAudio(error.toString()));
         return;
       }

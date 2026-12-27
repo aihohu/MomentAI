@@ -252,17 +252,19 @@ class SettingsSheetBody extends StatelessWidget {
     required this.title,
     required this.children,
     this.showClose = false,
+    this.maxHeightFactor = .78,
   });
   final String title;
   final List<Widget> children;
   final bool showClose;
+  final double maxHeightFactor;
 
   @override
   Widget build(BuildContext context) => SafeArea(
     top: false,
     child: ConstrainedBox(
       constraints: BoxConstraints(
-        maxHeight: MediaQuery.sizeOf(context).height * .78,
+        maxHeight: MediaQuery.sizeOf(context).height * maxHeightFactor,
       ),
       child: ListTileTheme.merge(
         contentPadding: const EdgeInsets.symmetric(
@@ -310,12 +312,17 @@ Future<T?> showPreferencePicker<T extends Object>(
   required T selected,
   required String Function(T) label,
   String? hint,
+  bool showClose = false,
 }) => showModalBottomSheet<T>(
   context: context,
   showDragHandle: true,
   isScrollControlled: true,
+  useSafeArea: true,
   builder: (sheet) => SettingsSheetBody(
     title: title,
+    showClose: showClose,
+    // Let long option lists use the safe area before they need to scroll.
+    maxHeightFactor: 1,
     children: [
       if (hint != null)
         Padding(

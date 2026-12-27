@@ -12,6 +12,9 @@ const defaultBailianEndpoint =
 
 enum BailianRegion { beijing, singapore }
 
+// Explicit values map to Paraformer's language_hints. Auto omits the field.
+enum BailianLanguage { auto, zh, en, ja, yue, ko, de, fr, ru }
+
 /// Parsed once for display, model selection and credential validation.
 class BailianEndpointInfo {
   const BailianEndpointInfo._(this.endpoint, this.region, this.workspaceId);
@@ -86,14 +89,19 @@ class BailianConnection {
     this.alias = '',
     this.serviceName = '',
     this.temporarySelection = false,
+    this.language = BailianLanguage.auto,
   });
   final Uri endpoint;
   final String key;
   final String modelId, serviceId, profileId, alias, serviceName;
   final bool temporarySelection;
+  final BailianLanguage language;
   String get displayName => alias.isEmpty ? modelId : alias;
 
   bool matches(BailianConnection? other) =>
+      _sameDestination(other) && language == other?.language;
+
+  bool _sameDestination(BailianConnection? other) =>
       other != null &&
       serviceId == other.serviceId &&
       profileId == other.profileId &&
@@ -103,10 +111,36 @@ class BailianConnection {
 }
 
 class BailianSpeechModel {
-  const BailianSpeechModel(this.id, this.modelId, [this.name = '']);
+  const BailianSpeechModel(
+    this.id,
+    this.modelId,
+    this.name, {
+    BailianLanguage language = BailianLanguage.auto,
+  }) : language = modelId == bailianParaformerModel
+           ? language
+           : BailianLanguage.auto;
   final String id, modelId, name;
+  final BailianLanguage language;
+
+  factory BailianSpeechModel.fromMap(Map data) {
+    final code =
+        data['language'] ?? (data['preferCantonese'] == true ? 'yue' : null);
+    return BailianSpeechModel(
+      data['id'] as String,
+      data['modelId'] as String,
+      data['name'] as String,
+      language:
+          BailianLanguage.values.asNameMap()[code] ?? BailianLanguage.auto,
+    );
+  }
+
   String get displayName => name.isEmpty ? modelId : name;
-  Map<String, String> toMap() => {'id': id, 'modelId': modelId, 'name': name};
+  Map<String, Object> toMap() => {
+    'id': id,
+    'modelId': modelId,
+    'name': name,
+    if (language != BailianLanguage.auto) 'language': language.name,
+  };
 }
 
 class BailianAccount {
@@ -145,7 +179,7 @@ class BailianAccount {
       while (models.any((m) => m.id == id)) {
         id += '-';
       }
-      yield BailianSpeechModel(id, modelId);
+      yield BailianSpeechModel(id, modelId, '');
     }
   }
 
@@ -159,6 +193,7 @@ class BailianAccount {
     profileId: model.id,
     modelId: model.modelId,
     alias: model.name,
+    language: model.language,
     serviceName: name,
     temporarySelection: temporary,
   );
@@ -177,11 +212,7 @@ class BailianAccount {
     raw['key'] as String,
     [
       for (final m in raw['models'] as List)
-        BailianSpeechModel(
-          m['id'] as String,
-          m['modelId'] as String,
-          m['name'] as String,
-        ),
+        BailianSpeechModel.fromMap(m as Map),
     ],
   );
   factory BailianAccount.fromTarget(BailianConnection c) => BailianAccount(
@@ -189,7 +220,7 @@ class BailianAccount {
     c.serviceName,
     c.endpoint,
     c.key,
-    [BailianSpeechModel(c.profileId, c.modelId, c.alias)],
+    [BailianSpeechModel(c.profileId, c.modelId, c.alias, language: c.language)],
   );
 }
 
@@ -251,6 +282,13 @@ class BailianSettings extends ChangeNotifier {
   }
 
   bool enabled = false;
+  bool _autoFallback = true;
+  bool get autoFallback => _autoFallback;
+
+  Future<void> setAutoFallback(bool value) => _change(
+    () => _persist(accounts, connection, enabled, autoFallback: value),
+  );
+
   bool _rememberConsent = false;
   bool get hasRememberedConsent => !loadFailed && enabled && _rememberConsent;
 
@@ -310,6 +348,7 @@ class BailianSettings extends ChangeNotifier {
           _selectedModel = value.profileId;
         }
         enabled = data['enabled'] == true;
+        _autoFallback = data['autoFallback'] != false;
         _rememberConsent = enabled && data['rememberRecordingConsent'] == true;
       }
       loadFailed = false;
@@ -335,12 +374,16 @@ class BailianSettings extends ChangeNotifier {
     BailianConnection? target,
     bool cloud, {
     bool? rememberConsent,
+    bool? autoFallback,
   }) async {
+    final fallback = values.isEmpty ? true : (autoFallback ?? _autoFallback);
+    // A language change invalidates a stale selection but does not change
+    // which model receives the audio or the scope of a remembered grant.
     final remember =
         cloud &&
         target != null &&
         (rememberConsent ??
-            (hasRememberedConsent && target.matches(connection)));
+            (hasRememberedConsent && target._sameDestination(connection)));
     if (values.isEmpty) {
       await _storage.delete(key: _slot);
     } else {
@@ -353,6 +396,7 @@ class BailianSettings extends ChangeNotifier {
           'selectedService': target.serviceId,
           'selectedModel': target.profileId,
           'enabled': cloud,
+          'autoFallback': fallback,
           if (remember) 'rememberRecordingConsent': true,
         }),
       );
@@ -362,6 +406,7 @@ class BailianSettings extends ChangeNotifier {
     _selectedModel = target?.profileId;
     enabled = cloud && target != null;
     _rememberConsent = remember;
+    _autoFallback = fallback;
     notifyListeners();
   }
 
@@ -398,32 +443,46 @@ class BailianSettings extends ChangeNotifier {
     await _persist(others, target, useCloud ?? enabled);
   });
 
-  Future<void> selectModel(BailianAccount account, BailianSpeechModel model) =>
-      _change(() async {
-        _checkCurrent(account);
-        if (account.models.contains(model)) {
-          await _persist(_accounts, account.target(model), true);
-        } else {
-          // A supported built-in shortcut becomes a saved model on selection.
-          if (account.models.any(
-            (m) => m.modelId == model.modelId || m.id == model.id,
-          )) {
-            throw const BailianConfirmationChanged();
-          }
-          final updated = BailianAccount(
-            account.id,
-            account.name,
-            account.endpoint,
-            account.key,
-            [...account.models, model],
-          );
-          await _persist(
-            [for (final a in accounts) a == account ? updated : a],
-            updated.target(model),
-            true,
-          );
-        }
-      });
+  Future<void> selectModel(
+    BailianAccount account,
+    BailianSpeechModel model, {
+    BailianLanguage? language,
+  }) => _change(() async {
+    _checkCurrent(account);
+    final index = account.models.indexOf(model);
+    if (index < 0 &&
+        account.models.any(
+          (m) => m.modelId == model.modelId || m.id == model.id,
+        )) {
+      throw const BailianConfirmationChanged();
+    }
+    if (index >= 0 && (language == null || language == model.language)) {
+      await _persist(_accounts, account.target(model), true);
+      return;
+    }
+    // Save a built-in shortcut and its language in the same write.
+    final selected = BailianSpeechModel(
+      model.id,
+      model.modelId,
+      model.name,
+      language: language ?? model.language,
+    );
+    final updated = BailianAccount(
+      account.id,
+      account.name,
+      account.endpoint,
+      account.key,
+      [
+        for (final m in account.models) m == model ? selected : m,
+        if (index < 0) selected,
+      ],
+    );
+    await _persist(
+      [for (final a in accounts) a == account ? updated : a],
+      updated.target(selected),
+      true,
+    );
+  });
 
   Future<void> remove(BailianAccount account, {BailianSpeechModel? model}) =>
       _change(() async {
@@ -474,6 +533,7 @@ class BailianSettings extends ChangeNotifier {
           updated.profileId,
           updated.modelId,
           updated.alias,
+          language: updated.language,
         );
         if (index < 0) {
           models.add(member);

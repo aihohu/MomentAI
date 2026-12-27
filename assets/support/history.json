@@ -1,5 +1,22 @@
 [
   {
+    "version": "0.2.3",
+    "zh": [
+      "百炼断线时，可自动切到本机继续转写。连接稳定后自动切回，只发送新音频。",
+      "切换转写方式时，时间线保留已有文字，减少页面跳动。",
+      "百炼「多语对话」默认自动识别，也可指定粤语等 8 种语言中的一种。",
+      "修复长篇 AI 总结生成后正文无法滚动的问题。生成时可随时点「停止生成」。",
+      "Android 官方直装版暂停下载或等待安装时，也能重新检查更新。检查失败会保留原有进度。"
+    ],
+    "en": [
+      "If Bailian disconnects, transcription can continue on your device. Once the connection stabilizes, Bailian resumes with new audio only.",
+      "Earlier text stays visible and the timeline is less likely to jump when switching between Bailian and your device.",
+      "In Bailian’s Mixed languages model, keep Auto-detect or choose one of eight languages, including Cantonese.",
+      "Fixed scrolling in long AI summaries. The stop button stays visible during generation.",
+      "On direct Android builds, you can check for updates while a download is paused or ready to install. A failed check preserves your progress."
+    ]
+  },
+  {
     "version": "0.2.2",
     "zh": [
       "帮助中心支持离线搜索。",

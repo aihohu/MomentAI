@@ -202,16 +202,52 @@ class ReleaseClient {
     _transfer?.close(force: true);
   }
 
+  HttpClient _newTransfer() => _client()
+    ..connectionTimeout = _timeout
+    ..autoUncompress = false;
+
+  Future<(HttpClientResponse, int)> _request(
+    AppRelease item,
+    int offset,
+  ) async {
+    if (_paused) throw const DownloadPaused();
+    final http = _transfer!;
+    final req = await http.getUrl(item.apk!).timeout(_timeout);
+    req.followRedirects = false;
+    req.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
+    if (offset > 0) req.headers.set(HttpHeaders.rangeHeader, 'bytes=$offset-');
+    final response = await req.close().timeout(_timeout);
+    if (_paused) throw const DownloadPaused();
+    final status = response.statusCode;
+    final partial = status == HttpStatus.partialContent;
+    final start = status == HttpStatus.ok ? 0 : offset;
+    final length = response.contentLength;
+    final rangeMatches =
+        partial &&
+        response.headers.value(HttpHeaders.contentRangeHeader) ==
+            'bytes $start-${item.bytes - 1}/${item.bytes}';
+    if ((status == HttpStatus.ok || rangeMatches) &&
+        (length < 0 || length == item.bytes - start)) {
+      return (response, start);
+    }
+    if (offset > 0 &&
+        (partial || status == HttpStatus.requestedRangeNotSatisfiable)) {
+      // A rejected range must not trap every future attempt at the same offset.
+      // Close the unread response and try the original URL once without Range.
+      http.close(force: true);
+      _transfer = _newTransfer();
+      return _request(item, 0);
+    }
+    throw const HttpException('Unexpected download response');
+  }
+
   Future<void> download(
     AppRelease release,
     File file,
     void Function(int) progress,
   ) async {
     if (_transfer != null) throw StateError('Download in progress');
-    final http = _client()
-      ..connectionTimeout = _timeout
-      ..autoUncompress = false;
-    _transfer = http;
+    _transfer = _newTransfer();
     _paused = false;
     try {
       await file.parent.create(recursive: true);
@@ -221,37 +257,24 @@ class ReleaseClient {
         offset = 0;
       }
       if (offset < release.bytes) {
-        final req = await http.getUrl(release.apk!).timeout(_timeout);
-        req.followRedirects = false;
-        req.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
-        if (offset > 0) {
-          req.headers.set(HttpHeaders.rangeHeader, 'bytes=$offset-');
-        }
-        final response = await req.close().timeout(_timeout);
-        if (response.statusCode == HttpStatus.ok) {
-          offset = 0;
-        } else if (response.statusCode != HttpStatus.partialContent ||
-            response.headers.value(HttpHeaders.contentRangeHeader) !=
-                'bytes $offset-${release.bytes - 1}/${release.bytes}') {
-          throw const HttpException('Unexpected download response');
-        }
-        if (response.contentLength >= 0 &&
-            response.contentLength != release.bytes - offset) {
-          throw const HttpException('Unexpected file size');
-        }
-        final writer = await file.open(
-          mode: offset == 0 ? FileMode.write : FileMode.append,
-        );
+        final saved = offset;
+        final (response, start) = await _request(release, offset);
+        if (_paused) throw const DownloadPaused();
+        final writer = await file.open(mode: FileMode.append);
         try {
-          progress(offset);
+          offset = start;
+          progress(saved);
           await for (final chunk in response.timeout(_timeout)) {
             if (_paused) throw const DownloadPaused();
             if (offset + chunk.length > release.bytes) {
               throw const InvalidPackage();
             }
-            await writer.writeFrom(chunk);
+            // A complete response overlaps the saved prefix. Never truncate
+            // or rewrite it on a retry. Verify the assembled file below.
+            final skip = offset < saved ? saved - offset : 0;
+            if (skip < chunk.length) await writer.writeFrom(chunk, skip);
             offset += chunk.length;
-            progress(offset);
+            if (offset > saved) progress(offset);
           }
         } finally {
           await writer.close();
@@ -270,7 +293,7 @@ class ReleaseClient {
       if (_paused) throw const DownloadPaused();
       rethrow;
     } finally {
-      http.close(force: true);
+      _transfer?.close(force: true);
       _transfer = null;
     }
   }

@@ -7,7 +7,7 @@ import '../product_theme.dart';
 import '../recording_summary_text.dart';
 import 'ai_markdown_view.dart';
 
-class AiSummaryResult extends StatelessWidget {
+class AiSummaryResult extends StatefulWidget {
   const AiSummaryResult({
     super.key,
     required this.run,
@@ -18,12 +18,164 @@ class AiSummaryResult extends StatelessWidget {
   final bool sourceChanged;
 
   @override
+  State<AiSummaryResult> createState() => _AiSummaryResultState();
+}
+
+class _AiSummaryResultState extends State<AiSummaryResult> {
+  // SelectableText has its own scrollable. It must never restore or overwrite
+  // the outer detail list's saved offset when the result changes layout.
+  final _storage = PageStorageBucket();
+  late Widget _body = _buildBody();
+
+  Widget _buildBody() {
+    final run = widget.run;
+    if (run.status == AiRunStatus.running) {
+      return _SummaryPreview(text: run.text);
+    }
+    final document = run.status == AiRunStatus.complete
+        ? RecordingSummaryText.tryParse(run.text)
+        : null;
+    if (document == null) {
+      return _UnstructuredSummary(
+        run: run,
+        sourceChanged: widget.sourceChanged,
+      );
+    }
+    return _StructuredSummary(
+      run: run,
+      document: document,
+      sourceChanged: widget.sourceChanged,
+    );
+  }
+
+  @override
+  void didUpdateWidget(covariant AiSummaryResult oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.run != widget.run ||
+        oldWidget.sourceChanged != widget.sourceChanged) {
+      _body = _buildBody();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) =>
+      PageStorage(bucket: _storage, child: _body);
+}
+
+/// Only the last block grows during streaming. Splitting on line breaks lets
+/// Flutter reuse the layout of earlier paragraphs without splitting a word.
+class _SummaryPreview extends StatefulWidget {
+  const _SummaryPreview({required this.text});
+
+  final String text;
+
+  @override
+  State<_SummaryPreview> createState() => _SummaryPreviewState();
+}
+
+class _SummaryPreviewState extends State<_SummaryPreview> {
+  final _complete = <Widget>[];
+  int _start = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _split();
+  }
+
+  @override
+  void didUpdateWidget(_SummaryPreview oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!widget.text.startsWith(oldWidget.text)) {
+      _complete.clear();
+      _start = 0;
+    }
+    _split();
+  }
+
+  void _split() {
+    const blockSize = 512;
+    final text = widget.text;
+    while (_start + blockSize < text.length) {
+      final end = text.indexOf('\n', _start + blockSize);
+      if (end < 0) break;
+      _complete.add(_PreviewBlock(text.substring(_start, end)));
+      _start = end + 1;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (widget.text.isEmpty) return const SizedBox.shrink();
+    return SelectionArea(
+      child: DefaultTextStyle(
+        style: context.productReadingBody,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            ..._complete,
+            if (_start < widget.text.length)
+              _PreviewBlock(widget.text.substring(_start)),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _PreviewBlock extends StatelessWidget {
+  const _PreviewBlock(this.value);
+  final String value;
+
+  // The summary template uses headings, bullets and emphasis. Keep these
+  // readable without building interactive Markdown nodes for every token.
+  static final _markers = RegExp(
+    r'^#{1,6}[ \t]+([^\r\n]+)|^[-*+][ \t]+|\*\*([^*\r\n]+)\*\*',
+    multiLine: true,
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    final spans = <InlineSpan>[];
+    var offset = 0;
+    for (final match in _markers.allMatches(value)) {
+      if (match.start > offset) {
+        spans.add(TextSpan(text: value.substring(offset, match.start)));
+      }
+      spans.add(
+        TextSpan(
+          text: match[1] ?? match[2] ?? '• ',
+          style: match[1] != null
+              ? context.productSectionTitle
+              : match[2] != null
+              ? const TextStyle(fontWeight: FontWeight.w600)
+              : null,
+        ),
+      );
+      offset = match.end;
+    }
+    if (offset == 0) return Text(value);
+    if (offset < value.length) {
+      spans.add(TextSpan(text: value.substring(offset)));
+    }
+    return Text.rich(TextSpan(children: spans));
+  }
+}
+
+class _StructuredSummary extends StatelessWidget {
+  const _StructuredSummary({
+    required this.run,
+    required this.document,
+    required this.sourceChanged,
+  });
+
+  final AiRun run;
+  final RecordingSummaryText document;
+  final bool sourceChanged;
+
+  @override
   Widget build(BuildContext context) {
     context.strings; // Rebuild when the application language changes.
-    final document = RecordingSummaryText.tryParse(run.text);
-    if (document == null || run.status != AiRunStatus.complete) {
-      return _UnstructuredSummary(run: run, sourceChanged: sourceChanged);
-    }
     return Column(
       key: const Key('ai-summary-structured'),
       crossAxisAlignment: CrossAxisAlignment.stretch,

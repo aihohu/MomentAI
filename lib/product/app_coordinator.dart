@@ -51,7 +51,17 @@ class AppCoordinator extends ChangeNotifier with WidgetsBindingObserver {
   bool _loading = true;
   bool _busy = false;
   Object? _error;
-  CaptureSnapshot _capture = CaptureSnapshot.idle();
+  CaptureSnapshot _snapshot = CaptureSnapshot.idle();
+  CaptureSnapshot get _capture => _snapshot;
+  set _capture(CaptureSnapshot value) {
+    if (_snapshot.sessionId != value.sessionId ||
+        _snapshot.directory != value.directory) {
+      _captureTimeline = const [];
+      _timelineError = null;
+    }
+    _snapshot = value;
+  }
+
   List<SessionSummary> _sessions = const [];
   List<RecoveryCandidate> _recoveryCandidates = const [];
   StorageOverview _storage = const StorageOverview.empty();
@@ -159,7 +169,9 @@ class AppCoordinator extends ChangeNotifier with WidgetsBindingObserver {
     }
     refreshError = await inventory;
     try {
-      _capture = await captureGateway.snapshot();
+      final before = _capture;
+      final snapshot = await captureGateway.snapshot();
+      if (identical(before, _capture)) _capture = snapshot;
       await refreshCaptureTimeline();
     } catch (error) {
       refreshError ??= error;
@@ -557,6 +569,11 @@ class AppCoordinator extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<void> refreshCaptureTimeline() {
     final directory = _capture.directory;
+    final session = _capture.sessionId;
+    bool current() =>
+        !_disposed &&
+        directory == _capture.directory &&
+        session == _capture.sessionId;
     if (directory.isEmpty) {
       _captureTimeline = const [];
       _timelineError = null;
@@ -564,10 +581,21 @@ class AppCoordinator extends ChangeNotifier with WidgetsBindingObserver {
       return Future<void>.value();
     }
     final refresh = _timelineRefreshTail.then((_) async {
+      if (!current()) return;
       try {
-        _captureTimeline = await captureGateway.timeline(directory);
+        final rows = await captureGateway.timeline(directory);
+        if (!current()) return;
+        // During capture rows are appended or updated in place. Never replace
+        // a complete snapshot with a truncated read from a busy store.
+        if (_capture.isActiveCapture && rows.length < _captureTimeline.length) {
+          _timelineError = StateError('Incomplete capture timeline');
+          notifyListeners();
+          return;
+        }
+        _captureTimeline = rows;
         _timelineError = null;
       } catch (error) {
+        if (!current()) return;
         _timelineError = error;
       }
       notifyListeners();
@@ -587,11 +615,6 @@ class AppCoordinator extends ChangeNotifier with WidgetsBindingObserver {
     final previousSession = _capture.sessionId;
     _capture = snapshot;
     notifyListeners();
-    if (previousSession != snapshot.sessionId &&
-        snapshot.sessionId.isNotEmpty) {
-      _captureTimeline = const [];
-      _timelineError = null;
-    }
     if (const {
       'image',
       'image_failed',

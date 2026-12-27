@@ -54,7 +54,9 @@ class AboutPage extends StatelessWidget {
     if (updates.working) return;
     await updates.check(manual: true);
     if (!context.mounted || ModalRoute.of(context)?.isCurrent != true) return;
-    if (updates.available && !updates.busy()) {
+    if (updates.available &&
+        updates.issue != UpdateIssue.check &&
+        !updates.busy()) {
       await showUpdateSheet(context, updates);
     }
   }
@@ -137,8 +139,7 @@ class AboutPage extends StatelessWidget {
                       value: 'v${updates.release!.version}',
                       onTap: () => showUpdateSheet(ctx, updates),
                     ),
-                  if (updates.stage == UpdateStage.idle ||
-                      updates.stage == UpdateStage.checking)
+                  if (!updates.working || updates.stage == UpdateStage.checking)
                     SettingsNavigationRow(
                       key: const Key('check-updates'),
                       title: s.updatesCheck,

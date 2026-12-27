@@ -1,19 +1,24 @@
+import 'dart:async';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:momentai/core/asr/bailian_recording.dart';
 import 'package:momentai/core/asr/bailian_settings.dart';
+import 'package:momentai/core/asr/transcription_provider.dart';
 import 'package:momentai/core/models/local_model_manifest.dart';
 import 'package:momentai/core/session/recording_ports.dart';
 import 'package:momentai/domain/session/capture_snapshot.dart';
 import 'package:momentai/domain/timeline/timeline_item.dart';
 import 'package:momentai/l10n/app_localization.dart';
 import 'package:momentai/poc/poc_bridge.dart' show NativePoCBridge;
+import 'package:momentai/product/app_coordinator.dart';
 import 'package:momentai/product/product_theme.dart';
 
 import 'support/acceptance_render.dart';
+import 'support/fake_bailian_socket.dart';
 import 'support/product/actions.dart';
 import 'support/product/app.dart';
 import 'support/product/capture.dart';
@@ -196,7 +201,7 @@ void main() {
           localWorkerActive: (_) => capture.current.localFromSample != null,
           connect: (_) async => throw const SocketException('offline'),
           retryDelay: const Duration(minutes: 1),
-        );
+        )..attachFallback((_, _) async => false);
         await tester.pumpWidget(
           RepaintBoundary(
             key: acceptanceRenderBoundary,
@@ -233,6 +238,11 @@ void main() {
           find.widgetWithText(FilledButton, l10n.recordConfirmCloudStart),
         );
         await tester.pumpAndSettle();
+        await tester.pump(const Duration(seconds: 4));
+        await tester.pumpAndSettle();
+        expect(find.text(l10n.speechLocalUnavailable), findsOneWidget);
+        expect(find.text(l10n.speechRetryLocal), findsOneWidget);
+        expect(find.text(l10n.speechKeepLocal), findsNothing);
         final stop = find.byKey(const Key('capture-stop-cloud'));
         await tester.ensureVisible(stop);
         await tester.pumpAndSettle();
@@ -273,6 +283,401 @@ void main() {
       variant: TargetPlatformVariant.only(TargetPlatform.iOS),
     );
   }
+
+  for (final width in [402, 390, 320]) {
+    testWidgets(
+      'automatic on-device transcription can be kept for this recording at ${width}px',
+      (t) async {
+        final compact = width == 320;
+        final rejected = width == 390;
+        t.view.physicalSize = Size(width.toDouble(), compact ? 640 : 874);
+        t.view.devicePixelRatio = 1;
+        if (width == 402) {
+          const insets = FakeViewPadding(top: 62, bottom: 34);
+          t.view.padding = insets;
+          t.view.viewPadding = insets;
+        }
+        t.platformDispatcher.textScaleFactorTestValue = compact ? 1.5 : 1;
+        addTearDown(t.view.reset);
+        addTearDown(t.platformDispatcher.clearTextScaleFactorTestValue);
+        final previous = applicationLocale;
+        setApplicationLanguage(compact ? 'en' : 'zh');
+        addTearDown(() => setApplicationLocale(previous));
+        FlutterSecureStorage.setMockInitialValues({});
+        final settings = BailianSettings();
+        await settings.save(
+          useCloud: true,
+          updated: BailianConnection(
+            Uri.parse(defaultBailianEndpoint),
+            'fixture',
+          ),
+        );
+        final capture = _CloudControlCapture()
+          ..timelineItems.addAll(List.generate(10, captureTranscript));
+        final bridge = _CloudControlBridge(capture);
+        final live = _FallbackRecording(
+          bridge,
+          settings,
+          extended: compact,
+          rejected: rejected,
+        )..attachFallback((_, _) async => true);
+        final theme = buildProductTheme(
+          brightness: compact ? Brightness.dark : Brightness.light,
+        );
+        await t.pumpWidget(
+          RepaintBoundary(
+            key: acceptanceRenderBoundary,
+            child: productTestApp(
+              FakeSessionRepository(),
+              capture,
+              bailian: live,
+              theme: gapOutput == null ? theme : acceptanceTheme(theme),
+            ),
+          ),
+        );
+        await t.pumpAndSettle();
+        await startProductCapture(t);
+        expect(find.text(l10n.speechCloudAutoScope), findsOneWidget);
+        final agree = find.widgetWithText(
+          FilledButton,
+          l10n.recordConfirmCloudStart,
+        );
+        await t.ensureVisible(agree);
+        await t.tap(agree);
+        await t.pumpAndSettle();
+        final page = find.byKey(const Key('product-capture-page'));
+        final beforeFallback = t.getRect(page);
+        await t.pump(const Duration(seconds: 4));
+        await t.pumpAndSettle();
+        expect(live.automaticLocal, isTrue);
+        expect(t.getRect(page), beforeFallback);
+        final status = rejected
+            ? l10n.speechAutoLocalRejected
+            : compact
+            ? l10n.speechAutoLocalExtended
+            : l10n.speechAutoLocal;
+        expect(find.text(status), findsOneWidget);
+        final stay = find.byKey(const Key('capture-stop-cloud'));
+        expect(stay.hitTestable(), findsOneWidget);
+        expect(find.text(l10n.speechKeepLocal), findsOneWidget);
+        if (compact) {
+          expect(find.text(l10n.captureHighlightShort), findsOneWidget);
+        }
+        expect(find.byKey(const Key('capture-switch-local')), findsNothing);
+        if (gapOutput != null) {
+          await saveAcceptanceFrame(t, gapOutput, width, 'fallback');
+        }
+        final session = capture.current.sessionId;
+        final start = live.localWindows(session).last.start;
+        const draft = '包装颜色先保留米白色';
+        live.updateLocalPartial(
+          TranscriptPartial(
+            sessionId: session,
+            startSample: start,
+            endSample: start + 16000,
+            text: draft,
+          ),
+        );
+        await t.pumpAndSettle();
+        expect(find.text(draft).hitTestable(), findsOneWidget);
+        expect(find.text(l10n.captureLiveDraft), findsOneWidget);
+        if (gapOutput != null) {
+          await saveAcceptanceFrame(t, gapOutput, width, 'fallback-draft');
+        }
+        await t.tap(stay);
+        await t.pumpAndSettle();
+        await live.observe(capture.current);
+        await t.pumpAndSettle();
+        expect(find.text(draft), findsNothing);
+        expect(bridge.calls, [true]);
+        expect(live.isAuthorized(capture.current.sessionId), isFalse);
+        expect(find.text(l10n.speechLocalAfterCloud), findsOneWidget);
+        expect(capture.stopCount, 0);
+        expect(settings.enabled, isTrue);
+        expect(settings.autoFallback, isTrue);
+        await t.pumpWidget(const SizedBox());
+        live.dispose();
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+    );
+  }
+
+  testWidgets(
+    'a delayed read from a previous recording cannot replace the current timeline',
+    (t) async {
+      final capture = _DelayedCapture();
+      final app = AppCoordinator(
+        captureGateway: capture,
+        sessionRepository: FakeSessionRepository(),
+        systemGateway: FakeProductSystemGateway(),
+      );
+      addTearDown(app.dispose);
+      await app.initialize();
+      void switchSession(String id) {
+        capture.current = CaptureSnapshot.fromMap({
+          'state': 'recording',
+          'sessionId': id,
+          'directory': id,
+        });
+        capture.emit(capture.current);
+      }
+
+      switchSession('earlier');
+      final read = app.refreshCaptureTimeline();
+      await t.pump();
+      switchSession('current');
+      capture.earlier.complete([captureTranscript(12)]);
+      await read;
+      expect(app.captureTimeline, isEmpty);
+      capture.timelineItems.addAll(List.generate(8, captureTranscript));
+      await app.refreshCaptureTimeline();
+      capture.timelineItems.removeLast();
+      await app.refreshCaptureTimeline();
+      expect(app.captureTimeline, hasLength(8));
+      expect(app.timelineError, isNotNull);
+      capture.timelineItems.addAll([
+        captureTranscript(7),
+        captureTranscript(8),
+      ]);
+      await app.refreshCaptureTimeline();
+      expect(app.timelineError, isNull);
+      expect(app.captureTimeline, hasLength(9));
+      await t.pumpAndSettle();
+    },
+  );
+
+  testWidgets(
+    'a reconnect keeps the timeline fixed, hides queue diagnostics and retains history on read failure',
+    (t) async {
+      t.view.physicalSize = const Size(402, 874);
+      t.view.devicePixelRatio = 1;
+      addTearDown(t.view.reset);
+      FlutterSecureStorage.setMockInitialValues({});
+      final settings = BailianSettings();
+      final target = BailianConnection(
+        Uri.parse(defaultBailianEndpoint),
+        'fixture',
+      );
+      await settings.save(useCloud: true, updated: target);
+      await settings.rememberRecordingConsent(target);
+      final capture = _DelayedCapture()
+        ..timelineItems.addAll(List.generate(40, captureTranscript));
+      final pcm = StreamController<Map>.broadcast(sync: true);
+      var offline = false;
+      final socket = FakeBailianSocket();
+      final live =
+          BailianRecording(
+              _CloudControlBridge(capture),
+              settings,
+              pcmEvents: pcm.stream,
+              localModelReady: () => true,
+              connect: (_) async {
+                if (offline) throw const SocketException('offline');
+                return socket.input.isClosed ? FakeBailianSocket() : socket;
+              },
+            )
+            ..attachFallback((_, _) async => true)
+            ..listen();
+      await t.pumpWidget(
+        RepaintBoundary(
+          key: acceptanceRenderBoundary,
+          child: productTestApp(
+            FakeSessionRepository(),
+            capture,
+            bailian: live,
+            theme: gapOutput == null
+                ? null
+                : acceptanceTheme(buildProductTheme()),
+          ),
+        ),
+      );
+      await t.pumpAndSettle();
+      await startProductCapture(t);
+      final list = find.byKey(const Key('product-capture-page'));
+      await t.drag(list, const Offset(0, 360));
+      await t.pumpAndSettle();
+      final row = t
+          .widgetList<Text>(find.byType(Text).hitTestable())
+          .firstWhere((w) => w.data?.contains('实时转写内容') == true)
+          .data!;
+      final top = t.getTopLeft(find.text(row)).dy;
+      final bounds = t.getRect(list);
+      if (gapOutput != null) {
+        await saveAcceptanceFrame(t, gapOutput, 402, 'before-loss');
+      }
+      final cursor = capture.current.committedSamples;
+      final id = capture.current.sessionId;
+      pcm.add({
+        'sessionId': id,
+        'startSample': cursor,
+        'pcm': Uint8List(32000),
+      });
+      offline = true;
+      unawaited(socket.close());
+      await t.pump();
+      await live.observe(
+        CaptureSnapshot.fromMap({
+          'state': 'recording',
+          'sessionId': id,
+          'directory': capture.current.directory,
+          'bailianRealtime': true,
+          'lastCommittedSample': cursor + 16000,
+        }),
+      );
+      capture.emit(capture.current);
+      await t.pumpAndSettle();
+      if (gapOutput != null) {
+        await saveAcceptanceFrame(t, gapOutput, 402, 'reconnecting');
+      }
+      expect(t.getRect(list), bounds);
+      expect(t.getTopLeft(find.text(row)).dy, closeTo(top, 1));
+      capture.failRead = true;
+      await t.pump(const Duration(seconds: 4));
+      await t.pumpAndSettle();
+      expect(live.automaticLocal, isTrue);
+      expect(t.getTopLeft(find.text(row)).dy, closeTo(top, 1));
+      capture.failRead = false;
+      capture.timelineItems.addAll(
+        List.generate(
+          13,
+          (i) => TimelineItem.fromMap({
+            'kind': 'event',
+            'type': 'asr_queue_overflow',
+            'sampleOffset': cursor + i,
+          }),
+        ),
+      );
+      await t.pump(const Duration(seconds: 3));
+      await t.pumpAndSettle();
+      expect(t.getRect(list), bounds);
+      expect(t.getTopLeft(find.text(row)).dy, closeTo(top, 1));
+      if (gapOutput != null) {
+        await saveAcceptanceFrame(t, gapOutput, 402, 'reading-on-device');
+      }
+      offline = false;
+      await t.pump(const Duration(seconds: 55));
+      await t.pumpAndSettle();
+      expect(live.status, BailianStatus.live);
+      expect(t.getRect(list), bounds);
+      expect(t.getTopLeft(find.text(row)).dy, closeTo(top, 1));
+      if (gapOutput != null) {
+        await saveAcceptanceFrame(t, gapOutput, 402, 'reading-restored');
+      }
+      await t.tap(find.byKey(const Key('capture-jump-to-latest')));
+      await t.pumpAndSettle();
+      expect(find.text(l10n.systemEventRecorded), findsNothing);
+      await t.pumpWidget(const SizedBox());
+      live.dispose();
+      await pcm.close();
+    },
+  );
+
+  testWidgets(
+    'local drafts follow the live tail, respect reading, and yield to finals or cloud',
+    (t) async {
+      t.view.physicalSize = const Size(402, 874);
+      t.view.devicePixelRatio = 1;
+      addTearDown(t.view.reset);
+      FlutterSecureStorage.setMockInitialValues({});
+      final settings = BailianSettings();
+      final target = BailianConnection(
+        Uri.parse(defaultBailianEndpoint),
+        'fixture',
+      );
+      await settings.save(useCloud: true, updated: target);
+      await settings.rememberRecordingConsent(target);
+      final capture = _CloudControlCapture()
+        ..timelineItems.addAll(List.generate(40, captureTranscript));
+      var online = false;
+      final live = BailianRecording(
+        _CloudControlBridge(capture),
+        settings,
+        connect: (_) async {
+          if (!online) throw const SocketException('offline');
+          return FakeBailianSocket();
+        },
+      )..attachFallback((_, _) async => true);
+      addTearDown(live.dispose);
+      await t.pumpWidget(
+        productTestApp(FakeSessionRepository(), capture, bailian: live),
+      );
+      await t.pumpAndSettle();
+      await startProductCapture(t);
+      await t.pump(const Duration(seconds: 4));
+      await t.pumpAndSettle();
+      final session = capture.current.sessionId;
+      final start = live.localWindows(session).last.start;
+      final list = find.byKey(const Key('product-capture-page'));
+      final position = t
+          .state<ScrollableState>(
+            find.descendant(of: list, matching: find.byType(Scrollable)),
+          )
+          .position;
+      Future<void> draft(String text, {String? id, int offset = 0}) async {
+        live.updateLocalPartial(
+          TranscriptPartial(
+            sessionId: id ?? session,
+            startSample: start + offset,
+            endSample: start + offset + 16000,
+            text: text,
+          ),
+        );
+        await t.pumpAndSettle();
+      }
+
+      final label = find.text(l10n.captureLiveDraft);
+      await draft('different session', id: 'earlier');
+      await draft('earlier window', offset: -16000);
+      expect(label, findsNothing);
+      await draft('first');
+      expect(find.text('first').hitTestable(), findsOneWidget);
+      final beforeGrowth = position.pixels;
+      await draft('second line ' * 8);
+      expect(find.text('first'), findsNothing);
+      expect(label, findsOneWidget);
+      expect(position.pixels, greaterThan(beforeGrowth));
+      expect(position.extentAfter, lessThanOrEqualTo(1));
+      await t.drag(list, const Offset(0, 340));
+      await t.pumpAndSettle();
+      final reading = position.pixels;
+      await draft('still transcribing ' * 8);
+      expect(position.pixels, closeTo(reading, 1));
+      await t.tap(find.byKey(const Key('capture-jump-to-latest')));
+      await t.pumpAndSettle();
+      expect(position.extentAfter, lessThanOrEqualTo(1));
+      expect(capture.timelineItems, hasLength(40));
+
+      // The stored segment ID differs from the draft. Its sample position wins.
+      capture.timelineItems.add(
+        TimelineItem.fromMap({
+          'kind': 'transcript',
+          'segmentId': 'offline-final',
+          'sampleOffset': start,
+          'endSample': start + 16000,
+          'text': 'confirmed',
+        }),
+      );
+      await t.pump(const Duration(seconds: 3));
+      await t.pumpAndSettle();
+      expect(label, findsNothing);
+      expect(find.text('confirmed').hitTestable(), findsOneWidget);
+      await draft('stale');
+      expect(find.text('stale'), findsNothing);
+      await draft('next segment', offset: 16000);
+      expect(label, findsOneWidget);
+      online = true;
+      for (var i = 0; i < 55 && live.automaticLocal; i++) {
+        await t.pump(const Duration(seconds: 1));
+      }
+      await t.pumpAndSettle();
+      expect(find.text(l10n.speechCloudLive), findsOneWidget);
+      expect(find.text('next segment'), findsNothing);
+      expect(label, findsNothing);
+      expect(find.text('confirmed'), findsOneWidget);
+      expect(capture.timelineItems, hasLength(41));
+      await t.pumpWidget(const SizedBox());
+    },
+  );
 
   for (final width in [390, 320]) {
     testWidgets(
@@ -544,8 +949,29 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    await openSettingsItem(tester, 'settings-default-live');
+    final fallback = find.byKey(const Key('live-auto-fallback'));
+    await tester.ensureVisible(fallback);
+    await tester.pumpAndSettle();
+    expect(fallback.hitTestable(), findsOneWidget);
+    expect(
+      find.descendant(
+        of: fallback,
+        matching: find.text(l10n.localModelFilesUnavailable),
+      ),
+      findsOneWidget,
+    );
+    expect(find.text(l10n.speechAutoFallbackHint), findsNothing);
+    await tester.tap(fallback);
+    await tester.pumpAndSettle();
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(NavigationDestination).first);
+    await tester.pumpAndSettle();
     await startProductCapture(tester);
     expect(find.text(l10n.confirmBailianRecording), findsOneWidget);
+    expect(find.text(l10n.speechCloudScope), findsOneWidget);
+    expect(find.text(l10n.speechCloudAutoScope), findsNothing);
     await tester.tap(find.text(l10n.speechRememberConsent));
     await tester.tap(find.byTooltip(l10n.close));
     await tester.pumpAndSettle();
@@ -588,6 +1014,39 @@ void main() {
     expect(find.byType(AlertDialog), findsNothing);
     expect(secondCapture.startedWithCloud, isTrue);
   });
+}
+
+class _FallbackRecording extends BailianRecording {
+  _FallbackRecording(
+    _CloudControlBridge super.bridge,
+    super.settings, {
+    required this.extended,
+    required bool rejected,
+  }) : super(
+         localModelReady: () => true,
+         localWorkerActive: (_) =>
+             bridge.capture.current.localFromSample != null,
+         connect: (_) async {
+           if (rejected) throw const WebSocketException('HTTP 403');
+           throw const SocketException('offline');
+         },
+         retryDelay: const Duration(minutes: 1),
+       );
+
+  final bool extended;
+  @override
+  bool get fallbackExtended => extended;
+}
+
+class _DelayedCapture extends _CloudControlCapture {
+  final earlier = Completer<List<TimelineItem>>();
+  bool failRead = false;
+  @override
+  Future<List<TimelineItem>> timeline(String directory) async {
+    if (directory == 'earlier') return earlier.future;
+    if (failRead) throw StateError('busy');
+    return super.timeline(directory);
+  }
 }
 
 class _CloudControlCapture extends FakeCaptureGateway {

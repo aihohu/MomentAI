@@ -17,11 +17,13 @@ import 'support/product/app.dart';
 import 'support/product/capture.dart';
 import 'support/product/sessions.dart';
 
+const _releases = ['0.2.3', '0.2.2', '0.2.1', '0.2.0', '0.1.0'];
+
 class _System extends FakeProductSystemGateway {
   @override
   Future<ProductSystemOverview> overview() async =>
       ProductSystemOverview.fromMap({
-        'appVersion': '0.2.2',
+        'appVersion': _releases.first,
         'buildNumber': '1',
       });
 }
@@ -41,7 +43,7 @@ void main() {
     ).firstMatch(File('pubspec.yaml').readAsStringSync())!.group(1);
     expect(versions.first, current);
     expect(versions.toSet(), hasLength(versions.length));
-    expect(versions, containsAllInOrder(['0.2.2', '0.2.1', '0.2.0', '0.1.0']));
+    expect(versions, _releases);
     for (final entry in entries) {
       expect(entry.keys, unorderedEquals(['version', 'zh', 'en']));
       expect(entry['zh'], hasLength((entry['en'] as List).length));
@@ -91,20 +93,24 @@ void main() {
       await t.pumpAndSettle();
     }
 
-    Widget about(UpdateController c, [String language = 'zh']) => MaterialApp(
+    Widget about(
+      UpdateController c, [
+      String language = 'zh',
+      String? installed,
+    ]) => MaterialApp(
       debugShowCheckedModeBanner: false,
       locale: Locale(language),
       supportedLocales: AppLocalizations.supportedLocales,
       localizationsDelegates: AppLocalizations.localizationsDelegates,
       theme: output == null ? theme : acceptanceTheme(theme),
-      home: AboutPage(updates: c, version: 'v0.2.2'),
+      home: AboutPage(updates: c, version: 'v${installed ?? _releases.first}'),
     );
 
     UpdateController ios() {
       final controller = UpdateController(
         platform: UpdatePlatform.ios,
         system: () => ProductSystemOverview.fromMap({
-          'appVersion': '0.2.2',
+          'appVersion': _releases.first,
           'buildNumber': '1',
         }),
         busy: () => false,
@@ -140,13 +146,13 @@ void main() {
       await mount(t, about(ios()));
       await tap(t, 'release-notes');
       await save(t, 'ios-history');
-      for (final version in ['v0.2.2', 'v0.2.1', 'v0.2.0', 'v0.1.0']) {
+      for (final version in _releases) {
         await t.scrollUntilVisible(
-          find.text(version),
+          find.text('v$version'),
           140,
           scrollable: find.byType(Scrollable).first,
         );
-        expect(find.text(version), findsOneWidget);
+        expect(find.text('v$version'), findsOneWidget);
       }
     });
 
@@ -201,11 +207,11 @@ void main() {
       await t.pumpAndSettle();
       await save(t, 'article');
       await tap(t, 'help-go');
-      expect(find.text('v0.2.2'), findsOneWidget);
+      expect(find.text('v${_releases.first}'), findsOneWidget);
       await save(t, 'about');
       await tap(t, 'release-notes');
       await save(t, 'history');
-      expect(find.text('v0.2.2'), findsOneWidget);
+      expect(find.text('v${_releases.first}'), findsOneWidget);
       for (var i = 0; i < 3; i++) {
         await t.binding.handlePopRoute();
         await t.pumpAndSettle();
@@ -258,9 +264,13 @@ void main() {
           c.stage = UpdateStage.paused;
           c.downloaded = 1024;
         }
-        await mount(t, about(c, 'en'));
+        await mount(t, about(c, 'en', '0.2.2'));
         if (paused) {
-          expect(find.byKey(const Key('check-updates')), findsNothing);
+          final check = t.widget<SettingsNavigationRow>(
+            find.byKey(const Key('check-updates')),
+          );
+          expect(check.onTap, isNotNull);
+          await save(t, 'about-paused');
         }
         await tap(t, 'update-offer');
         await save(t, 'offer-$scenario');

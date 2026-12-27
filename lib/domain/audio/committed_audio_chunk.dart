@@ -40,13 +40,22 @@ class CommittedAudioChunk {
     if (sample >= endSample) {
       throw RangeError.range(sample, startSample, endSample - 1, 'sample');
     }
+    return slice(sample, endSample);
+  }
+
+  /// Absolute sample bounds. Retain the file origin when clipping both edges.
+  CommittedAudioChunk slice(int start, int end) {
+    if (start < startSample || end > endSample || start >= end) {
+      throw RangeError('Invalid audio slice [$start, $end)');
+    }
+    if (start == startSample && end == endSample) return this;
     return CommittedAudioChunk(
       sessionId: sessionId,
       directory: directory,
       index: index,
       path: path,
-      startSample: sample,
-      endSample: endSample,
+      startSample: start,
+      endSample: end,
       sampleRate: sampleRate,
       fileStartSample: fileStartSample,
     );

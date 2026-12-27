@@ -57,6 +57,19 @@ class AiSessionEngine {
   bool _disposed = false;
   Future<void>? _initialLoad;
 
+  /// Loading a document, retrying a save and running chat also set [busy].
+  /// Only offer to stop a summary owned by this engine.
+  AiRun? get runningSummary {
+    final last = document.runs.lastOrNull;
+    if (_cancellation == null ||
+        last == null ||
+        last.kind != AiRunKind.summary ||
+        last.status != AiRunStatus.running) {
+      return null;
+    }
+    return last;
+  }
+
   /// Both views join the first read; mounting a view must not replace live state.
   Future<void> ensureLoaded() {
     if (loaded) return Future<void>.value();
