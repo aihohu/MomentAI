@@ -17,7 +17,7 @@ import 'support/product/app.dart';
 import 'support/product/capture.dart';
 import 'support/product/sessions.dart';
 
-const _releases = ['0.2.3', '0.2.2', '0.2.1', '0.2.0', '0.1.0'];
+const _releases = ['0.2.4', '0.2.3', '0.2.2', '0.2.1', '0.2.0', '0.1.0'];
 
 class _System extends FakeProductSystemGateway {
   @override
@@ -218,6 +218,83 @@ void main() {
       }
       expect(t.widget<TextField>(search).controller!.text, backupQuery);
     });
+    UpdateController offer(UpdatePlatform platform) {
+      final android = platform == UpdatePlatform.android;
+      final c =
+          UpdateController(
+              platform: platform,
+              system: () => const ProductSystemOverview.empty(),
+              busy: () => false,
+            )
+            ..direct = android
+            ..status = ReleaseStatus.available
+            ..release = AppRelease.parse(
+              jsonEncode({
+                'schemaVersion': 1,
+                'platform': platform.name,
+                'version': '0.2.3',
+                'priority': 'normal',
+                'releaseNotes': {
+                  'zh-CN': ['改进录音'],
+                  'en': ['Improved recording recovery.'],
+                },
+                if (!android)
+                  'appId': '6800544272'
+                else ...{
+                  'buildNumber': 16,
+                  'minSdk': 24,
+                  'download': {
+                    'abi': 'arm64-v8a',
+                    'url':
+                        'https://mdl.hohux.com/android/0.2.3/MomentAI-0.2.3-android-arm64.apk',
+                    'size': 80683788,
+                    'sha256': 'a' * 64,
+                  },
+                },
+              }),
+              platform,
+            );
+      addTearDown(c.dispose);
+      return c;
+    }
+
+    for (final (stage, issue, label) in [
+      (UpdateStage.idle, null, '下载更新'),
+      (UpdateStage.idle, UpdateIssue.invalid, '重新下载'),
+      (UpdateStage.ready, UpdateIssue.permission, '允许安装'),
+      (UpdateStage.ready, null, '立即安装'),
+      (UpdateStage.paused, UpdateIssue.download, '重新校验'),
+      (UpdateStage.downloading, null, '暂停下载'),
+    ]) {
+      testWidgets('Android compact action $label at $width', (t) async {
+        final c = offer(UpdatePlatform.android)
+          ..stage = stage
+          ..issue = issue;
+        if (stage == UpdateStage.paused) c.downloaded = c.release!.bytes;
+        if (stage == UpdateStage.downloading) c.downloaded = 17 * 1024 * 1024;
+        await mount(t, about(c, 'zh', '0.2.2'));
+        await tap(t, 'update-offer');
+        await save(t, 'offer-zh-${stage.name}-${issue?.name ?? "normal"}');
+        expect(find.text('新版本'), findsOneWidget);
+        expect(find.textContaining('77 MB'), findsOneWidget);
+        expect(find.textContaining('构建号'), findsNothing);
+        expect(find.textContaining('改进录音'), findsNothing);
+        expect(find.textContaining('备份'), findsNothing);
+        expect(find.textContaining('校验失败'), findsNothing);
+        expect(find.text(label).hitTestable(), findsOneWidget);
+        if (issue == UpdateIssue.invalid) {
+          expect(find.text('浏览器下载'), findsNothing);
+          expect(find.text('立即安装'), findsNothing);
+        }
+        if (stage == UpdateStage.downloading) {
+          expect(find.textContaining('17 MB / 77 MB'), findsOneWidget);
+        }
+        await t.binding.handlePopRoute();
+        await t.pumpAndSettle();
+        expect(find.byKey(const Key('update-primary')), findsNothing);
+      });
+    }
+
     for (final (platform, paused) in [
       for (final platform in UpdatePlatform.values) (platform, false),
       (UpdatePlatform.android, true),
@@ -225,41 +302,7 @@ void main() {
       final scenario = paused ? 'android-paused' : platform.name;
       testWidgets('English $scenario offer at $width', (t) async {
         final android = platform == UpdatePlatform.android;
-        final c =
-            UpdateController(
-                platform: platform,
-                system: () => const ProductSystemOverview.empty(),
-                busy: () => false,
-              )
-              ..direct = android
-              ..status = ReleaseStatus.available
-              ..release = AppRelease.parse(
-                jsonEncode({
-                  'schemaVersion': 1,
-                  'platform': platform.name,
-                  'version': '0.2.3',
-                  'priority': 'normal',
-                  'releaseNotes': {
-                    'zh-CN': ['改进录音'],
-                    'en': ['Improved recording recovery.'],
-                  },
-                  if (!android)
-                    'appId': '6800544272'
-                  else ...{
-                    'buildNumber': 16,
-                    'minSdk': 24,
-                    'download': {
-                      'abi': 'arm64-v8a',
-                      'url':
-                          'https://mdl.hohux.com/android/0.2.3/MomentAI-0.2.3-android-arm64.apk',
-                      'size': 80683788,
-                      'sha256': 'a' * 64,
-                    },
-                  },
-                }),
-                platform,
-              );
-        addTearDown(c.dispose);
+        final c = offer(platform);
         if (paused) {
           c.stage = UpdateStage.paused;
           c.downloaded = 1024;
@@ -289,7 +332,14 @@ void main() {
           find.text(en.updatesBrowser),
           android ? findsOneWidget : findsNothing,
         );
-        expect(find.text('Improved recording recovery.'), findsOneWidget);
+        expect(find.text('Improved recording recovery.'), findsNothing);
+        expect(find.textContaining('Build'), findsNothing);
+        expect(find.textContaining('v0.2.3'), findsWidgets);
+        expect(
+          find.textContaining('77 MB'),
+          android ? findsOneWidget : findsNothing,
+        );
+        expect(find.textContaining('Back up'), findsNothing);
         await t.ensureVisible(find.text(en.updatesSkip));
         await t.pumpAndSettle();
         await t.tap(find.text(en.updatesSkip));

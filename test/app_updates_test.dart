@@ -97,6 +97,7 @@ class _Client extends ReleaseClient {
   int checks = 0;
   bool fail = false;
   bool pauseAfterPrefix = false;
+  bool disconnect = false;
   AppRelease? next;
   @override
   Future<AppRelease> latest(UpdatePlatform platform) async {
@@ -112,9 +113,10 @@ class _Client extends ReleaseClient {
     void Function(int) progress,
   ) async {
     await file.parent.create(recursive: true);
-    if (pauseAfterPrefix) {
+    if (pauseAfterPrefix || disconnect) {
       await file.writeAsBytes(_bytes.sublist(0, 2));
       progress(2);
+      if (disconnect) throw const SocketException("offline");
       throw const DownloadPaused();
     }
     await file.writeAsBytes(_bytes);
@@ -130,7 +132,7 @@ void main() {
   late Directory root;
   late _Client client;
   late DateTime time;
-  late bool busy, direct;
+  late bool busy, direct, allowed;
   late List<String> calls;
   String? reject;
   late Future<Directory> Function() cache;
@@ -159,10 +161,12 @@ void main() {
     calls = [];
     busy = false;
     direct = true;
+    allowed = false;
     reject = null;
     messenger.setMockMethodCallHandler(channel, (call) async {
       calls.add(call.method);
       if (call.method == 'info') return {'direct': direct, 'sdk': 34};
+      if (call.method == 'canInstall') return allowed;
       if (reject != null) throw PlatformException(code: reject!);
       return null;
     });
@@ -311,6 +315,91 @@ void main() {
   );
 
   test(
+    'a full response replaces a stale prefix without a second request',
+    () async {
+      final file = File('${root.path}/update.apk');
+      await file.writeAsBytes([0, 0]);
+      final requests = [_Http(_Response(200, _bytes))];
+      await ReleaseClient(
+        client: () => requests.removeAt(0),
+      ).download(_item(_android), file, (_) {});
+      expect(requests, isEmpty);
+      expect(await file.readAsBytes(), _bytes);
+    },
+  );
+
+  test(
+    'repair a corrupt cached or resumed file once from the original URL',
+    () async {
+      final file = File('${root.path}/update.apk');
+      for (final length in [2, 4]) {
+        await file.writeAsBytes(List.filled(length, 0));
+        final clean = _Http(_Response(200, _bytes));
+        final requests = [
+          if (length == 2)
+            _Http(
+              _Response(206, [8, 9])
+                ..headers.set('content-range', 'bytes 2-3/4'),
+            ),
+          clean,
+        ];
+        await ReleaseClient(
+          client: () => requests.removeAt(0),
+        ).download(_item(_android), file, (_) {});
+        expect(requests, isEmpty);
+        expect(clean.request.headers.value('range'), isNull);
+        expect(clean.uri, _item(_android).apk);
+        expect(await file.readAsBytes(), _bytes);
+      }
+    },
+  );
+
+  test('a truncated response resumes from disk and respects pause', () async {
+    final file = File('${root.path}/update.apk');
+    final resume = _Http(
+      _Response(206, [8, 9])..headers.set('content-range', 'bytes 2-3/4'),
+    );
+    final requests = [
+      _Http(_Response(200, [3, 5], declaredLength: 4)),
+      resume,
+    ];
+    final transfer = ReleaseClient(client: () => requests.removeAt(0));
+    await transfer.download(_item(_android), file, (_) {});
+    expect(resume.request.headers.value('range'), 'bytes=2-');
+    expect(await file.readAsBytes(), _bytes);
+    await file.delete();
+    requests.add(_Http(_Response(200, [3, 5], declaredLength: 4)));
+    await expectLater(
+      transfer.download(_item(_android), file, (n) {
+        if (n == 2) transfer.pause();
+      }),
+      throwsA(isA<DownloadPaused>()),
+    );
+    expect(await file.readAsBytes(), [3, 5]);
+  });
+
+  test(
+    'repeated interruption stops and preserves the last received bytes',
+    () async {
+      final file = File('${root.path}/update.apk');
+      final requests = [
+        _Http(_Response(200, [3, 5], declaredLength: 4)),
+        _Http(
+          _Response(206, [8], declaredLength: 2)
+            ..headers.set('content-range', 'bytes 2-3/4'),
+        ),
+      ];
+      await expectLater(
+        ReleaseClient(
+          client: () => requests.removeAt(0),
+        ).download(_item(_android), file, (_) {}),
+        throwsA(isA<HttpException>()),
+      );
+      expect(await file.readAsBytes(), [3, 5, 8]);
+    },
+  );
+
+  test(
     'pause, invalid offset, and checksum failure never admit corrupt bytes',
     () async {
       final file = File('${root.path}/update.apk');
@@ -326,9 +415,12 @@ void main() {
         throwsA(isA<HttpException>()),
       );
       expect(await file.readAsBytes(), [1, 2]);
-      await file.writeAsBytes([1, 2, 8, 9]);
+      final corrupt = [
+        _Http(_Response(200, [1, 2, 8, 9])),
+      ];
+      final bad = ReleaseClient(client: () => corrupt.removeAt(0));
       await expectLater(
-        c.download(_item(_android), file, (_) {}),
+        bad.download(_item(_android), file, (_) {}),
         throwsA(isA<InvalidPackage>()),
       );
       expect(await file.exists(), isFalse);
@@ -447,6 +539,51 @@ void main() {
     },
   );
 
+  test(
+    'interruption keeps progress across restart and cache eviction',
+    () async {
+      final c = controller();
+      await c.check();
+      client.disconnect = true;
+      await c.download();
+      expect(c.stage, UpdateStage.paused);
+      expect(c.downloaded, 2);
+      expect(c.issue, UpdateIssue.download);
+      final next = controller();
+      await next.initialize();
+      expect(next.stage, UpdateStage.paused);
+      expect(next.downloaded, 2);
+      await Directory('${root.path}/MomentAIUpdates').delete(recursive: true);
+      await next.check(manual: true);
+      expect(next.stage, UpdateStage.idle);
+      expect(next.downloaded, 0);
+      expect(calls, ['info', 'info']);
+    },
+  );
+
+  test(
+    'native read errors permit rechecking but never installing an unchecked APK',
+    () async {
+      final c = controller();
+      await c.check();
+      reject = 'unreadable';
+      await c.download();
+      expect(c.stage, UpdateStage.paused);
+      expect(c.downloaded, _bytes.length);
+      await c.install();
+      expect(calls, ['info', 'verify']);
+      reject = null;
+      await c.download();
+      expect(c.stage, UpdateStage.ready);
+      reject = 'unreadable';
+      await c.install();
+      expect(c.stage, UpdateStage.paused);
+      expect(c.downloaded, _bytes.length);
+      await c.install();
+      expect(calls, ['info', 'verify', 'verify', 'install']);
+    },
+  );
+
   test('a rejected package is cleaned up before a retry can start', () async {
     final c = controller();
     await c.check();
@@ -524,6 +661,39 @@ void main() {
     await c.setAutomatic(true);
     await c.check();
     expect(client.checks, 1);
+  });
+
+  test(
+    'permission refresh updates the action without opening the installer',
+    () async {
+      final c = controller();
+      await c.check();
+      await c.download();
+      reject = 'permission';
+      await c.install();
+      await c.refreshInstallPermission();
+      expect(c.issue, UpdateIssue.permission);
+      allowed = true;
+      await c.refreshInstallPermission();
+      expect(c.issue, isNull);
+      expect(c.stage, UpdateStage.ready);
+      expect(calls, ['info', 'verify', 'install', 'canInstall', 'canInstall']);
+    },
+  );
+
+  test('a complete cache on restart needs verification again', () async {
+    final c = controller();
+    await c.check();
+    await c.download();
+    final next = controller();
+    await next.initialize();
+    expect(next.stage, UpdateStage.paused);
+    expect(next.downloaded, _bytes.length);
+    await next.install();
+    expect(calls, ['info', 'verify', 'info']);
+    await next.download();
+    expect(calls.last, 'verify');
+    expect(next.stage, UpdateStage.ready);
   });
 
   test('non-direct builds do not invoke the installer', () async {

@@ -13,6 +13,18 @@ class UpdateBridgeTest {
     private val digest = "a".repeat(64)
     private val name = "16-$digest.apk"
 
+    @Test fun unreadableSignaturesNeverPassOrImplyAMismatch() {
+        assertThrows(IllegalStateException::class.java) { verifySigners(emptySet<String>(), emptySet()) }
+        assertThrows(IllegalStateException::class.java) { verifySigners(setOf("a"), emptySet()) }
+        assertThrows(IllegalStateException::class.java) { verifySigners(emptySet(), setOf("a")) }
+    }
+
+    @Test fun requiresExactlyTheCurrentSigners() {
+        verifySigners(setOf("a", "b"), setOf("b", "a"))
+        assertThrows(InvalidUpdateApk::class.java) { verifySigners(setOf("a"), setOf("b")) }
+        assertThrows(InvalidUpdateApk::class.java) { verifySigners(setOf("a"), setOf("a", "b")) }
+    }
+
     @Test fun resolvesAnAliasedAppRoot() {
         val cache = temporary.newFolder("cache")
         val alias = File(temporary.root, "alias")
