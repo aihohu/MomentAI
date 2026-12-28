@@ -222,12 +222,12 @@
       "action": "about",
       "zh": [
         "Android 下载或安装失败怎么办？",
-        "官方直装版可在更新页暂停和继续下载。暂停下载或等待安装时，可以重新检查更新。检查失败会保留原有进度。也可用浏览器下载，或在官网选择 GitHub 备用入口。",
+        "下载中断后，点「继续下载」。如果已下载完成，点「重新校验」即可检查已有文件。也可用浏览器下载，或在官网选择 GitHub 备用入口。",
         "系统提示时，允许从 MomentAI 安装应用，返回后再次点「立即安装」。如果校验失败，请停止安装，重新下载官方安装包。请勿卸载旧版。"
       ],
       "en": [
         "What if the Android download or installation fails?",
-        "On direct builds you can pause and resume downloads. Check again while a download is paused or ready to install. A failed check preserves your progress. You can also use your browser or the GitHub link on the website.",
+        "If the download stops, tap Resume download. Tap Verify again to recheck a saved file. You can also use your browser or the GitHub link on the website.",
         "If prompted, allow installs from MomentAI, return and tap Install again. If verification fails, stop and get a fresh official copy. Keep the existing app installed."
       ]
     }

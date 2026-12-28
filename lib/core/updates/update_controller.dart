@@ -118,9 +118,11 @@ class UpdateController extends ChangeNotifier {
         if (installed != null && await folder.exists()) {
           await for (final f in folder.list(followLinks: false)) {
             final m = RegExp(
-              r'^([0-9]+)-[a-f0-9]{64}\.apk$',
+              r'^([0-9]+)-[a-f0-9]{64}\.apk(?:\.part)?$',
             ).firstMatch(f.uri.pathSegments.last);
-            if (f is File && m != null && int.parse(m[1]!) <= installed) {
+            if (f is File &&
+                m != null &&
+                (f.path.endsWith('.part') || int.parse(m[1]!) <= installed)) {
               await f.delete();
             }
           }
@@ -132,6 +134,7 @@ class UpdateController extends ChangeNotifier {
     if (cached != null) {
       try {
         _accept(AppRelease.parse(cached, platform));
+        if (showBadge) stage = await _restoreTransfer(release!);
       } on FormatException {
         _checked = null;
       }
@@ -208,6 +211,25 @@ class UpdateController extends ChangeNotifier {
     release = next;
   }
 
+  Future<File> _package(AppRelease item) async =>
+      File('${(await _downloads()).path}/${item.build}-${item.sha256Hex}.apk');
+
+  // A file in the cache is never proof of verification. A complete one can
+  // be checked again without going online, even after a process restart.
+  Future<UpdateStage> _restoreTransfer(AppRelease item) async {
+    downloaded = 0;
+    if (direct && available) {
+      try {
+        final file = await _package(item);
+        final length = await file.exists() ? await file.length() : 0;
+        if (length > 0 && length <= item.bytes) downloaded = length;
+      } on Exception {
+        // The OS may have reclaimed the cache.
+      }
+    }
+    return downloaded == 0 ? UpdateStage.idle : UpdateStage.paused;
+  }
+
   Future<void> check({bool manual = false}) async {
     await initialize();
     if (_disposed || working) return;
@@ -233,11 +255,17 @@ class UpdateController extends ChangeNotifier {
       if (_disposed) return;
       _accept(item);
       if (manual) _reminded = item.id;
-      if (!available ||
-          previous == null ||
-          previous.id != item.id ||
-          previous.bytes != item.bytes ||
-          previous.sha256Hex != item.sha256Hex) {
+      final verified =
+          nextStage == UpdateStage.ready &&
+          previous?.id == item.id &&
+          previous?.bytes == item.bytes &&
+          previous?.sha256Hex == item.sha256Hex;
+      if (manual || showBadge) {
+        nextStage = await _restoreTransfer(item);
+        if (verified && downloaded == item.bytes && downloaded > 0) {
+          nextStage = UpdateStage.ready;
+        }
+      } else {
         nextStage = UpdateStage.idle;
         downloaded = 0;
       }
@@ -264,10 +292,7 @@ class UpdateController extends ChangeNotifier {
 
   Future<void> _discardInvalid(AppRelease item) async {
     try {
-      final directory = await _downloads();
-      final file = File(
-        '${directory.path}/${item.build}-${item.sha256Hex}.apk',
-      );
+      final file = await _package(item);
       if (await file.exists()) await file.delete();
     } on Exception {
       // The platform cache may be unavailable. Every retry must verify again.
@@ -276,7 +301,14 @@ class UpdateController extends ChangeNotifier {
 
   Future<void> download() async {
     final item = release;
-    if (!available || !direct || item == null || working || _disposed) return;
+    if (!available ||
+        !direct ||
+        item == null ||
+        working ||
+        stage == UpdateStage.ready ||
+        _disposed) {
+      return;
+    }
     if (busy()) {
       issue = UpdateIssue.busy;
       _notify();
@@ -288,14 +320,15 @@ class UpdateController extends ChangeNotifier {
     stage = UpdateStage.downloading;
     _notify();
     try {
-      final folder = await _downloads();
+      final file = await _package(item);
       if (_disposed) return;
       if (_pauseRequested) throw const DownloadPaused();
-      final file = File('${folder.path}/${item.build}-${item.sha256Hex}.apk');
       var last = -1;
       await client.download(item, file, (bytes) {
         downloaded = bytes;
-        if (bytes == item.bytes) stage = UpdateStage.verifying;
+        stage = bytes == item.bytes
+            ? UpdateStage.verifying
+            : UpdateStage.downloading;
         final step = bytes * 200 ~/ item.bytes;
         if (step != last) {
           last = step;
@@ -317,10 +350,33 @@ class UpdateController extends ChangeNotifier {
         await _discardInvalid(item);
         downloaded = 0;
       }
+      stage = invalid ? UpdateStage.idle : await _restoreTransfer(item);
       issue = invalid ? UpdateIssue.invalid : UpdateIssue.download;
-      stage = UpdateStage.idle;
     }
     _notify();
+  }
+
+  Future<void> refreshInstallPermission() async {
+    if (_disposed ||
+        !direct ||
+        stage != UpdateStage.ready ||
+        issue != UpdateIssue.permission) {
+      return;
+    }
+    final item = release;
+    try {
+      final allowed = await channel.invokeMethod<bool>('canInstall');
+      if (allowed == true &&
+          !_disposed &&
+          stage == UpdateStage.ready &&
+          issue == UpdateIssue.permission &&
+          release == item) {
+        issue = null;
+        _notify();
+      }
+    } on PlatformException {
+      // The next explicit install always rechecks permission.
+    }
   }
 
   Future<void> install() async {
@@ -340,6 +396,7 @@ class UpdateController extends ChangeNotifier {
         'invalid' => UpdateIssue.invalid,
         'busy' => UpdateIssue.busy,
         'permission' => UpdateIssue.permission,
+        'unreadable' => UpdateIssue.download,
         _ => UpdateIssue.install,
       };
     } catch (_) {
@@ -349,7 +406,11 @@ class UpdateController extends ChangeNotifier {
       await _discardInvalid(release!);
       downloaded = 0;
     }
-    stage = issue == UpdateIssue.invalid ? UpdateStage.idle : UpdateStage.ready;
+    stage = switch (issue) {
+      UpdateIssue.invalid => UpdateStage.idle,
+      UpdateIssue.download => await _restoreTransfer(release!),
+      _ => UpdateStage.ready,
+    };
     _notify();
   }
 

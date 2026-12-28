@@ -1,5 +1,16 @@
 [
   {
+    "version": "0.2.4",
+    "zh": [
+      "Android 下载更新中断后可继续下载。修复续传时旧缓存可能导致校验失败的问题。",
+      "精简更新提示。完整更新日志可在「设置 → 关于 MomentAI」中查看。"
+    ],
+    "en": [
+      "Resume interrupted Android updates. Fixed a verification failure caused by stale data in resumed downloads.",
+      "Simplified update prompts. Read release notes in Settings → About MomentAI."
+    ]
+  },
+  {
     "version": "0.2.3",
     "zh": [
       "百炼断线时，可自动切到本机继续转写。连接稳定后自动切回，只发送新音频。",

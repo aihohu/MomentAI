@@ -64,6 +64,8 @@ standard request information. Manual checks still work when automatic checks are
   A browser download is also available.
   Starting with 0.2.3, you can check again while a download is paused or ready to install.
   A failed check preserves your progress. If the package is unchanged, you can resume or install it.
+  Starting with 0.2.4, the app tries to resume interrupted downloads. Tap **Resume download** if it stops again.
+  Use **Verify again** to recheck a saved file or **Download again** if it failed verification.
 - Export important recordings first. If installation fails, keep the app installed and its data intact.
 
 ## Permissions and a first recording

@@ -152,7 +152,10 @@ class _MomentAIProductShellState extends State<MomentAIProductShell>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) unawaited(_checkAutomatically());
+    if (state == AppLifecycleState.resumed) {
+      unawaited(_updates.refreshInstallPermission());
+      unawaited(_checkAutomatically());
+    }
   }
 
   bool get _canRemind =>

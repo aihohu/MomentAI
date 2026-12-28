@@ -15,11 +15,24 @@ import io.flutter.plugin.common.MethodChannel
 import java.io.File
 import java.security.MessageDigest
 
+internal class InvalidUpdateApk : IllegalArgumentException()
+
+private fun requireValid(condition: Boolean) {
+    if (!condition) throw InvalidUpdateApk()
+}
+
+// Missing metadata means the OS could not inspect the archive. It is never
+// sufficient to install, but downloading the same bytes again will not help.
+internal fun <T> verifySigners(installed: Set<T>, candidate: Set<T>) {
+    check(installed.isNotEmpty() && candidate.isNotEmpty())
+    requireValid(installed == candidate)
+}
+
 internal fun cachedUpdateApk(cacheDir: File, code: Int, digest: String): File {
-    require(code > 0 && digest.matches(Regex("[a-f0-9]{64}")))
+    requireValid(code > 0 && digest.matches(Regex("[a-f0-9]{64}")))
     // Android may alias the app cache root. Reject links below that trusted root.
     val apk = File(cacheDir.canonicalFile, "MomentAIUpdates/$code-$digest.apk")
-    require(apk.canonicalFile == apk && apk.isFile)
+    requireValid(apk.canonicalFile == apk && apk.isFile)
     return apk
 }
 
@@ -37,16 +50,19 @@ internal class UpdateBridge(private val activity: Activity, messenger: BinaryMes
         MethodChannel(messenger, "org.hohu.momentai/updates").setMethodCallHandler { call, result ->
             when (call.method) {
                 "info" -> result.success(mapOf("direct" to direct, "sdk" to Build.VERSION.SDK_INT))
+                "canInstall" -> result.success(direct && canInstall())
                 "verify", "install" -> {
                     if (!direct) {
                         result.error("unsupported", null, null)
                         return@setMethodCallHandler
                     }
                     Thread({
-                        val file = runCatching { verify(call) }.getOrNull()
+                        val checked = runCatching { verify(call) }
                         activity.runOnUiThread {
+                            val file = checked.getOrNull()
                             when {
-                                file == null -> result.error("invalid", null, null)
+                                checked.exceptionOrNull() is InvalidUpdateApk -> result.error("invalid", null, null)
+                                file == null -> result.error("unreadable", null, null)
                                 call.method == "verify" -> result.success(null)
                                 activity.isDestroyed || activity.isFinishing || !activity.hasWindowFocus() || busy() ->
                                     result.error("busy", null, null)
@@ -74,18 +90,17 @@ internal class UpdateBridge(private val activity: Activity, messenger: BinaryMes
                 hash.update(buffer, 0, n)
             }
         }
-        require(hash.digest().joinToString("") { "%02x".format(it) } == digest)
+        requireValid(hash.digest().joinToString("") { "%02x".format(it) } == digest)
         val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             PackageManager.GET_SIGNING_CERTIFICATES
         } else {
             PackageManager.GET_SIGNATURES
         }
-        val candidate = requireNotNull(pm.getPackageArchiveInfo(apk.path, flags))
+        val candidate = checkNotNull(pm.getPackageArchiveInfo(apk.path, flags))
         val installed = pm.getPackageInfo(id, flags)
-        require(candidate.packageName == id && candidate.versionName == call.argument<String>("version"))
-        require(candidate.code() == code.toLong() && installed.code() < candidate.code())
-        val signers = installed.signers()
-        require(signers.isNotEmpty() && signers == candidate.signers())
+        requireValid(candidate.packageName == id && candidate.versionName == call.argument<String>("version"))
+        requireValid(candidate.code() == code.toLong() && installed.code() < candidate.code())
+        verifySigners(installed.signers(), candidate.signers())
         return apk
     }
 
@@ -99,9 +114,11 @@ internal class UpdateBridge(private val activity: Activity, messenger: BinaryMes
         signatures.orEmpty().toSet()
     }
 
+    private fun canInstall() = Build.VERSION.SDK_INT < Build.VERSION_CODES.O || pm.canRequestPackageInstalls()
+
     private fun openInstaller(file: File, result: MethodChannel.Result) {
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !pm.canRequestPackageInstalls()) {
+            if (!canInstall()) {
                 activity.startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.fromParts("package", id, null)))
                 result.error("permission", null, null)
                 return

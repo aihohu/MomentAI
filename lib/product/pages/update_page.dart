@@ -24,16 +24,6 @@ Future<void> openSupportLink(BuildContext context, String url) async {
   }
 }
 
-String _message(AppLocalizations s, UpdateIssue issue) => switch (issue) {
-  UpdateIssue.check => s.updatesError,
-  UpdateIssue.download => s.updatesBrowserFailure,
-  UpdateIssue.invalid => s.updatesInvalid,
-  UpdateIssue.permission => s.updatesPermission,
-  UpdateIssue.install => s.updatesInstallFailed,
-  UpdateIssue.busy => s.updatesBusy,
-  UpdateIssue.preferences => s.updatesPrefError,
-};
-
 String? _status(AppLocalizations s, UpdateController c) {
   if (c.stage == UpdateStage.checking) return s.updatesChecking;
   if (c.issue == UpdateIssue.check) return s.updatesError;
@@ -130,6 +120,9 @@ class AboutPage extends StatelessWidget {
                       title: switch (updates.stage) {
                         UpdateStage.downloading => s.updatesDownloading,
                         UpdateStage.verifying => s.updatesVerify,
+                        UpdateStage.paused
+                            when updates.downloaded == updates.release!.bytes =>
+                          s.updatesRecheck,
                         UpdateStage.paused => s.updatesPaused,
                         UpdateStage.ready => s.updatesDownloaded,
                         UpdateStage.installing => s.updatesInstalling,
@@ -316,26 +309,28 @@ class _UpdateSheet extends StatelessWidget {
         final downloading = c.stage == UpdateStage.downloading;
         final paused = c.stage == UpdateStage.paused;
         final ready = c.stage == UpdateStage.ready;
-        final notes =
-            item.notes[s.localeName.startsWith('zh') ? 'zh-CN' : 'en']!;
+        final recheck = paused && c.downloaded == item.bytes;
+        final progress =
+            downloading || (paused && !recheck && c.downloaded > 0);
+        final version = 'v${item.version}';
+        final size = progress
+            ? '${formatBytes(c.downloaded)} / ${formatBytes(item.bytes)}'
+            : formatBytes(item.bytes);
+
+        bool blocked() {
+          if (!c.busy()) return false;
+          ScaffoldMessenger.of(
+            ctx,
+          ).showSnackBar(SnackBar(content: Text(s.updatesBusy)));
+          return true;
+        }
+
         Future<void> openBrowser() async {
-          if (c.busy()) {
-            ScaffoldMessenger.of(
-              ctx,
-            ).showSnackBar(SnackBar(content: Text(s.updatesBusy)));
-            return;
-          }
-          await openSupportLink(ctx, item.apk!.toString());
+          if (!blocked()) await openSupportLink(ctx, item.apk!.toString());
         }
 
         Future<void> openStore() async {
           try {
-            if (c.busy()) {
-              ScaffoldMessenger.of(
-                ctx,
-              ).showSnackBar(SnackBar(content: Text(s.updatesBusy)));
-              return;
-            }
             await c.channel.invokeMethod<void>('store');
           } catch (_) {
             if (ctx.mounted) {
@@ -347,6 +342,34 @@ class _UpdateSheet extends StatelessWidget {
           }
         }
 
+        final (label, action) = switch (c.stage) {
+          _ when !android => (s.updatesOpenStore, openStore),
+          _ when !c.direct => (s.updatesBrowser, openBrowser),
+          UpdateStage.downloading => (s.updatesPause, c.pause),
+          UpdateStage.verifying => (s.updatesVerify, null),
+          UpdateStage.installing => (s.updatesInstalling, null),
+          UpdateStage.checking => (s.updatesChecking, null),
+          UpdateStage.ready => (
+            switch (c.issue) {
+              UpdateIssue.permission => s.updatesAllowInstall,
+              UpdateIssue.install => s.updatesRetryInstall,
+              _ => s.updatesInstall,
+            },
+            c.install,
+          ),
+          UpdateStage.paused => (
+            recheck ? s.updatesRecheck : s.updatesResume,
+            c.download,
+          ),
+          UpdateStage.idle => (
+            switch (c.issue) {
+              UpdateIssue.invalid => s.updatesRedownload,
+              UpdateIssue.download => s.updatesRetryDownload,
+              _ => s.updatesDownload,
+            },
+            c.download,
+          ),
+        };
         return SafeArea(
           top: false,
           child: SingleChildScrollView(
@@ -360,111 +383,68 @@ class _UpdateSheet extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               mainAxisSize: MainAxisSize.min,
               children: [
-                Text(s.updatesReady, style: text.titleLarge),
+                Text(s.updatesNewVersion, style: text.titleLarge),
                 const SizedBox(height: ProductMetrics.compactGap),
-                Text(
-                  android
-                      ? 'v${item.version}  ·  ${s.updatesBuild} ${item.build}  ·  ${formatBytes(item.bytes)}'
-                      : 'v${item.version}',
-                  style: text.bodyMedium?.copyWith(
+                DefaultTextStyle(
+                  style: text.bodyMedium!.copyWith(
                     color: colors.onSurfaceVariant,
                   ),
-                ),
-                const SizedBox(height: ProductMetrics.itemGap),
-                for (final note in notes)
-                  Padding(
-                    padding: const EdgeInsets.only(
-                      bottom: ProductMetrics.inlineGap,
-                    ),
-                    child: Text(note, style: ctx.productReadingBody),
-                  ),
-                Text(
-                  android ? s.updatesBackup : s.updatesAppStoreHint,
-                  style: text.bodyMedium?.copyWith(
-                    color: colors.onSurfaceVariant,
+                  child: Wrap(
+                    spacing: ProductMetrics.inlineGap,
+                    alignment: WrapAlignment.spaceBetween,
+                    children: [Text(version), if (android) Text(size)],
                   ),
                 ),
-                if (downloading ||
-                    paused ||
-                    c.stage == UpdateStage.verifying) ...[
-                  SettingsGroup.gap,
+                if (progress) ...[
+                  const SizedBox(height: ProductMetrics.itemGap),
                   LinearProgressIndicator(value: c.downloaded / item.bytes),
-                  const SizedBox(height: ProductMetrics.inlineGap),
-                  Text(
-                    '${formatBytes(c.downloaded)} / ${formatBytes(item.bytes)}',
-                    style: text.bodyMedium,
-                  ),
                 ],
-                if (ready)
-                  Text(
-                    s.updatesDownloaded,
-                    style: text.titleMedium?.copyWith(color: colors.primary),
-                  ),
-                if (c.issue case final error?)
-                  Padding(
-                    padding: const EdgeInsets.only(top: ProductMetrics.itemGap),
-                    child: Text(
-                      _message(s, error),
-                      style: text.bodyMedium?.copyWith(color: colors.error),
-                    ),
-                  ),
                 const SizedBox(height: ProductMetrics.gutter),
                 FilledButton(
                   key: const Key('update-primary'),
-                  onPressed: !android
-                      ? openStore
-                      : !c.direct
-                      ? openBrowser
-                      : downloading
-                      ? c.pause
-                      : c.working
+                  onPressed: action == null
                       ? null
-                      : ready
-                      ? c.install
-                      : c.download,
-                  child: Text(
-                    !android
-                        ? s.updatesOpenStore
-                        : !c.direct
-                        ? s.updatesBrowser
-                        : switch (c.stage) {
-                            UpdateStage.ready => s.updatesInstall,
-                            UpdateStage.installing => s.updatesInstalling,
-                            UpdateStage.downloading => s.updatesPause,
-                            UpdateStage.paused => s.updatesResume,
-                            UpdateStage.verifying => s.updatesVerify,
-                            _ => s.updatesDownload,
-                          },
-                  ),
+                      : () {
+                          if (!downloading && blocked()) return;
+                          action();
+                        },
+                  child: Text(label, textAlign: TextAlign.center),
                 ),
-                if (android &&
-                    c.direct &&
-                    !c.working &&
-                    c.issue != UpdateIssue.invalid)
-                  TextButton(
-                    onPressed: openBrowser,
-                    child: Text(s.updatesBrowser),
-                  ),
-                if (!c.working && !ready && !item.important)
-                  TextButton(
-                    onPressed: () {
-                      c.dismiss(skip: true);
-                      Navigator.pop(ctx);
-                    },
-                    child: Text(s.updatesSkip),
-                  ),
-                TextButton(
-                  onPressed: () {
-                    c.dismiss();
-                    Navigator.pop(ctx);
-                  },
-                  child: Text(
-                    downloading
-                        ? s.updatesBackground
-                        : ready || paused
-                        ? s.updatesContinue
-                        : s.updatesLater,
-                  ),
+                const SizedBox(height: ProductMetrics.compactGap),
+                Wrap(
+                  alignment: WrapAlignment.spaceEvenly,
+                  children: [
+                    if (android &&
+                        c.direct &&
+                        !c.working &&
+                        !ready &&
+                        c.issue != UpdateIssue.invalid)
+                      TextButton(
+                        onPressed: openBrowser,
+                        child: Text(s.updatesBrowser),
+                      ),
+                    if (!c.working && !ready && !item.important)
+                      TextButton(
+                        onPressed: () {
+                          c.dismiss(skip: true);
+                          Navigator.pop(ctx);
+                        },
+                        child: Text(s.updatesSkip),
+                      ),
+                    TextButton(
+                      onPressed: () {
+                        c.dismiss();
+                        Navigator.pop(ctx);
+                      },
+                      child: Text(
+                        downloading
+                            ? s.updatesBackground
+                            : ready || paused || c.working
+                            ? s.updatesContinue
+                            : s.updatesLater,
+                      ),
+                    ),
+                  ],
                 ),
               ],
             ),
