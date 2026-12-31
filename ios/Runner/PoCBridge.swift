@@ -372,7 +372,11 @@ final class PoCBridge: NSObject, FlutterStreamHandler, CameraProbeControllerDele
         result(FlutterError(code: "invalid_arguments", message: "text is required", details: nil))
         return
       }
-      runtime.addThought(text: text) { self.complete($0, flutterResult: result) }
+      runtime.addThought(
+        text: text,
+        sessionID: arguments?["sessionId"] as? String,
+        anchor: (arguments?["sampleOffset"] as? NSNumber)?.int64Value
+      ) { self.complete($0, flutterResult: result) }
     case "openCamera":
       openCamera(result: result)
     #if DEBUG && MOMENTAI_INTERNAL_TESTS

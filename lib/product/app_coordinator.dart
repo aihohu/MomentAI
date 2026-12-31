@@ -6,6 +6,7 @@ import 'package:momentai/l10n/app_localization.dart';
 import '../core/asr/bailian_recording.dart';
 import '../core/asr/bailian_settings.dart';
 import '../core/capture/capture_gateway.dart';
+import '../core/session/recording_title_origins.dart';
 import '../core/session/session_experience_gateway.dart';
 import '../core/session/session_repository.dart';
 import '../core/system/product_system_gateway.dart';
@@ -13,6 +14,7 @@ import '../domain/session/capture_snapshot.dart';
 import '../domain/session/recovery.dart';
 import '../domain/session/session_summary.dart';
 import '../domain/timeline/timeline_item.dart';
+import 'product_formatters.dart';
 
 class SessionDeletionResult {
   const SessionDeletionResult({
@@ -28,6 +30,8 @@ class SessionDeletionResult {
   final Object? deletionError;
 }
 
+enum CaptureAction { camera, thought, bookmark }
+
 class AppCoordinator extends ChangeNotifier with WidgetsBindingObserver {
   AppCoordinator({
     required this.captureGateway,
@@ -41,6 +45,9 @@ class AppCoordinator extends ChangeNotifier with WidgetsBindingObserver {
   final BailianRecording? bailian;
   final CaptureGateway captureGateway;
   final SessionRepository sessionRepository;
+  late final _titles = RecordingTitleOrigins(
+    persistent: sessionRepository is NativeSessionRepository,
+  );
   final ProductSystemGateway systemGateway;
   final bool Function()? modelOperationActive;
   final Listenable? modelOperationChanges;
@@ -58,6 +65,9 @@ class AppCoordinator extends ChangeNotifier with WidgetsBindingObserver {
         _snapshot.directory != value.directory) {
       _captureTimeline = const [];
       _timelineError = null;
+      _pendingActions = {};
+      _timelineRefreshTail = Future<void>.value();
+      _queuedTimelineRefresh = null;
     }
     _snapshot = value;
   }
@@ -75,10 +85,11 @@ class AppCoordinator extends ChangeNotifier with WidgetsBindingObserver {
   Future<void> _systemReadTail = Future<void>.value();
   List<TimelineItem> _captureTimeline = const [];
   Object? _timelineError;
-  String? _captureAction;
+  Set<CaptureAction> _pendingActions = {};
   String? _backgroundExitAcknowledgedSessionId;
   bool _cameraPurposeExplained = false;
   Future<void> _timelineRefreshTail = Future<void>.value();
+  Future<void>? _queuedTimelineRefresh;
 
   bool get isLoading => _loading;
   bool get isBusy => _busy;
@@ -107,12 +118,21 @@ class AppCoordinator extends ChangeNotifier with WidgetsBindingObserver {
   Object? get systemError => _systemError;
   List<TimelineItem> get captureTimeline => _captureTimeline;
   Object? get timelineError => _timelineError;
-  String? get captureAction => _captureAction;
-  bool get isCaptureActionBusy => _captureAction != null;
-  bool get canAddCaptureEvent =>
-      const {'recording', 'paused'}.contains(_capture.state) &&
+  bool get isCaptureActionBusy => _pendingActions.isNotEmpty;
+  bool isPending(CaptureAction action) => _pendingActions.contains(action);
+  bool get _acceptsAnnotations =>
+      !_disposed &&
       !_busy &&
-      !isCaptureActionBusy;
+      const {'recording', 'paused'}.contains(_capture.state);
+
+  // The camera and note editor both own the foreground. A highlight needs
+  // neither and must reach the native writer at the moment it is tapped.
+  bool canStartCaptureAction(CaptureAction action) =>
+      _acceptsAnnotations &&
+      (action == CaptureAction.bookmark
+          ? !isPending(CaptureAction.bookmark)
+          : !isPending(CaptureAction.camera) &&
+                !isPending(CaptureAction.thought));
   bool get cameraPurposeExplained => _cameraPurposeExplained;
   bool get needsBackgroundExitConfirmation =>
       _capture.sessionId.isNotEmpty &&
@@ -215,7 +235,7 @@ class AppCoordinator extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<CaptureSnapshot> startRecording(
-    String title, {
+    String? title, {
     BailianConnection? confirmedConnection,
     bool recordingOnly = false,
   }) async {
@@ -241,8 +261,11 @@ class AppCoordinator extends ChangeNotifier with WidgetsBindingObserver {
       checkTarget();
       _captureTimeline = const [];
       _timelineError = null;
+      final generated = title == null
+          ? defaultSessionTitle(DateTime.now())
+          : null;
       _capture = await captureGateway.start(
-        title: title,
+        title: title ?? generated!,
         bailianRealtime: confirmedConnection != null,
         recordingOnly: recordingOnly,
       );
@@ -259,6 +282,11 @@ class AppCoordinator extends ChangeNotifier with WidgetsBindingObserver {
           await bailian!.stopCloudAudio(_capture, useLocal: false);
         }
       }
+      try {
+        await _titles.remember(_capture.directory, generated);
+      } on Exception {
+        // Title metadata must never interrupt an active recording.
+      }
       await refreshCaptureTimeline();
       await refreshSessions();
       return _capture;
@@ -269,11 +297,16 @@ class AppCoordinator extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<CaptureSnapshot> _suspendCapture(
-    Future<CaptureSnapshot> Function() action,
-  ) async {
+    Future<CaptureSnapshot> Function() action, {
+    int? stopAtUs,
+  }) async {
     final cloud = _capture.bailianRealtime ? bailian : null;
     if (cloud == null) return action();
-    cloud.suspend(_capture.sessionId);
+    if (stopAtUs != null && _capture.state == 'recording') {
+      cloud.beginStop(_capture.sessionId, stopAtUs);
+    } else {
+      cloud.suspend(_capture.sessionId);
+    }
     try {
       return await action();
     } catch (_) {
@@ -284,11 +317,14 @@ class AppCoordinator extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<CaptureSnapshot> stopRecording() async {
     if (_busy || isCaptureActionBusy || !_capture.canStop) return _capture;
+    final stopAtUs = DateTime.now().microsecondsSinceEpoch;
     _busy = true;
     _error = null;
-    notifyListeners();
     try {
-      _capture = await _suspendCapture(captureGateway.stop);
+      // Seal the stream and dispatch native stop before any UI listeners run.
+      final stopping = _suspendCapture(captureGateway.stop, stopAtUs: stopAtUs);
+      notifyListeners();
+      _capture = await stopping;
       await refreshCaptureTimeline();
       await _refreshRecoveryCandidates();
       await refreshSessions();
@@ -372,10 +408,43 @@ class AppCoordinator extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
-  Future<SessionSummary> renameSession(
-    SessionSummary session,
-    String title,
+  Future<void> applySummaryTitle(
+    SessionSummary original,
+    String requestedTitle,
+    String suggestion,
   ) async {
+    if (isDisposed ||
+        original.isAudioImport ||
+        original.importedFromSessionId.isNotEmpty) {
+      return;
+    }
+    final current = await sessionRepository.getSession(original.sessionId);
+    if (isDisposed ||
+        current.sessionId != original.sessionId ||
+        current.directory != original.directory ||
+        !current.startedAt.isAtSameMomentAs(original.startedAt) ||
+        current.title != requestedTitle ||
+        current.title == suggestion) {
+      return;
+    }
+    // Read the marker last. While loading the record, the user could have
+    // explicitly chosen a title identical to the original date.
+    final origin = await _titles.read(current.directory);
+    final generated = origin == null
+        ? isDefaultSessionTitle(requestedTitle, current.startedAt)
+        : origin != RecordingTitleOrigins.manual && origin == requestedTitle;
+    if (isDisposed || !generated) return;
+    await _rename(current, suggestion, manual: false);
+  }
+
+  Future<SessionSummary> renameSession(SessionSummary session, String title) =>
+      _rename(session, title, manual: true);
+
+  Future<SessionSummary> _rename(
+    SessionSummary session,
+    String title, {
+    required bool manual,
+  }) async {
     if (_busy ||
         session.status.isActive ||
         session.status == SessionStatus.recovering) {
@@ -384,6 +453,7 @@ class AppCoordinator extends ChangeNotifier with WidgetsBindingObserver {
     _busy = true;
     notifyListeners();
     try {
+      if (manual) await _titles.remember(session.directory, null);
       final renamed = await sessionRepository.renameSession(
         session.sessionId,
         title,
@@ -547,17 +617,35 @@ class AppCoordinator extends ChangeNotifier with WidgetsBindingObserver {
       ? _system.microphonePermission
       : _system.cameraPermission;
 
-  Future<Map<Object?, Object?>> openCamera() =>
-      _runCaptureAction('camera', () async {
-        await _requirePermission(ProductPermission.camera);
-        return captureGateway.openCamera();
-      });
+  Future<Map<Object?, Object?>> openCamera() {
+    final session = _pendingActions;
+    return _runCaptureAction(CaptureAction.camera, () async {
+      await _requirePermission(ProductPermission.camera);
+      if (!_acceptsAnnotations || !identical(session, _pendingActions)) {
+        throw StateError('Camera no longer belongs to this recording');
+      }
+      return captureGateway.openCamera();
+    });
+  }
 
   Future<Map<Object?, Object?>> addBookmark() =>
-      _runCaptureAction('bookmark', captureGateway.addBookmark);
+      _runCaptureAction(CaptureAction.bookmark, captureGateway.addBookmark);
 
-  Future<Map<Object?, Object?>> addThought(String text) =>
-      _runCaptureAction('thought', () => captureGateway.addThought(text));
+  Future<Map<Object?, Object?>> addThought(
+    String text, {
+    required ThoughtAnchor anchor,
+  }) {
+    if (anchor.sessionId.isEmpty ||
+        anchor.sessionId != _capture.sessionId ||
+        anchor.sample < 0 ||
+        anchor.sample > _capture.committedSamples) {
+      throw StateError('Note no longer belongs to this recording');
+    }
+    return _runCaptureAction(
+      CaptureAction.thought,
+      () => captureGateway.addThought(text, anchor: anchor),
+    );
+  }
 
   void markCameraPurposeExplained() {
     _cameraPurposeExplained = true;
@@ -580,8 +668,13 @@ class AppCoordinator extends ChangeNotifier with WidgetsBindingObserver {
       notifyListeners();
       return Future<void>.value();
     }
+    // The native event and method reply can both request a refresh. Share
+    // only a queued read, never a read that began before the latest write.
+    final queued = _queuedTimelineRefresh;
+    if (queued != null) return queued;
     final refresh = _timelineRefreshTail.then((_) async {
       if (!current()) return;
+      _queuedTimelineRefresh = null;
       try {
         final rows = await captureGateway.timeline(directory);
         if (!current()) return;
@@ -600,6 +693,7 @@ class AppCoordinator extends ChangeNotifier with WidgetsBindingObserver {
       }
       notifyListeners();
     });
+    _queuedTimelineRefresh = refresh;
     _timelineRefreshTail = refresh.catchError((_) {});
     return refresh;
   }
@@ -649,22 +743,34 @@ class AppCoordinator extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<Map<Object?, Object?>> _runCaptureAction(
-    String action,
+    CaptureAction action,
     Future<Map<Object?, Object?>> Function() operation,
   ) async {
-    if (!canAddCaptureEvent) {
+    if (!canStartCaptureAction(action)) {
       throw StateError(l10n.notesCannotBeAddedInTheCurrent);
     }
-    _captureAction = action;
+    final pending = _pendingActions;
+    pending.add(action);
     notifyListeners();
+    final Map<Object?, Object?> result;
     try {
-      final result = await operation();
-      await refreshCaptureTimeline();
-      return result;
+      result = await operation();
     } finally {
-      _captureAction = null;
-      notifyListeners();
+      // Release as soon as native storage replies. A slow timeline query
+      // must not disable the dock or leave an already saved note open.
+      pending.remove(action);
+      if (!_disposed && identical(pending, _pendingActions)) notifyListeners();
     }
+    if (!_disposed && identical(pending, _pendingActions)) {
+      final refresh = refreshCaptureTimeline();
+      if (action == CaptureAction.bookmark) {
+        // The confirmation can include its ordinal after the read succeeds.
+        await refresh;
+      } else {
+        unawaited(refresh);
+      }
+    }
+    return result;
   }
 
   @override

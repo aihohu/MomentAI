@@ -99,7 +99,17 @@ class FakeCaptureGateway implements CaptureGateway {
   }
 
   @override
-  Future<Map<Object?, Object?>> addThought(String text) async {
+  Future<Map<Object?, Object?>> addThought(
+    String text, {
+    ThoughtAnchor? anchor,
+  }) async {
+    final sample = anchor?.sample ?? current.committedSamples;
+    if (anchor != null &&
+        (anchor.sessionId != current.sessionId ||
+            sample < 0 ||
+            sample > current.committedSamples)) {
+      throw StateError('Invalid note position');
+    }
     thoughts.add(text.trim());
     timelineItems.add(
       TimelineItem.fromMap({
@@ -107,14 +117,14 @@ class FakeCaptureGateway implements CaptureGateway {
         'eventId': 'evt_thought_${thoughts.length}',
         'type': 'thought',
         'captureState': 'committed',
-        'sampleOffset': current.committedMs * 16,
-        'atMs': current.committedMs,
+        'sampleOffset': sample,
+        'atMs': sample ~/ 16,
         'payload': {'text': text.trim(), 'source': 'user_text'},
       }),
     );
     return {
       'eventId': 'evt_thought_${thoughts.length}',
-      'atMs': current.committedMs,
+      'atMs': sample ~/ 16,
       'text': text.trim(),
     };
   }

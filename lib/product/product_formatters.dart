@@ -29,6 +29,9 @@ String transcriptionGapLabel(
   return l10n.speechGap(timestamp(startMs), timestamp(endMs));
 }
 
+String recordConfirmationDetails(SessionSummary r) =>
+    '${formatSessionDate(r.startedAt, includeYear: true)} · ${formatDuration(r.durationMs)}';
+
 String formatSessionDate(
   DateTime date, {
   bool includeYear = false,
@@ -75,6 +78,16 @@ String sessionDateLabel(SessionSummary session) =>
 String defaultSessionTitle(DateTime date, {AppLocalizations? strings}) =>
     (strings ?? l10n).recordingAtDate(
       formatSessionDate(date, strings: strings),
+    );
+
+bool isDefaultSessionTitle(String title, DateTime startedAt) =>
+    AppLocalizations.supportedLocales.any(
+      (locale) =>
+          title ==
+          defaultSessionTitle(
+            startedAt,
+            strings: lookupAppLocalizations(locale),
+          ),
     );
 
 String formatBytes(int bytes) {

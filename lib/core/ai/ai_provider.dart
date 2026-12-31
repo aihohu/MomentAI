@@ -7,6 +7,9 @@ import 'package:momentai/l10n/app_localization.dart';
 import 'ai_models.dart';
 import 'ai_presets.dart';
 import 'ai_request.dart';
+import 'summary_diagnostics.dart';
+
+export 'summary_diagnostics.dart' show SummaryInvocation;
 
 class AiCancellation {
   bool _cancelled = false;
@@ -49,8 +52,9 @@ abstract interface class AiProvider {
   Stream<AiStreamEvent> generate(
     AiCredentials credentials,
     List<AiMessage> messages,
-    AiCancellation cancellation,
-  );
+    AiCancellation cancellation, {
+    SummaryInvocation? summary,
+  });
 }
 
 class RoutingAiProvider implements AiProvider {
@@ -67,17 +71,20 @@ class RoutingAiProvider implements AiProvider {
   Stream<AiStreamEvent> generate(
     AiCredentials credentials,
     List<AiMessage> messages,
-    AiCancellation cancellation,
-  ) => switch (credentials.configuration.apiKind) {
+    AiCancellation cancellation, {
+    SummaryInvocation? summary,
+  }) => switch (credentials.configuration.apiKind) {
     AiApiKind.openAiCompatible => _openAiCompatible.generate(
       credentials,
       messages,
       cancellation,
+      summary: summary,
     ),
     AiApiKind.anthropic => _anthropic.generate(
       credentials,
       messages,
       cancellation,
+      summary: summary,
     ),
   };
 }
@@ -93,12 +100,18 @@ class PolicyCheckedAiProvider implements AiProvider {
   Stream<AiStreamEvent> generate(
     AiCredentials credentials,
     List<AiMessage> messages,
-    AiCancellation cancellation,
-  ) {
+    AiCancellation cancellation, {
+    SummaryInvocation? summary,
+  }) {
     try {
       cancellation.check();
       check(credentials.configuration);
-      return delegate.generate(credentials, messages, cancellation);
+      return delegate.generate(
+        credentials,
+        messages,
+        cancellation,
+        summary: summary,
+      );
     } catch (error, stack) {
       return Stream.error(error, stack);
     }
@@ -214,6 +227,70 @@ bool _explicitRegionDenial(Map<dynamic, dynamic> error) {
   return error['message'] == 'User location is not supported for the API use.';
 }
 
+// Model Studio's hybrid models only. A provider label, model prefix or
+// user-supplied display name cannot establish compatibility on its own.
+// https://help.aliyun.com/zh/model-studio/deep-thinking
+const _hybridQwenModels = {
+  'qwen4-max',
+  'qwen4-35b-a3b',
+  'qwen3.8-flash',
+  'qwen3.8-max',
+  'qwen3.8-max-0902',
+  'qwen3.8-27b',
+  'qwen3.7-max',
+  'qwen3.7-max-2026-05-20',
+  'qwen3.7-max-2026-06-08',
+  'qwen3.7-plus',
+  'qwen3.7-plus-2026-05-26',
+  'qwen3.7-flash',
+  'qwen3.7-flash-2026-07-15',
+  'qwen3.6-plus',
+  'qwen3.6-plus-2026-04-02',
+  'qwen3.6-flash',
+  'qwen3.6-flash-2026-04-16',
+  'qwen3.5-plus',
+  'qwen3.5-plus-2026-02-15',
+  'qwen3.5-flash',
+  'qwen3.5-flash-2026-02-23',
+  'qwen3.5-397b-a17b',
+  'qwen3.5-122b-a10b',
+  'qwen3.5-27b',
+  'qwen3.5-35b-a3b',
+};
+
+final _workspaceHost = RegExp(
+  r'^([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\.'
+  r'(cn-beijing|ap-southeast-1|cn-hongkong|ap-northeast-1|eu-central-1|us-east-1)'
+  r'\.maas\.aliyuncs\.com$',
+);
+
+bool _canDisableThinking(AiConfiguration config) {
+  if (config.presetId != 'dashscope' ||
+      config.apiKind != AiApiKind.openAiCompatible ||
+      !_hybridQwenModels.contains(config.model)) {
+    return false;
+  }
+  final uri = config.endpoint;
+  if (uri.scheme != 'https' ||
+      uri.port != 443 ||
+      uri.userInfo.isNotEmpty ||
+      uri.hasQuery ||
+      uri.hasFragment ||
+      uri.path != '/compatible-mode/v1/chat/completions') {
+    return false;
+  }
+  if (const {
+    'dashscope.aliyuncs.com',
+    'dashscope-intl.aliyuncs.com',
+    'dashscope-us.aliyuncs.com',
+    'cn-hongkong.dashscope.aliyuncs.com',
+  }.contains(uri.host)) {
+    return true;
+  }
+  final workspace = _workspaceHost.firstMatch(uri.host)?.group(1);
+  return workspace != null && workspace != 'trial' && workspace != 'token-plan';
+}
+
 class ChatCompletionsAiProvider implements AiProvider {
   ChatCompletionsAiProvider({
     AiHttpTransport Function()? transportFactory,
@@ -228,8 +305,9 @@ class ChatCompletionsAiProvider implements AiProvider {
   Stream<AiStreamEvent> generate(
     AiCredentials credentials,
     List<AiMessage> messages,
-    AiCancellation cancellation,
-  ) async* {
+    AiCancellation cancellation, {
+    SummaryInvocation? summary,
+  }) async* {
     cancellation.check();
     final config = credentials.configuration;
     final transport = _transportFactory();
@@ -256,6 +334,8 @@ class ChatCompletionsAiProvider implements AiProvider {
               'model': config.model,
               'messages': messages.map((item) => item.toMap()).toList(),
               'stream': true,
+              if (summary != null && _canDisableThinking(config))
+                'enable_thinking': false,
               if (config.outputTokenLimit != null)
                 config.tokenLimitParameter: config.outputTokenLimit,
               if (config.includeUsage)
@@ -263,6 +343,7 @@ class ChatCompletionsAiProvider implements AiProvider {
             }),
           )
           .timeout(idleTimeout);
+      summary?.response();
       cancellation.check();
       if (response.status != 200) {
         throw await aiHttpFailure(response.status, response.body);
@@ -324,6 +405,15 @@ class ChatCompletionsAiProvider implements AiProvider {
           throw AiFailure(l10n.theModelServiceReturnedAnErrorCheck);
         }
         final usage = map['usage'];
+        if (summary != null && usage is Map) {
+          final details = usage['completion_tokens_details'];
+          summary.usage(
+            input: usage['prompt_tokens'],
+            output: usage['completion_tokens'],
+            reasoning: details is Map ? details['reasoning_tokens'] : null,
+            total: usage['total_tokens'],
+          );
+        }
         if (usage is Map &&
             usage['total_tokens'] is int &&
             usage['total_tokens'] >= 0) {
@@ -415,8 +505,9 @@ class AnthropicMessagesAiProvider implements AiProvider {
   Stream<AiStreamEvent> generate(
     AiCredentials credentials,
     List<AiMessage> messages,
-    AiCancellation cancellation,
-  ) async* {
+    AiCancellation cancellation, {
+    SummaryInvocation? summary,
+  }) async* {
     cancellation.check();
     final config = credentials.configuration;
     final transport = _transportFactory();
@@ -455,6 +546,7 @@ class AnthropicMessagesAiProvider implements AiProvider {
             }),
           )
           .timeout(idleTimeout);
+      summary?.response();
       cancellation.check();
       if (response.status != 200) {
         throw await aiHttpFailure(response.status, response.body);
@@ -529,6 +621,7 @@ class AnthropicMessagesAiProvider implements AiProvider {
           final usage = message is Map ? message['usage'] : null;
           if (usage is Map) {
             final input = usage['input_tokens'];
+            summary?.usage(input: input);
             final read = usage['cache_read_input_tokens'] ?? 0;
             final created = usage['cache_creation_input_tokens'] ?? 0;
             if (input is int &&
@@ -570,6 +663,7 @@ class AnthropicMessagesAiProvider implements AiProvider {
           final usage = map['usage'];
           if (usage is Map && usage['output_tokens'] is int) {
             outputTokens = usage['output_tokens'] as int;
+            summary?.usage(output: outputTokens);
             yield AiStreamEvent(totalTokens: reportedTotal());
           }
           continue;

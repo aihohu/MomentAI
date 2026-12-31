@@ -367,8 +367,8 @@ void main() {
         await speech.save(useCloud: false);
         await tester.pumpAndSettle();
         expect(target.matches(speech.connection), isTrue);
-        expect(inModel(balancedRealtimeModelId, '使用中'), findsOneWidget);
-        expect(find.text(l10n.onDeviceDefault), findsNothing);
+        expect(inModel(balancedRealtimeModelId, '本机默认'), findsOneWidget);
+        expect(find.text(l10n.inUse), findsNothing);
         expect(find.text(l10n.localModelsCloudHint), findsNothing);
         if (bailianOutput != null) {
           await saveAcceptanceFrame(
@@ -434,6 +434,11 @@ void main() {
       await tester.scrollUntilVisible(refinementCard, 220);
       expect(find.text(l10n.postAsrGroup), findsOneWidget);
       expect(find.text(l10n.multilingualRefinement), findsOneWidget);
+      expect(find.textContaining('SenseVoice Small · 本地运行'), findsNothing);
+      await tester.ensureVisible(find.text(l10n.multilingualRefinement));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(l10n.multilingualRefinement));
+      await tester.pumpAndSettle();
       expect(find.textContaining('SenseVoice Small · 本地运行'), findsOneWidget);
       final balancedButton = find.byKey(
         const Key('primary-model-$balancedRealtimeModelId'),
@@ -477,7 +482,7 @@ void main() {
       expect(
         find.descendant(
           of: find.byKey(const Key('local-model-$balancedRealtimeModelId')),
-          matching: find.text(l10n.inUse),
+          matching: find.text(l10n.onDeviceDefault),
         ),
         findsOneWidget,
       );

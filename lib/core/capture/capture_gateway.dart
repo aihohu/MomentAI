@@ -18,7 +18,10 @@ abstract interface class CaptureGateway {
   Future<RecoveryOutcome> recover(String directory);
   Future<Map<Object?, Object?>> openCamera();
   Future<Map<Object?, Object?>> addBookmark();
-  Future<Map<Object?, Object?>> addThought(String text);
+  Future<Map<Object?, Object?>> addThought(
+    String text, {
+    ThoughtAnchor? anchor,
+  });
   Future<List<TimelineItem>> timeline(String directory);
 }
 
@@ -44,8 +47,10 @@ class ProductCaptureGateway implements CaptureGateway {
   Future<Map<Object?, Object?>> addBookmark() => _bridge.addBookmark();
 
   @override
-  Future<Map<Object?, Object?>> addThought(String text) =>
-      _bridge.addThought(text);
+  Future<Map<Object?, Object?>> addThought(
+    String text, {
+    ThoughtAnchor? anchor,
+  }) => _bridge.addThought(text, anchor: anchor);
 
   @override
   Future<List<TimelineItem>> timeline(String directory) =>

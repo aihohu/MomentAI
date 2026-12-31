@@ -240,7 +240,7 @@ class _StorageManagementPageState extends State<StorageManagementPage> {
               ),
             ],
           )
-        else
+        else if (_coordinator.sessions.isNotEmpty)
           FilledButton.tonalIcon(
             key: const Key('storage-manage-recordings'),
             onPressed: _actionsEnabled && _coordinator.sessions.isNotEmpty
@@ -397,9 +397,18 @@ class _StorageDeleteConfirmation extends StatelessWidget {
                           padding: const EdgeInsets.symmetric(
                             vertical: ProductMetrics.inlineGap,
                           ),
-                          child: Text(
-                            _recordTitle(records[index - 1]),
-                            style: Theme.of(context).textTheme.titleMedium,
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                _recordTitle(records[index - 1]),
+                                style: Theme.of(context).textTheme.titleMedium,
+                              ),
+                              Text(
+                                recordConfirmationDetails(records[index - 1]),
+                                style: Theme.of(context).textTheme.bodySmall,
+                              ),
+                            ],
                           ),
                         ),
                 ),

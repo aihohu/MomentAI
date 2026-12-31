@@ -17,7 +17,15 @@ import 'support/product/app.dart';
 import 'support/product/capture.dart';
 import 'support/product/sessions.dart';
 
-const _releases = ['0.2.4', '0.2.3', '0.2.2', '0.2.1', '0.2.0', '0.1.0'];
+const _releases = [
+  '0.2.5',
+  '0.2.4',
+  '0.2.3',
+  '0.2.2',
+  '0.2.1',
+  '0.2.0',
+  '0.1.0',
+];
 
 class _System extends FakeProductSystemGateway {
   @override
@@ -261,7 +269,7 @@ void main() {
     for (final (stage, issue, label) in [
       (UpdateStage.idle, null, '下载更新'),
       (UpdateStage.idle, UpdateIssue.invalid, '重新下载'),
-      (UpdateStage.ready, UpdateIssue.permission, '允许安装'),
+      (UpdateStage.ready, UpdateIssue.permission, '去设置允许安装'),
       (UpdateStage.ready, null, '立即安装'),
       (UpdateStage.paused, UpdateIssue.download, '重新校验'),
       (UpdateStage.downloading, null, '暂停下载'),
@@ -275,7 +283,10 @@ void main() {
         await mount(t, about(c, 'zh', '0.2.2'));
         await tap(t, 'update-offer');
         await save(t, 'offer-zh-${stage.name}-${issue?.name ?? "normal"}');
-        expect(find.text('新版本'), findsOneWidget);
+        expect(
+          find.text(issue == UpdateIssue.invalid ? '校验未通过' : '新版本'),
+          findsOneWidget,
+        );
         expect(find.textContaining('77 MB'), findsOneWidget);
         expect(find.textContaining('构建号'), findsNothing);
         expect(find.textContaining('改进录音'), findsNothing);

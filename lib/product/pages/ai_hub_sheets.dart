@@ -268,7 +268,12 @@ class _Composer extends StatelessWidget {
 }
 
 class _ScopePicker extends StatefulWidget {
-  const _ScopePicker({required this.records, required this.selected});
+  const _ScopePicker({
+    required this.records,
+    required this.selected,
+    required this.loadSource,
+  });
+  final Future<AiSourceSnapshot> Function(String) loadSource;
   final List<SessionSummary> records;
   final Map<String, String> selected;
   @override
@@ -276,6 +281,34 @@ class _ScopePicker extends StatefulWidget {
 }
 
 class _ScopePickerState extends State<_ScopePicker> {
+  // Read only visible records whose live counters might not reflect post-ASR.
+  final _warnings = <String, Future<String?>>{};
+  Future<String?> _warning(SessionSummary session) async {
+    try {
+      final source = await widget.loadSource(session.sessionId);
+      if (source.text.trim().isEmpty) return l10n.scopeTextAbsent;
+      if (session.hasTranscriptionGaps &&
+          source.hasGaps &&
+          !session.showAudioGapWarning) {
+        return l10n.scopeTextPartial;
+      }
+    } on Object {
+      // Failure to read is not evidence of missing words.
+    }
+    return null;
+  }
+
+  Widget _subtitle(SessionSummary r) {
+    final details =
+        '${sessionSourceLabel(r)} · ${formatSessionDate(r.startedAt)} · ${formatDuration(r.durationMs)}';
+    if (r.transcriptCount > 0 && !r.hasTranscriptionGaps) return Text(details);
+    return FutureBuilder<String?>(
+      key: ValueKey(r.sessionId),
+      future: _warnings.putIfAbsent(r.sessionId, () => _warning(r)),
+      builder: (_, result) => Text([details, ?result.data].join(' · ')),
+    );
+  }
+
   late final Map<String, String> _selected = {
     for (final record in widget.records)
       if (widget.selected.containsKey(record.sessionId))
@@ -341,9 +374,7 @@ class _ScopePickerState extends State<_ScopePicker> {
                           value: _selected.containsKey(r.sessionId),
                           controlAffinity: ListTileControlAffinity.leading,
                           title: Text(_recordName(r)),
-                          subtitle: Text(
-                            '${sessionSourceLabel(r)} · ${formatSessionDate(r.startedAt)} · ${formatDuration(r.durationMs)}',
-                          ),
+                          subtitle: _subtitle(r),
                           onChanged: (checked) => setState(() {
                             if (checked == true) {
                               _selected[r.sessionId] = _recordName(r);

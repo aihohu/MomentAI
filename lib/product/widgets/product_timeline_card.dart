@@ -70,6 +70,12 @@ class ProductTimelineRow extends StatelessWidget {
             context.productColors.primary,
           )
         : _visuals(context, item);
+    final hideLabel =
+        item.isTranscript &&
+        item.type != 'liveDraft' &&
+        !repairingGap &&
+        citationRange == null &&
+        label == l10n.transcript;
     final time = formatDuration(item.atMs);
     return IntrinsicHeight(
       child: Row(
@@ -109,6 +115,7 @@ class ProductTimelineRow extends StatelessWidget {
                     ),
                     child: Icon(
                       selected && playing ? Icons.graphic_eq_rounded : icon,
+                      semanticLabel: hideLabel ? label : null,
                       size: 13,
                       color: selected ? context.productColors.onPrimary : color,
                     ),
@@ -182,21 +189,24 @@ class ProductTimelineRow extends StatelessWidget {
                                 ),
                               ),
                               const SizedBox(width: 8),
-                              Expanded(
-                                child: Text(
-                                  citationRange == null
-                                      ? label
-                                      : l10n.citedPassage,
-                                  maxLines: 1,
-                                  textAlign: TextAlign.right,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    color: color,
-                                    fontSize: 13,
-                                    fontWeight: FontWeight.w500,
+                              if (hideLabel)
+                                const Spacer()
+                              else
+                                Expanded(
+                                  child: Text(
+                                    citationRange == null
+                                        ? label
+                                        : l10n.citedPassage,
+                                    maxLines: 1,
+                                    textAlign: TextAlign.right,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      color: color,
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w500,
+                                    ),
                                   ),
                                 ),
-                              ),
                               if (playable && canPlay) ...[
                                 const SizedBox(width: 4),
                                 Icon(
@@ -281,14 +291,7 @@ class ProductTimelineRow extends StatelessWidget {
                                 ],
                               ),
                             ],
-                          ] else if (item.isBookmark) ...[
-                            const SizedBox(height: 6),
-                            Text(
-                              canPlay
-                                  ? l10n.tapToListenToThisHighlightedMoment
-                                  : l10n.highlightSavedAtThisMoment,
-                            ),
-                          ] else ...[
+                          ] else if (!item.isBookmark) ...[
                             const SizedBox(height: 6),
                             Text(
                               repairingGap
@@ -375,7 +378,7 @@ class ProductTimelineRow extends StatelessWidget {
     if (item.isThought) {
       return (
         Icons.edit_note_rounded,
-        l10n.textNote,
+        l10n.note,
         context.productColors.onSurfaceVariant,
       );
     }
@@ -449,6 +452,9 @@ class ProductTimelineRow extends StatelessWidget {
   static String _pauseEndedLabel(TimelineItem item) {
     final duration = _number(item.payload['duration_ms']);
     final reason = item.payload['end_reason']?.toString();
+    if (reason == 'resumed' && duration >= 1000) {
+      return l10n.pauseDurationLabel(formatDuration(duration));
+    }
     final prefix = switch (reason) {
       'session_stopped' => l10n.safelyFinishedWhilePaused,
       'session_recovered' => l10n.safelyFinishedAfterRecoveringAPausedRecording,

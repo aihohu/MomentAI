@@ -541,7 +541,16 @@ class _BailianSettingsPageState extends State<BailianSettingsPage> {
                       info != null &&
                       info.supportedModelIds.contains(modelId)) ...[
                     const SizedBox(height: ProductMetrics.gutter),
-                    const ModelCapabilityPanel(AiModelCapabilities.realtime),
+                    ExpansionTile(
+                      tilePadding: EdgeInsets.zero,
+                      title: Text(s.modelDetailsLabel),
+                      children: [
+                        SelectableText(modelId!),
+                        const ModelCapabilityPanel(
+                          AiModelCapabilities.realtime,
+                        ),
+                      ],
+                    ),
                   ],
                 ],
               ],

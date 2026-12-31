@@ -175,7 +175,9 @@ internal class ProductPlatformBridge(
             "addThought" -> runtime.addCapture(
                 "thought",
                 call.argument<String>("text") ?: "",
-                reply
+                sessionId = call.argument<String>("sessionId"),
+                anchor = call.argument<Number>("sampleOffset")?.toLong(),
+                reply = reply
             )
             "scanRecovery" -> data(result) {
                 SessionStore.list(SessionStore.root(context)).filter {

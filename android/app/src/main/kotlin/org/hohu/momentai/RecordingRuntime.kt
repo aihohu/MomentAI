@@ -23,6 +23,27 @@ import java.util.UUID
 
 typealias NativeReply = (Result<Any?>) -> Unit
 
+/** One gate per recording. Do not admit a read that straddled a stop request. */
+internal class CaptureInputGate {
+    @Volatile var closing = false
+
+    inline fun read(block: () -> Int): Int? {
+        if (closing) return null
+        val count = block()
+        // Surface read errors and malformed PCM even if stop raced the read.
+        return if (closing && count >= 0 && count % 2 == 0) null else count
+    }
+}
+
+// A notification stop has no Dart tap time. Keep its cutoff on the live
+// finalizing event only, never in the snapshot replayed to a new listener.
+internal fun Map<String, Any?>.withCaptureStop(cutoffUs: Long?): Map<String, Any?> =
+    if (cutoffUs != null && this["state"] == "finalizing") {
+        this + ("captureStoppedAtUs" to cutoffUs)
+    } else {
+        this
+    }
+
 /** One microphone owner and one ordered writer. ASR never runs on this thread. */
 class RecordingRuntime private constructor(private val context: Context) {
     private val thread = HandlerThread(
@@ -33,6 +54,8 @@ class RecordingRuntime private constructor(private val context: Context) {
     }
     private val worker = Handler(thread.looper)
     private val main = Handler(Looper.getMainLooper())
+
+    @Volatile private var inputGate = CaptureInputGate()
     private var recorder: AudioRecord? = null
     private var store: SessionStore? = null
     private var receipt: CaptureReceipt? = null
@@ -164,6 +187,7 @@ class RecordingRuntime private constructor(private val context: Context) {
             return
         }
         service = owner
+        inputGate = CaptureInputGate()
         worker.post {
             try {
                 check(
@@ -310,7 +334,8 @@ class RecordingRuntime private constructor(private val context: Context) {
 
     private val readAudio = object : Runnable {
         override fun run() {
-            if (state != "recording") return
+            val gate = inputGate
+            if (state != "recording" || gate.closing) return
             try {
                 check(
                     (testAvailableBytes ?: StatFs(store!!.directory.path).availableBytes) >=
@@ -322,14 +347,13 @@ class RecordingRuntime private constructor(private val context: Context) {
                 }
                 // Bounded work so pause/stop cannot starve behind incoming audio.
                 repeat(8) {
-                    val count = recorder!!.read(
-                        buffer,
-                        0,
-                        buffer.size,
-                        AudioRecord.READ_NON_BLOCKING
-                    )
+                    val count = gate.read {
+                        recorder!!.read(buffer, 0, buffer.size, AudioRecord.READ_NON_BLOCKING)
+                    } ?: return
                     check(count >= 0 && count % 2 == 0) { "AudioRecord read failed: $count" }
                     if (count == 0) return@repeat
+                    // Use the upper bound of this millisecond, before main-thread delivery.
+                    val capturedAtUs = (System.currentTimeMillis() + 1L) * 1000L
                     val now = SystemClock.elapsedRealtime()
                     maximumReadGapMs = maxOf(maximumReadGapMs, now - lastAudioAt)
                     lastAudioAt = now
@@ -338,6 +362,7 @@ class RecordingRuntime private constructor(private val context: Context) {
                         val frame = mapOf(
                             "sessionId" to store!!.id,
                             "startSample" to acceptedSamples,
+                            "capturedAtUs" to capturedAtUs,
                             "pcm" to buffer.copyOf(count)
                         )
                         main.post {
@@ -491,10 +516,24 @@ class RecordingRuntime private constructor(private val context: Context) {
         pauseStarted = 0
     }
 
-    fun stop(reply: NativeReply) = operation(reply) {
-        if (state !in activeStates) return@operation latest
+    fun stop(reply: NativeReply) {
+        val gate = inputGate
+        val cutoffUs = System.currentTimeMillis() * 1000L
+        gate.closing = true
+        operation(reply) {
+            if (gate !== inputGate || state !in activeStates) return@operation latest
+            try {
+                finishCapture(cutoffUs.takeIf { state == "recording" && !interrupted })
+            } finally {
+                // A failed save can be retried or resumed after interruption.
+                gate.closing = false
+            }
+        }
+    }
+
+    private fun finishCapture(cutoffUs: Long?): Map<String, Any?> {
         state = "finalizing"
-        publish()
+        publish(captureStoppedAtUs = cutoffUs)
         closeMicrophone()
         flushChunk()
         closePause("stopped")
@@ -529,7 +568,7 @@ class RecordingRuntime private constructor(private val context: Context) {
             service?.finishRecording()
             service = null
         }
-        latest
+        return latest
     }
 
     fun snapshot(reply: NativeReply) = operation(reply) {
@@ -549,32 +588,37 @@ class RecordingRuntime private constructor(private val context: Context) {
         }
     }
 
-    fun addCapture(type: String, text: String = "", reply: NativeReply) = operation(reply, false) {
-        check(state in setOf("recording", "paused")) {
-            NativeStrings.text(
-                R.string.native_content_cannot_be_added_while_recording_is_interrupted_63
+    fun addCapture(type: String, text: String = "", sessionId: String? = null, anchor: Long? = null, reply: NativeReply) =
+        operation(reply, false) {
+            if (sessionId != null || anchor != null) {
+                require(type == "thought" && anchor != null && sessionId == store?.id)
+            }
+            check(state in setOf("recording", "paused")) {
+                NativeStrings.text(
+                    R.string.native_content_cannot_be_added_while_recording_is_interrupted_63
+                )
+            }
+            if (type ==
+                "thought"
+            ) {
+                require(text.trim().isNotEmpty() && text.codePointCount(0, text.length) <= 4000)
+            }
+            try {
+                flushChunk()
+            } catch (failure: Exception) {
+                interruptCapture(failure)
+                throw failure
+            }
+            val row = store!!.addCapture(
+                type,
+                text,
+                SystemClock.elapsedRealtimeNanos() - startedNs,
+                epoch,
+                anchor
             )
+            publish("capture_event")
+            row + mapOf("directory" to store!!.directory.path)
         }
-        if (type ==
-            "thought"
-        ) {
-            require(text.trim().isNotEmpty() && text.codePointCount(0, text.length) <= 4000)
-        }
-        try {
-            flushChunk()
-        } catch (failure: Exception) {
-            interruptCapture(failure)
-            throw failure
-        }
-        val row = store!!.addCapture(
-            type,
-            text,
-            SystemClock.elapsedRealtimeNanos() - startedNs,
-            epoch
-        )
-        publish("capture_event")
-        row + mapOf("directory" to store!!.directory.path)
-    }
 
     fun commitPhoto(directory: String, eventId: String, bytes: ByteArray?, failure: String?, reply: NativeReply) {
         assets.execute {
@@ -678,7 +722,7 @@ class RecordingRuntime private constructor(private val context: Context) {
         }
     }
 
-    private fun publish(event: String? = null, chunk: Map<String, Any?>? = null) {
+    private fun publish(event: String? = null, chunk: Map<String, Any?>? = null, captureStoppedAtUs: Long? = null) {
         val value = mapOf(
             "state" to state, "sessionId" to (store?.id ?: ""), "bailianRealtime" to bailianRealtime,
             "recordingOnly" to recordingOnly,
@@ -703,7 +747,7 @@ class RecordingRuntime private constructor(private val context: Context) {
         latest = value.filterKeys { it != "event" && it != "chunk" }
         main.post {
             // A detached or failed UI/ASR consumer must never stop native saving.
-            runCatching { events?.invoke(value) }
+            runCatching { events?.invoke(value.withCaptureStop(captureStoppedAtUs)) }
             val recordingState = value["state"].toString()
             stateListeners.toList().forEach { listener -> runCatching { listener(recordingState) } }
             service?.updateRecordingState(recordingState)

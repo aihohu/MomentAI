@@ -383,7 +383,12 @@ class _UpdateSheet extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               mainAxisSize: MainAxisSize.min,
               children: [
-                Text(s.updatesNewVersion, style: text.titleLarge),
+                Text(
+                  c.issue == UpdateIssue.invalid
+                      ? s.updatesVerificationFailed
+                      : s.updatesNewVersion,
+                  style: text.titleLarge,
+                ),
                 const SizedBox(height: ProductMetrics.compactGap),
                 DefaultTextStyle(
                   style: text.bodyMedium!.copyWith(

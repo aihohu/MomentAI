@@ -79,7 +79,7 @@ void main() {
         await tester.pumpAndSettle();
         await openSettingsItem(tester, 'settings-usage');
         expect(find.text(l10n.usageNoRequests), findsOneWidget);
-        expect(find.text(l10n.usageNoSpeechReceipts), findsOneWidget);
+        expect(find.text(l10n.usageNoSpeechReceipts), findsNothing);
         if (usageOutput != null) {
           await saveAcceptanceFrame(tester, usageOutput, width, 'empty');
         }
@@ -339,6 +339,9 @@ void main() {
         matching: find.text('用户访谈 · 第二轮'),
       );
       await tester.scrollUntilVisible(lastName, 180, scrollable: list);
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(lastName);
+      await tester.pumpAndSettle();
       expect(lastName.hitTestable(), findsOneWidget);
       expect(
         find.byKey(const Key('storage-confirm-delete')).hitTestable(),
@@ -585,6 +588,7 @@ void main() {
           l10n.privacyAiContext,
           contains(language == 'zh' ? '6 轮' : '6 recent exchanges'),
         );
+        expect(find.text(l10n.privacyAutomaticSummary), findsOneWidget);
         final switching = find.text(l10n.privacyModelSwitch);
         await tester.ensureVisible(switching);
         await tester.pumpAndSettle();

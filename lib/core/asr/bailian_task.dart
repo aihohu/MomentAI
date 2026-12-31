@@ -6,6 +6,7 @@ import 'dart:typed_data';
 
 import 'bailian_settings.dart';
 import 'speech_usage.dart';
+import 'word_timing.dart';
 
 typedef BailianSocketFactory = Future<WebSocket> Function(BailianConnection);
 typedef BailianSentence =
@@ -55,11 +56,14 @@ class BailianTask {
     required this.onClose,
     this.onUsage,
     this.retryIndex,
+    this.recordingId,
   });
+  final String? recordingId;
   final void Function(SpeechUsage)? onUsage;
   final int? retryIndex;
   final DateTime _startedAt = DateTime.now().toUtc();
   int _sentSamples = 0, _lastSavedSamples = 0;
+  int get sentSamples => _sentSamples;
   int? _reportedSeconds;
   void _publishUsage(SpeechAttemptStatus status, {SpeechFailure? failure}) {
     _lastSavedSamples = _sentSamples;
@@ -244,6 +248,17 @@ class BailianTask {
           if (end <= start || start < finalEnd) return;
           if (isFinal) finalEnd = end;
           onSentence(start, end, text.trim(), isFinal);
+          final id = recordingId;
+          if (isFinal && id != null) {
+            LiveWordTiming.recent.remember(
+              id,
+              start,
+              end,
+              text.trim(),
+              base,
+              sentence['words'],
+            );
+          }
         case 'task-finished':
           _close(
             reason: _finishing ? null : SpeechFailureReason.unexpectedFinish,

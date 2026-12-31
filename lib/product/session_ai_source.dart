@@ -2,6 +2,7 @@ import 'package:momentai/l10n/app_localization.dart';
 
 import '../core/ai/ai_models.dart';
 import '../core/ai/ai_request.dart';
+import '../core/asr/word_timing.dart';
 import '../core/session/session_experience_gateway.dart';
 import '../domain/session/session_summary.dart';
 import '../domain/speaker/speaker_diarization.dart';
@@ -91,15 +92,7 @@ AiSourceSnapshot sessionAiSource({
     title: session.title.isEmpty ? l10n.untitledRecording : session.title,
     text: canonical.fullText,
     usesFallbackTitle: session.title.isEmpty,
-    segments: [
-      for (final row in projection.items)
-        if (canCiteTimelineItem(session, refinement, row))
-          AiSourceSegment(
-            segmentId: row.source.playbackId,
-            startSample: row.source.sampleOffset,
-            text: row.displayText,
-          ),
-    ],
+    segments: citationSegments(session, timeline, refinement, projection),
     speakerText: speakers == null
         ? null
         : speakerSessionText(canonical: canonical, document: speakers),
@@ -112,6 +105,147 @@ AiSourceSnapshot sessionAiSource({
   );
 }
 
+/// Construct the same local-only evidence at generation and replay. Short
+/// silences are distinct from a recorded gap, pause or recognition switch.
+List<AiSourceSegment> citationSegments(
+  SessionSummary session,
+  List<TimelineItem> timeline,
+  FullTextRefinementSnapshot refinement,
+  TimelineDisplayProjection projection,
+) {
+  final tokens = RefinedWordTiming(
+    refinement.document?.canonicalTokens ?? const [],
+  );
+  final coverage = _PassageCoverage(session, timeline);
+  final rows = <AiSourceSegment>[];
+  TimelineDisplayItem? last;
+  for (final item in projection.items) {
+    final row = item.source;
+    if (!row.isTranscript) continue;
+    if (!canCiteTimelineItem(session, refinement, item) ||
+        coverage.crossesBreak(row.sampleOffset, row.endSample)) {
+      last = null;
+      continue;
+    }
+    final previous = last;
+    final joins =
+        coverage.verified &&
+        previous != null &&
+        previous.textLayer == item.textLayer &&
+        _sameSource(session, previous.source, row) &&
+        !coverage.crossesBreak(previous.source.sampleOffset, row.endSample);
+    WordStarts timing = const {};
+    if (coverage.verified) {
+      if (item.textLayer == TimelineTextLayer.refined &&
+          row.type != gapTranscriptType) {
+        timing = tokens.read(row.sampleOffset, row.endSample, item.displayText);
+      } else if (row.isBailianFinal &&
+          session.importedFromSessionId.isEmpty &&
+          row.eventId == 'bailian_${session.sessionId}_${row.sampleOffset}') {
+        timing = LiveWordTiming.recent.read(
+          session.sessionId,
+          row.sampleOffset,
+          row.endSample,
+          item.displayText,
+        );
+      }
+    }
+    rows.add(
+      AiSourceSegment(
+        segmentId: row.playbackId,
+        startSample: row.sampleOffset,
+        endSample: row.endSample,
+        text: item.displayText,
+        mayJoinPrevious: joins,
+        wordStarts: timing,
+      ),
+    );
+    last = item;
+  }
+  return rows;
+}
+
+// The timeline already attests the recorded interval. Silence between
+// consecutive results from one known recognizer is not an audio loss.
+// Older projections with no recognizer identity retain the short seam rule.
+bool _sameSource(SessionSummary session, TimelineItem a, TimelineItem b) {
+  if (a.type != b.type ||
+      a.isBailianFinal != b.isBailianFinal ||
+      a.type == gapTranscriptType ||
+      a.recognizer != b.recognizer) {
+    return false;
+  }
+  final recognizer = a.recognizer;
+  if (recognizer?.finalText == false) return false;
+  final identified =
+      a.sourceSessionId == session.sessionId &&
+      b.sourceSessionId == session.sessionId &&
+      recognizer != null &&
+      recognizer.source.trim().isNotEmpty &&
+      recognizer.source != 'unknown' &&
+      recognizer.source != 'import' &&
+      recognizer.model.trim().isNotEmpty &&
+      recognizer.model != 'unknown' &&
+      recognizer.finalText == true;
+  return identified || b.sampleOffset - a.endSample <= 2 * 16000;
+}
+
+// Always inspect raw events. A projection may hide a pause, a completed
+// repair, or regular system events. Audio and transcript ranges are half-open.
+class _PassageCoverage {
+  _PassageCoverage(SessionSummary session, List<TimelineItem> timeline) {
+    final gaps = TranscriptionGapIndex(timeline);
+    verified =
+        !session.showAudioGapWarning &&
+        !session.recoveryGapUnconfirmed &&
+        (!session.hasTranscriptionGaps || gaps.pending.isNotEmpty);
+    for (final t in timeline) {
+      final type = t.type;
+      if (type == cloudGapEventType || type == filledGapEventType) {
+        final range = transcriptionGapRange(t);
+        if (t.kind != 'event' ||
+            !t.hasSampleOffset ||
+            range == null ||
+            range.end > session.durationSamples ||
+            (t.sourceSessionId != null &&
+                t.sourceSessionId != session.sessionId) ||
+            (type == filledGapEventType && !gaps.fills.containsKey(range))) {
+          verified = false;
+          if (range != null) _missing.add(range);
+          continue;
+        }
+        if (type == filledGapEventType) continue;
+        if (gaps.fills.containsKey(range)) {
+          // A local supplement can be read on its own. Do not join across
+          // that recognition boundary, even after the warning disappears.
+          _cuts.addAll([range.start, range.end]);
+        } else {
+          _missing.add(range);
+        }
+      } else if (t.kind == 'event' &&
+          (type.startsWith('audio_interruption_') ||
+              type.startsWith('user_pause_') ||
+              type == 'session_recovered' ||
+              type.contains('gap') ||
+              type.contains('overflow'))) {
+        if (!t.hasSampleOffset ||
+            t.sampleOffset < 0 ||
+            t.sampleOffset > session.durationSamples) {
+          verified = false;
+        }
+        _cuts.add(t.sampleOffset);
+      }
+    }
+  }
+
+  late bool verified;
+  final _missing = <GapRange>[];
+  final _cuts = <int>[];
+  bool crossesBreak(int start, int end) =>
+      _missing.any((g) => g.start < end && g.end > start) ||
+      _cuts.any((at) => at > start && at < end);
+}
+
 /// Shared by answer creation and navigation, which can happen after a re-transcription.
 bool canCiteTimelineItem(
   SessionSummary session,
@@ -120,6 +254,9 @@ bool canCiteTimelineItem(
 ) {
   final source = item.source;
   if (!source.isTranscript ||
+      (source.sourceSessionId != null &&
+          source.sourceSessionId != session.sessionId) ||
+      !source.hasSampleOffset ||
       source.sampleOffset < 0 ||
       source.endSample <= source.sampleOffset ||
       source.endSample > session.durationSamples ||

@@ -16,6 +16,9 @@ class TimelineItem {
     required this.monotonicElapsedNs,
     this.wallTime = '',
     this.isBailianFinal = false,
+    this.sourceSessionId,
+    this.recognizer,
+    this.hasSampleOffset = true,
   });
 
   factory TimelineItem.fromMap(Map<Object?, Object?> map) {
@@ -23,6 +26,15 @@ class TimelineItem {
     final sampleOffset = _number(map['sampleOffset']);
     return TimelineItem(
       kind: kind,
+      sourceSessionId: map['sessionId']?.toString(),
+      hasSampleOffset: map['sampleOffset'] is int,
+      recognizer: kind == 'transcript'
+          ? (
+              source: map['source'] is String ? map['source'] as String : '',
+              model: map['modelId'] is String ? map['modelId'] as String : '',
+              finalText: map['isFinal'] is bool ? map['isFinal'] as bool : null,
+            )
+          : null,
       isBailianFinal:
           kind == 'transcript' &&
           map['source'] == 'bailian' &&
@@ -49,6 +61,11 @@ class TimelineItem {
 
   final String kind;
   final bool isBailianFinal;
+  final String? sourceSessionId;
+  // Local evidence from the native timeline. Never added to the AI payload.
+  final ({String source, String model, bool? finalText})? recognizer;
+  // An unknown event anchor displays at zero but does not certify continuity.
+  final bool hasSampleOffset;
   final int sampleOffset;
   final int endSample;
   final int atMs;

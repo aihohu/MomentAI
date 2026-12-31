@@ -8,6 +8,7 @@ import '../../domain/session/capture_snapshot.dart';
 import '../app_coordinator.dart';
 import '../product_formatters.dart';
 import '../product_theme.dart';
+import '../timeline_display_item.dart';
 import '../widgets/product_timeline_card.dart';
 
 class ProductCapturePage extends StatefulWidget {
@@ -33,6 +34,7 @@ class _ProductCapturePageState extends State<ProductCapturePage> {
   var _followTimelineTail = true;
   var _userDraggingTimeline = false;
   var _followRequest = 0;
+  var _lastBookmarkTap = 0;
   (int, String, String)? _lastTail;
   String? _detailNavigationSessionId;
   Object? _detailNavigationError;
@@ -118,9 +120,10 @@ class _ProductCapturePageState extends State<ProductCapturePage> {
     final paused = snapshot.state == 'paused';
     final saved = coordinator.captureTimeline;
     final cloud = snapshot.bailianRealtime ? coordinator.bailian : null;
-    final timeline = (cloud?.liveTimeline(snapshot.sessionId, saved) ?? saved)
-        .where((item) => !item.isRoutineDeviceEvent)
-        .toList(growable: false);
+    final timeline = readingTimeline(
+      cloud?.liveTimeline(snapshot.sessionId, saved) ?? saved,
+      (row) => row,
+    );
     final readError = coordinator.timelineError != null && timeline.isNotEmpty;
     final hasHeader =
         cloud == null || paused || interrupted || timeline.isEmpty;
@@ -437,6 +440,7 @@ class _ProductCapturePageState extends State<ProductCapturePage> {
 
   void _leavePage() {
     if (!mounted) return;
+    ScaffoldMessenger.of(context).clearSnackBars();
     setState(() => _allowPop = true);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) Navigator.of(context).maybePop();
@@ -473,8 +477,14 @@ class _ProductCapturePageState extends State<ProductCapturePage> {
     _scheduleOpenDetails(sessionId);
   }
 
+  bool _sameRecording(CaptureSnapshot original) =>
+      coordinator.capture.sessionId == original.sessionId &&
+      coordinator.capture.directory == original.directory &&
+      const {'recording', 'paused'}.contains(coordinator.capture.state);
+
   Future<void> _openCamera() async {
-    final paused = coordinator.capture.state == 'paused';
+    final original = coordinator.capture;
+    final paused = original.state == 'paused';
     if (!coordinator.cameraPurposeExplained) {
       final allowed = await showDialog<bool>(
         context: context,
@@ -502,12 +512,16 @@ class _ProductCapturePageState extends State<ProductCapturePage> {
           ],
         ),
       );
-      if (allowed != true || !mounted) return;
+      if (allowed != true || !mounted || !_sameRecording(original)) return;
       coordinator.markCameraPurposeExplained();
     }
     try {
       final result = await coordinator.openCamera();
-      if (!mounted || result['cancelled'] == true) return;
+      if (!mounted ||
+          !_sameRecording(original) ||
+          result['cancelled'] == true) {
+        return;
+      }
       final count = _number(result['photoCount']);
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
@@ -523,7 +537,7 @@ class _ProductCapturePageState extends State<ProductCapturePage> {
         ),
       );
     } catch (_) {
-      if (!mounted) return;
+      if (!mounted || !_sameRecording(original)) return;
       await showDialog<void>(
         context: context,
         builder: (context) => AlertDialog(
@@ -557,42 +571,51 @@ class _ProductCapturePageState extends State<ProductCapturePage> {
   }
 
   Future<void> _openThought() async {
+    final now = coordinator.capture;
+    final anchor = (sessionId: now.sessionId, sample: now.committedSamples);
     final result = await showDialog<Map<Object?, Object?>>(
       context: context,
       barrierDismissible: false,
-      builder: (_) => _ThoughtDialog(coordinator: coordinator),
+      builder: (_) => _ThoughtDialog(coordinator: coordinator, anchor: anchor),
     );
-    if (result == null || !mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          l10n.noteSavedAt(
-            (formatDuration(_number(result['atMs']))).toString(),
-          ),
-        ),
-      ),
-    );
+    if (result == null ||
+        !mounted ||
+        !_sameRecording(now) ||
+        _followTimelineTail) {
+      return;
+    }
+    ScaffoldMessenger.of(context)
+      ..removeCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(l10n.noteSavedBrief)));
   }
 
   Future<void> _addBookmark() async {
+    if (!coordinator.canStartCaptureAction(CaptureAction.bookmark)) return;
+    final original = coordinator.capture;
+    final tap = ++_lastBookmarkTap;
     try {
       final result = await coordinator.addBookmark();
-      if (!mounted) return;
-      final count = coordinator.captureTimeline
+      if (!mounted || !_sameRecording(original) || tap != _lastBookmarkTap) {
+        return;
+      }
+      final saved = coordinator.captureTimeline
           .where((item) => item.isBookmark && item.isCommitted)
-          .length;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            l10n.highlightSavedAt(
-              (count).toString(),
-              (formatDuration(_number(result['atMs']))).toString(),
-            ),
-          ),
-        ),
+          .toList();
+      final index = saved.indexWhere(
+        (item) => item.eventId == result['eventId'],
       );
+      final message = index < 0 || coordinator.timelineError != null
+          ? l10n.highlightSavedAtThisMoment
+          : l10n.highlightSavedAt(
+              '${index + 1}',
+              formatDuration(saved[index].atMs),
+            );
+      ScaffoldMessenger.of(context)
+        ..removeCurrentSnackBar()
+        ..showSnackBar(SnackBar(content: Text(message)));
     } catch (_) {
-      if (!mounted) return;
+      if (!mounted || !_sameRecording(original)) return;
+      ScaffoldMessenger.of(context).removeCurrentSnackBar();
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
@@ -770,7 +793,6 @@ class _CaptureActions extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     context.strings; // Rebuild when the application language changes.
-    final enabled = coordinator.canAddCaptureEvent;
     return Row(
       children: [
         Expanded(
@@ -778,8 +800,10 @@ class _CaptureActions extends StatelessWidget {
             buttonKey: const Key('product-capture-photo'),
             icon: Icons.camera_alt_outlined,
             label: l10n.photo,
-            busy: coordinator.captureAction == 'camera',
-            onTap: enabled ? onCamera : null,
+            busy: coordinator.isPending(CaptureAction.camera),
+            onTap: coordinator.canStartCaptureAction(CaptureAction.camera)
+                ? onCamera
+                : null,
           ),
         ),
         const SizedBox(width: 10),
@@ -788,8 +812,10 @@ class _CaptureActions extends StatelessWidget {
             buttonKey: const Key('product-capture-thought'),
             icon: Icons.edit_note_rounded,
             label: l10n.note,
-            busy: coordinator.captureAction == 'thought',
-            onTap: enabled ? onThought : null,
+            busy: coordinator.isPending(CaptureAction.thought),
+            onTap: coordinator.canStartCaptureAction(CaptureAction.thought)
+                ? onThought
+                : null,
           ),
         ),
         const SizedBox(width: 10),
@@ -800,8 +826,10 @@ class _CaptureActions extends StatelessWidget {
             label: _compactCaptureLabels(context)
                 ? l10n.captureHighlightShort
                 : l10n.highlight,
-            busy: coordinator.captureAction == 'bookmark',
-            onTap: enabled ? onBookmark : null,
+            busy: coordinator.isPending(CaptureAction.bookmark),
+            onTap: coordinator.canStartCaptureAction(CaptureAction.bookmark)
+                ? onBookmark
+                : null,
           ),
         ),
       ],
@@ -1192,6 +1220,10 @@ class _LiveTimeline extends StatelessWidget {
     if (coordinator.timelineError != null) {
       return _TimelineReadError(onRetry: coordinator.refreshCaptureTimeline);
     }
+    if (coordinator.capture.bailianRealtime &&
+        coordinator.bailian?.status == BailianStatus.reconnecting) {
+      return const SizedBox.shrink();
+    }
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: ProductMetrics.itemGap),
       child: Text(
@@ -1229,7 +1261,8 @@ class _TimelineReadError extends StatelessWidget {
 }
 
 class _ThoughtDialog extends StatefulWidget {
-  const _ThoughtDialog({required this.coordinator});
+  const _ThoughtDialog({required this.coordinator, required this.anchor});
+  final ThoughtAnchor anchor;
 
   final AppCoordinator coordinator;
 
@@ -1240,6 +1273,7 @@ class _ThoughtDialog extends StatefulWidget {
 class _ThoughtDialogState extends State<_ThoughtDialog> {
   static const maximumCharacters = 4000;
   final _controller = TextEditingController();
+  final _focus = FocusNode();
   var _saving = false;
   String? _error;
 
@@ -1251,6 +1285,7 @@ class _ThoughtDialogState extends State<_ThoughtDialog> {
 
   @override
   void dispose() {
+    _focus.dispose();
     _controller
       ..removeListener(_onTextChanged)
       ..dispose();
@@ -1268,33 +1303,30 @@ class _ThoughtDialogState extends State<_ThoughtDialog> {
       child: AlertDialog(
         scrollable: true,
         insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-        title: Text(l10n.writeANote),
+        title: Text(l10n.note),
         content: SizedBox(
           width: 360,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Text(
-                l10n.theNoteWillBeAnchoredToThe(
-                  formatDuration(widget.coordinator.capture.committedMs),
-                ),
+          child: Semantics(
+            label: l10n.note,
+            child: TextField(
+              key: const Key('product-thought-input'),
+              controller: _controller,
+              focusNode: _focus,
+              readOnly: _saving,
+              autofocus: true,
+              minLines: 3,
+              maxLines: 8,
+              maxLength: maximumCharacters,
+              textCapitalization: TextCapitalization.sentences,
+              decoration: InputDecoration(
+                counterText:
+                    _controller.text.characters.length < maximumCharacters - 100
+                    ? ''
+                    : null,
+                errorText: _error,
+                errorMaxLines: 3,
               ),
-              const SizedBox(height: 12),
-              TextField(
-                key: const Key('product-thought-input'),
-                controller: _controller,
-                autofocus: true,
-                minLines: 4,
-                maxLines: 8,
-                maxLength: maximumCharacters,
-                textCapitalization: TextCapitalization.sentences,
-                decoration: InputDecoration(
-                  hintText: l10n.forExampleRevisitTheKeyDecisionDiscussed,
-                  errorText: _error,
-                ),
-              ),
-            ],
+            ),
           ),
         ),
         actions: [
@@ -1302,16 +1334,10 @@ class _ThoughtDialogState extends State<_ThoughtDialog> {
             onPressed: _saving ? null : () => Navigator.pop(context),
             child: Text(l10n.cancel),
           ),
-          FilledButton.icon(
+          FilledButton(
             key: const Key('save-product-thought'),
             onPressed: canSave ? _save : null,
-            icon: _saving
-                ? const SizedBox.square(
-                    dimension: 18,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  )
-                : const Icon(Icons.check_rounded),
-            label: Text(_saving ? l10n.saving : l10n.saveNote),
+            child: Text(_saving ? l10n.saving : l10n.save),
           ),
         ],
       ),
@@ -1319,12 +1345,19 @@ class _ThoughtDialogState extends State<_ThoughtDialog> {
   }
 
   Future<void> _save() async {
+    if (_saving || _controller.text.trim().isEmpty) return;
+    _focus.unfocus();
+    _controller.clearComposing();
+    final text = _controller.text;
     setState(() {
       _saving = true;
       _error = null;
     });
     try {
-      final result = await widget.coordinator.addThought(_controller.text);
+      final result = await widget.coordinator.addThought(
+        text,
+        anchor: widget.anchor,
+      );
       if (mounted) Navigator.pop(context, result);
     } catch (_) {
       if (!mounted) return;
@@ -1332,6 +1365,7 @@ class _ThoughtDialogState extends State<_ThoughtDialog> {
         _saving = false;
         _error = l10n.theNoteWasNotSavedYourText;
       });
+      _focus.requestFocus();
     }
   }
 }

@@ -491,7 +491,7 @@ class _ModelCard extends StatelessWidget {
         state.phase == LocalModelInstallPhase.switching ||
         state.phase == LocalModelInstallPhase.removing;
     final localDefault = state.phase == LocalModelInstallPhase.active;
-    final inUse = localDefault && useLocalByDefault;
+    final selected = localDefault && useLocalByDefault;
     final canSetDefault =
         state.installed &&
         manifest.kind == LocalModelKind.realtime &&
@@ -543,13 +543,25 @@ class _ModelCard extends StatelessWidget {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(
-                        manifest.name,
-                        style: Theme.of(context).textTheme.titleMedium,
-                      ),
-                      const SizedBox(height: ProductMetrics.compactGap),
                       if (manifest.technicalName case final name?)
-                        Text(name, style: secondary),
+                        ExpansionTile(
+                          tilePadding: EdgeInsets.zero,
+                          childrenPadding: EdgeInsets.zero,
+                          shape: const Border(),
+                          collapsedShape: const Border(),
+                          title: Text(
+                            manifest.name,
+                            style: Theme.of(context).textTheme.titleMedium,
+                          ),
+                          expandedAlignment: AlignmentDirectional.centerStart,
+                          children: [Text(name, style: secondary)],
+                        )
+                      else
+                        Text(
+                          manifest.name,
+                          style: Theme.of(context).textTheme.titleMedium,
+                        ),
+                      const SizedBox(height: ProductMetrics.compactGap),
                       Wrap(
                         spacing: ProductMetrics.inlineGap,
                         children: [
@@ -561,7 +573,7 @@ class _ModelCard extends StatelessWidget {
                         const SizedBox(height: ProductMetrics.compactGap),
                         Row(
                           children: [
-                            if (inUse) ...[
+                            if (selected) ...[
                               Icon(
                                 Icons.check_circle_outline_rounded,
                                 size: ProductMetrics.iconSmall,
@@ -571,13 +583,11 @@ class _ModelCard extends StatelessWidget {
                             ],
                             Flexible(
                               child: Text(
-                                inUse
-                                    ? l10n.inUse
-                                    : localDefault
+                                localDefault
                                     ? l10n.onDeviceDefault
                                     : l10n.installed,
                                 style: secondary?.copyWith(
-                                  color: inUse
+                                  color: selected
                                       ? context.productColors.primary
                                       : null,
                                 ),

@@ -25,7 +25,10 @@ class SessionAiSummaryPane extends StatefulWidget {
     this.engine,
     required this.loadSource,
     this.onBusyChanged,
+    this.onFirstSummarySaved,
+    this.onPlay,
     this.sourceVersion,
+    this.recordingTitle,
     this.recordingStartedAt,
   });
   final String sessionId;
@@ -36,7 +39,10 @@ class SessionAiSummaryPane extends StatefulWidget {
   final AiSessionEngine? engine;
   final Future<AiSourceSnapshot> Function() loadSource;
   final ValueChanged<bool>? onBusyChanged;
+  final Future<void> Function(AiRun, String)? onFirstSummarySaved;
+  final Future<void> Function(AiCitation)? onPlay;
   final Object? sourceVersion;
+  final String? recordingTitle;
   final DateTime? recordingStartedAt;
 
   @override
@@ -47,16 +53,32 @@ class _SessionAiSummaryPaneState extends State<SessionAiSummaryPane> {
   late final AiSessionEngine _engine;
   StreamSubscription<void>? _subscription;
   final _preview = ValueNotifier<AiRun?>(null);
-  Timer? _previewTimer;
   AiSourceSnapshot? _source;
   Set<String> _displayVersions = const {};
   Set<String>? _originalTitleVersions;
+  ({String title, String fingerprint})? _legacySource;
 
-  bool _matchesGeneratedTitle(AiRun run) {
+  bool _matchesSummaryContent(AiRun run) {
     final source = _source;
+    if (source == null) return false;
+    if (run.summaryContentFingerprint != null) {
+      return run.summaryContentFingerprint == source.summaryContentFingerprint;
+    }
+    // Older summaries with citations retain the exact submitted title.
+    // Rebuild the full fingerprint before admitting a title-only change.
+    final original = run.citations.firstOrNull;
+    if (original != null && original.sessionId == source.sessionId) {
+      // Playback ticks rebuild this pane. Hash the legacy transcript once.
+      if (_legacySource?.title != original.recordTitle) {
+        _legacySource = (
+          title: original.recordTitle,
+          fingerprint: source.withTitle(original.recordTitle).fingerprint,
+        );
+      }
+      if (_legacySource?.fingerprint == run.sourceFingerprint) return true;
+    }
     final startedAt = widget.recordingStartedAt;
-    if (source == null ||
-        startedAt == null ||
+    if (startedAt == null ||
         RecordingSummaryText.tryParse(run.text)?.suggestedTitle !=
             source.title) {
       return false;
@@ -89,6 +111,7 @@ class _SessionAiSummaryPaneState extends State<SessionAiSummaryPane> {
 
   void _setSource(AiSourceSnapshot? source) {
     _source = source;
+    _legacySource = null;
     _originalTitleVersions = null;
     _displayVersions = source == null
         ? const {}
@@ -104,8 +127,15 @@ class _SessionAiSummaryPaneState extends State<SessionAiSummaryPane> {
   );
   var _preparing = false;
   bool _reviewingAgain = false;
+  String? _expandedResponse;
+
+  void _reviewAgain() => setState(() {
+    _expandedResponse = null;
+    _reviewingAgain = true;
+  });
   String? _error;
   int _sourceRefresh = 0;
+  PopupMenuButton<String>? _actions;
 
   @override
   void didUpdateWidget(covariant SessionAiSummaryPane oldWidget) {
@@ -114,8 +144,40 @@ class _SessionAiSummaryPaneState extends State<SessionAiSummaryPane> {
       _originalTitleVersions = null;
     }
     if (oldWidget.sourceVersion != widget.sourceVersion) {
+      _setSource(null);
+      unawaited(_refreshSource());
+    } else if (widget.recordingTitle != oldWidget.recordingTitle &&
+        widget.recordingTitle != null) {
+      // A rename alone must not remove and reinsert all the playback chips.
+      _setSource(_source?.withTitle(widget.recordingTitle!));
       unawaited(_refreshSource());
     }
+  }
+
+  Future<void> _playQuote(AiCitation citation, AiRun run) async {
+    final revision = _sourceRefresh;
+    AiSourceSnapshot? fresh;
+    try {
+      fresh = await widget.loadSource();
+    } on Object {
+      // The recording may have been removed while reading the summary.
+    }
+    if (!mounted ||
+        revision != _sourceRefresh ||
+        !_engine.document.runs.contains(run) ||
+        ModalRoute.of(context)?.isCurrent != true) {
+      return;
+    }
+    if (fresh == null ||
+        fresh.fingerprint != _source?.fingerprint ||
+        !citation.matchesPassage(fresh.sessionId, fresh.segments)) {
+      setState(() => _setSource(fresh));
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(l10n.citationSourceChanged)));
+      return;
+    }
+    await widget.onPlay?.call(citation);
   }
 
   Future<void> _refreshSource() async {
@@ -154,20 +216,10 @@ class _SessionAiSummaryPaneState extends State<SessionAiSummaryPane> {
     final running = _engine.runningSummary;
     final previous = _preview.value;
     if (running != null && previous != null && previous.id == running.id) {
-      // Paint the first text immediately. Only the preview is sampled; saving,
-      // stopping and switching to the final result use the full engine state.
-      if (previous.text.isEmpty) {
-        _preview.value = running;
-      } else {
-        _previewTimer ??= Timer(const Duration(milliseconds: 100), () {
-          _previewTimer = null;
-          _preview.value = _engine.runningSummary;
-        });
-      }
+      // The engine already coalesces summary deltas. Only repaint the body.
+      _preview.value = running;
       return;
     }
-    _previewTimer?.cancel();
-    _previewTimer = null;
     _preview.value = running;
     setState(() {});
   }
@@ -245,7 +297,15 @@ class _SessionAiSummaryPaneState extends State<SessionAiSummaryPane> {
         });
         return;
       }
-      await _engine.run(request, consent: true);
+      final onSaved = widget.onFirstSummarySaved;
+      final title = source.title;
+      await _engine.run(
+        request,
+        consent: true,
+        onFirstSummarySaved: onSaved == null
+            ? null
+            : (run) => onSaved(run, title),
+      );
       if (mounted && !_engine.dirty && _engine.saveError == null) {
         setState(() => _reviewingAgain = false);
       }
@@ -348,11 +408,76 @@ class _SessionAiSummaryPaneState extends State<SessionAiSummaryPane> {
     if (approved == true && mounted) await _engine.clear(AiRunKind.summary);
   }
 
+  Widget _reviewResult(AiRun run, Widget? actions, bool blocked) {
+    final expanded = _expandedResponse == run.id;
+    final theme = Theme.of(context).textTheme;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            Icon(
+              Icons.error_outline_rounded,
+              size: 20,
+              color: context.productColors.error,
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(l10n.summaryNeedsReview, style: theme.titleMedium),
+            ),
+            ?actions,
+          ],
+        ),
+        Wrap(
+          alignment: WrapAlignment.spaceBetween,
+          children: [
+            TextButton(
+              key: const Key('summary-original'),
+              onPressed: () =>
+                  setState(() => _expandedResponse = expanded ? null : run.id),
+              child: Text(expanded ? l10n.collapse : l10n.summaryViewRaw),
+            ),
+            if (!_reviewingAgain)
+              TextButton(
+                key: const Key('summary-review-again'),
+                onPressed: blocked ? null : _reviewAgain,
+                child: Text(l10n.regenerate),
+              ),
+          ],
+        ),
+        if (expanded)
+          SelectableText(
+            run.text,
+            key: const Key('summary-raw-response'),
+            style: theme.bodyLarge,
+          ),
+      ],
+    );
+  }
+
+  Widget _result(AiRun run, Widget? actions) {
+    final usable =
+        run.status == AiRunStatus.complete || run.status == AiRunStatus.running;
+    return AiSummaryResult(
+      key: ValueKey(run.id),
+      run: run,
+      actions: actions,
+      source: _source,
+      onPlay: !usable || widget.onPlay == null
+          ? null
+          : (citation) => _playQuote(citation, run),
+      sourceChanged:
+          usable &&
+          _displayVersions.isNotEmpty &&
+          !_displayVersions.contains(run.sourceFingerprint) &&
+          !_matchesSummaryContent(run),
+    );
+  }
+
   @override
   void dispose() {
     _reportBusy(false);
     unawaited(_subscription?.cancel());
-    _previewTimer?.cancel();
     _preview.dispose();
     if (widget.engine == null) _engine.dispose();
     super.dispose();
@@ -369,50 +494,30 @@ class _SessionAiSummaryPaneState extends State<SessionAiSummaryPane> {
         .where((run) => run.status == AiRunStatus.complete)
         .firstOrNull;
     final source = _source, model = _selectedModel;
-    final showReview = saved == null || _reviewingAgain;
+    final needsReview = latest?.needsSummaryReview ?? false;
+    final showReview = _reviewingAgain || (saved == null && !needsReview);
     final blocked =
         !_engine.loaded || _engine.busy || _preparing || _engine.dirty;
+    // Reuse the menu when playback ticks so a long parsed summary stays cached.
+    if (_actions?.enabled != !blocked ||
+        _actions?.tooltip != l10n.summaryActions) {
+      _actions = PopupMenuButton<String>(
+        tooltip: l10n.summaryActions,
+        icon: const Icon(Icons.more_horiz_rounded, size: 20),
+        enabled: !blocked,
+        onSelected: (value) =>
+            value == 'regenerate' ? _reviewAgain() : unawaited(_clear()),
+        itemBuilder: (_) => [
+          PopupMenuItem(value: 'regenerate', child: Text(l10n.regenerate)),
+          PopupMenuItem(value: 'delete', child: Text(l10n.deleteSummary)),
+        ],
+      );
+    }
+    final actions = _actions;
     return Column(
       key: const Key('session-ai-summary-pane'),
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        if (latest != null) ...[
-          Row(
-            children: [
-              Icon(
-                Icons.auto_awesome_outlined,
-                size: 15,
-                color: context.productColors.primary,
-              ),
-              const SizedBox(width: 6),
-              Expanded(
-                child: Text(
-                  l10n.aiSummary,
-                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
-                ),
-              ),
-              PopupMenuButton<String>(
-                tooltip: l10n.summaryActions,
-                icon: const Icon(Icons.more_horiz_rounded, size: 20),
-                enabled: !blocked,
-                onSelected: (value) => value == 'regenerate'
-                    ? setState(() => _reviewingAgain = true)
-                    : unawaited(_clear()),
-                itemBuilder: (_) => [
-                  PopupMenuItem(
-                    value: 'regenerate',
-                    child: Text(l10n.regenerate),
-                  ),
-                  PopupMenuItem(
-                    value: 'delete',
-                    child: Text(l10n.deleteSummary),
-                  ),
-                ],
-              ),
-            ],
-          ),
-          const SizedBox(height: 12),
-        ],
         if (_engine.loadError != null || _error != null)
           Padding(
             padding: const EdgeInsets.only(top: 12),
@@ -521,7 +626,7 @@ class _SessionAiSummaryPaneState extends State<SessionAiSummaryPane> {
                         _reviewingAgain ? l10n.regenerate : l10n.aiSummary,
                       ),
                     ),
-                  if (_reviewingAgain && saved != null)
+                  if (_reviewingAgain && (saved != null || needsReview))
                     TextButton(
                       onPressed: blocked
                           ? null
@@ -532,7 +637,8 @@ class _SessionAiSummaryPaneState extends State<SessionAiSummaryPane> {
               ),
             ),
           ),
-        if (!showReview && saved.hasGaps)
+        if (!showReview &&
+            ((saved?.hasGaps ?? false) || (latest?.hasGaps ?? false)))
           Padding(
             padding: const EdgeInsets.only(bottom: 8),
             child: Text(
@@ -541,26 +647,21 @@ class _SessionAiSummaryPaneState extends State<SessionAiSummaryPane> {
               style: Theme.of(context).textTheme.bodySmall,
             ),
           ),
-        if (_engine.runningSummary != null)
+        if (latest != null && needsReview)
+          _reviewResult(latest, saved == null ? actions : null, blocked)
+        else if (latest != null)
           ValueListenableBuilder<AiRun?>(
+            key: ValueKey(latest.id),
             valueListenable: _preview,
-            builder: (context, run, _) => run == null
-                ? const SizedBox.shrink()
-                : AiSummaryResult(run: run, sourceChanged: false),
-          )
-        else if (latest != null && latest != saved)
-          AiSummaryResult(run: latest, sourceChanged: false),
-        if (saved != null && saved != latest)
-          const SizedBox(height: ProductMetrics.itemGap),
-        if (saved != null)
-          AiSummaryResult(
-            key: ValueKey(saved.id),
-            run: saved,
-            sourceChanged:
-                _displayVersions.isNotEmpty &&
-                !_displayVersions.contains(saved.sourceFingerprint) &&
-                !_matchesGeneratedTitle(saved),
+            builder: (context, progress, _) => _result(
+              progress ?? latest,
+              latest == saved || saved == null ? actions : null,
+            ),
           ),
+        if (saved != null && saved != latest) ...[
+          const SizedBox(height: ProductMetrics.itemGap),
+          KeyedSubtree(key: ValueKey(saved.id), child: _result(saved, actions)),
+        ],
         if (_preparing && !_engine.busy)
           const Padding(
             padding: EdgeInsets.only(top: 12),

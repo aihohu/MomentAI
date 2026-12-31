@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:momentai/l10n/app_localization.dart';
 
 import '../../core/session/session_experience_gateway.dart';
+import '../../domain/session/recovery.dart';
 import '../../domain/session/session_summary.dart';
 import '../ai_services.dart';
 import '../app_coordinator.dart';
@@ -33,6 +34,7 @@ class ProductRecordsPage extends StatefulWidget {
     this.notices = const [],
     this.active = true,
     this.onImport,
+    this.onRecover,
   });
 
   final AiServices? aiServices;
@@ -50,6 +52,7 @@ class ProductRecordsPage extends StatefulWidget {
   final Future<void> Function(List<SessionSummary>) onShareSelection;
   final ValueChanged<bool>? onSelectionModeChanged;
   final VoidCallback? onImport;
+  final ValueChanged<RecoveryCandidate>? onRecover;
 
   @override
   State<ProductRecordsPage> createState() => _ProductRecordsPageState();
@@ -333,12 +336,18 @@ class _ProductRecordsPageState extends State<ProductRecordsPage> {
                 Text(deleting ? l10n.homeDeleteScope : l10n.homeShareScope),
                 if (deleting) Text(l10n.storageChatKept),
                 const SizedBox(height: 12),
-                for (final r in records)
+                for (final r in records) ...[
                   Text(
                     r.title.isEmpty ? l10n.untitledRecording : r.title,
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
                   ),
+                  Text(
+                    recordConfirmationDetails(r),
+                    style: Theme.of(context).textTheme.bodySmall,
+                  ),
+                  const SizedBox(height: 8),
+                ],
               ],
             ),
             actions: [
@@ -433,7 +442,11 @@ class _ProductRecordsPageState extends State<ProductRecordsPage> {
 
   HomeRecordRow _recordRow(SessionSummary item, bool busy) {
     final id = item.sessionId;
+    final draft = coordinator.recoveryCandidates
+        .where((c) => c.sessionId == id && c.directory == item.directory)
+        .firstOrNull;
     return HomeRecordRow(
+      awaitingRecovery: draft != null,
       aiServices: widget.aiServices,
       recordsSnapshot: coordinator.sessions,
       key: ValueKey('home-row-$id'),
@@ -445,7 +458,16 @@ class _ProductRecordsPageState extends State<ProductRecordsPage> {
       selected: _selected.contains(id),
       busy: busy,
       open: _revealed == id,
-      onOpen: () => _selecting ? _toggle(item) : widget.onOpenSession(item),
+      onOpen: () {
+        if (_selecting) return _toggle(item);
+        if (draft != null && widget.onRecover != null) {
+          if (!coordinator.hasActiveCapture && !coordinator.isBusy) {
+            widget.onRecover!(draft);
+          }
+          return;
+        }
+        widget.onOpenSession(item);
+      },
       onOptions: () => _options(item),
       onDelete: _canChange(item) ? () => _delete([item]) : null,
       onReveal: (open) => setState(() => _revealed = open ? id : null),

@@ -8,6 +8,7 @@ import 'ai_citation.dart';
 import 'ai_failure.dart';
 import 'ai_model_capabilities.dart';
 import 'ai_presets.dart';
+import 'ai_quote_index.dart';
 
 export 'ai_citation.dart';
 export 'ai_failure.dart';
@@ -15,7 +16,8 @@ export 'ai_model_capabilities.dart';
 export 'ai_presets.dart' show AiApiKind, AiApiKindPresentation;
 
 const aiCitationPromptVersion = 5;
-const aiPromptVersion = aiCitationPromptVersion;
+const aiSummaryCitationVersion = 6;
+const aiPromptVersion = 8;
 const aiChatWorkspaceId = 'momentai-independent-chats-v1';
 // Transport and persistence protection, not a model capability or product limit.
 const aiMaximumOutputCharacters = 4 * 1024 * 1024;
@@ -522,8 +524,42 @@ class AiSourceSnapshot {
   final bool usesFallbackTitle;
   final List<AiSourceSegment> segments;
 
+  late final quoteIndex = AiQuoteIndex(sessionId, title, text, segments);
+
+  // Legacy speaker annotations can retain an exact, timed line which the
+  // continuous transcript renders with different punctuation. Chat may cite
+  // that single line only if it was actually sent and remains unique.
+  AiCitation? chatCitation(String quote) {
+    if (quoteIndex.contains(quote)) return quoteIndex.resolve(quote);
+    final rows = speakerText?['segments'];
+    if (rows is! List) return null;
+    final words = rows
+        .whereType<Map>()
+        .map((row) => row['text'])
+        .whereType<String>()
+        .where((value) => value.contains(quote))
+        .take(2)
+        .singleOrNull;
+    if (words == null || words.indexOf(quote) != words.lastIndexOf(quote)) {
+      return null;
+    }
+    final row = segments
+        .where((s) => s.text.contains(quote))
+        .take(2)
+        .singleOrNull;
+    if (row == null ||
+        row.segmentId.isEmpty ||
+        row.startSample < 0 ||
+        row.text.indexOf(quote) != row.text.lastIndexOf(quote)) {
+      return null;
+    }
+    return AiCitation.fromPassage(sessionId, title, [
+      row,
+    ], row.text.indexOf(quote));
+  }
+
   bool containsSentQuote(String quote) {
-    if (text.contains(quote)) return true;
+    if (quoteIndex.contains(quote)) return true;
     final speakerSegments = speakerText?['segments'];
     return speakerSegments is List &&
         speakerSegments.any(
@@ -551,6 +587,10 @@ class AiSourceSnapshot {
     'textLayer': _layer?.name,
     if (_layer == null) 'literalLayer': textLayer,
   });
+
+  // Playback depends on the content, not the editable display name. The
+  // actual request and conversation history still use the full fingerprint.
+  late final String summaryContentFingerprint = withTitle('').fingerprint;
 
   String? legacyFingerprint(AppLocalizations strings) {
     final layer = _layer;
@@ -603,6 +643,7 @@ class AiRun {
     required this.question,
     required this.text,
     required this.sourceFingerprint,
+    this.summaryContentFingerprint,
     required this.textLayer,
     required this.hasGaps,
     required this.model,
@@ -628,6 +669,7 @@ class AiRun {
     question: map['question'] as String,
     text: map['text'] as String,
     sourceFingerprint: map['sourceFingerprint'] as String,
+    summaryContentFingerprint: map['summaryContentFingerprint'] as String?,
     textLayer: map['textLayer'] as String,
     hasGaps: map['hasGaps'] as bool,
     model: map['model'] as String,
@@ -641,9 +683,13 @@ class AiRun {
     totalTokens: map['totalTokens'] as int?,
     promptVersion: map['promptVersion'] as int? ?? 1,
     citations:
-        map['kind'] == 'chat' &&
-            map['status'] == 'complete' &&
-            (map['promptVersion'] as int? ?? 1) >= aiCitationPromptVersion &&
+        map['status'] == 'complete' &&
+            ((map['kind'] == 'chat' &&
+                    (map['promptVersion'] as int? ?? 1) >=
+                        aiCitationPromptVersion) ||
+                (map['kind'] == 'summary' &&
+                    (map['promptVersion'] as int? ?? 1) >=
+                        aiSummaryCitationVersion)) &&
             map['citations'] is List
         ? List.unmodifiable(
             (map['citations'] as List)
@@ -661,6 +707,7 @@ class AiRun {
   final String question;
   final String text;
   final String sourceFingerprint;
+  final String? summaryContentFingerprint;
   final String textLayer;
   final bool hasGaps;
   final String model;
@@ -676,6 +723,14 @@ class AiRun {
   final int? totalTokens;
   final int promptVersion;
   final List<AiCitation> citations;
+
+  // Only explicit failures produced at generation time carry this marker.
+  // Never re-evaluate history with a newer classifier.
+  static const summaryReviewError = 'Summary needs review';
+  bool get needsSummaryReview =>
+      kind == AiRunKind.summary &&
+      (status == AiRunStatus.failed || status == AiRunStatus.interrupted) &&
+      error == summaryReviewError;
 
   bool matchesChatRoute(AiConfiguration target) =>
       kind == AiRunKind.chat &&
@@ -697,6 +752,7 @@ class AiRun {
     question: question,
     text: text,
     sourceFingerprint: sourceFingerprint,
+    summaryContentFingerprint: summaryContentFingerprint,
     textLayer: textLayer,
     hasGaps: hasGaps,
     model: model,
@@ -719,6 +775,7 @@ class AiRun {
     'question': question,
     'text': text,
     'sourceFingerprint': sourceFingerprint,
+    'summaryContentFingerprint': ?summaryContentFingerprint,
     'textLayer': textLayer,
     'hasGaps': hasGaps,
     'model': model,

@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:momentai/core/asr/bailian_settings.dart';
 import 'package:momentai/core/asr/bailian_task.dart';
 import 'package:momentai/core/asr/speech_usage.dart';
+import 'package:momentai/core/asr/word_timing.dart';
 
 class _Socket extends Fake implements WebSocket {
   @override
@@ -52,6 +53,7 @@ void main() {
     receipts = [];
     sentences = [];
     task = BailianTask(
+      recordingId: 'live-record',
       onUsage: receipts.add,
       onReady: () {},
       onSentence: (start, end, text, isFinal) {
@@ -72,6 +74,67 @@ void main() {
         'error_message': 'private fixture details',
       },
     }),
+  );
+
+  test(
+    'final live words use the current socket origin and exact text',
+    () async {
+      await task.open(target, (_) async => socket);
+      emit('task-started');
+      await Future<void>.delayed(Duration.zero);
+      expect(task.send(32000, Uint8List(32000)), isTrue);
+      void row(bool finalRow) {
+        socket.input.add(
+          jsonEncode({
+            'header': {
+              'event': 'result-generated',
+              'task_id': receipts.first.id,
+            },
+            'payload': {
+              'output': {
+                'sentence': {
+                  'begin_time': 100,
+                  'end_time': 920,
+                  'sentence_end': finalRow,
+                  'text': 'first, second.',
+                  'words': [
+                    {
+                      'text': 'first',
+                      'begin_time': 100,
+                      'end_time': 400,
+                      'punctuation': ',',
+                    },
+                    {'text': 'second', 'begin_time': 730, 'end_time': 900},
+                    {
+                      'text': '',
+                      'punctuation': '.',
+                      'begin_time': 900,
+                      'end_time': 920,
+                    },
+                  ],
+                },
+              },
+            },
+          }),
+        );
+      }
+
+      WordStarts lookup() => LiveWordTiming.recent.read(
+        'live-record',
+        33600,
+        46720,
+        'first, second.',
+      );
+      row(false);
+      await Future<void>.delayed(Duration.zero);
+      expect(lookup(), isEmpty);
+      row(true);
+      await Future<void>.delayed(Duration.zero);
+      expect(lookup(), {0: 33600, 7: 43680});
+      task.finish();
+      emit('task-finished');
+      await task.done.future;
+    },
   );
 
   test('a final without a sentence end uses the last timed word', () async {

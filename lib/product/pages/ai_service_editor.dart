@@ -638,6 +638,18 @@ class _EditorState extends State<_ServiceEditor> with WidgetsBindingObserver {
                       collapsedShape: const Border(),
                       tilePadding: EdgeInsets.zero,
                       title: const Text('Base URL'),
+                      subtitle: ValueListenableBuilder(
+                        valueListenable: _url,
+                        builder: (_, value, _) {
+                          final target = Uri.tryParse(value.text.trim());
+                          if (target == null ||
+                              target.host.isEmpty ||
+                              target.userInfo.isNotEmpty) {
+                            return const SizedBox.shrink();
+                          }
+                          return Text(target.authority);
+                        },
+                      ),
                       childrenPadding: const EdgeInsets.only(
                         top: ProductMetrics.inlineGap,
                       ),
@@ -823,7 +835,7 @@ class _EditorState extends State<_ServiceEditor> with WidgetsBindingObserver {
             key: Key(widget.modelOnly ? 'ai-save-model' : 'ai-save-settings'),
             onPressed: _working ? null : _submit,
             child: Text(
-              widget.modelOnly ? s.saveModel : s.saveService,
+              widget.modelOnly ? s.saveModel : s.saveConnectionLabel,
               textAlign: TextAlign.center,
             ),
           ),

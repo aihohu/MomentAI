@@ -132,7 +132,7 @@ class _PrivacyPermissionsPageState extends State<PrivacyPermissionsPage> {
                         key: const Key('privacy-retry'),
                         onPressed: _busy ? null : _refresh,
                         icon: const Icon(Icons.refresh, size: 18),
-                        label: Text(strings.retry),
+                        label: Text(strings.readPermissionsAgain),
                       ),
                     ),
                   Align(
@@ -186,6 +186,8 @@ class _PrivacyPermissionsPageState extends State<PrivacyPermissionsPage> {
                         ),
                         const SizedBox(height: ProductMetrics.inlineGap),
                         Text(strings.privacyAiContext, style: bodyStyle),
+                        const SizedBox(height: ProductMetrics.itemGap),
+                        Text(strings.privacyAutomaticSummary, style: bodyStyle),
                         const SizedBox(height: ProductMetrics.itemGap),
                         Text(strings.privacyModelSwitch, style: bodyStyle),
                         const SizedBox(height: ProductMetrics.itemGap),

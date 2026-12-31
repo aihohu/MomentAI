@@ -13,6 +13,44 @@ import 'support/product/experience.dart';
 import 'support/product/sessions.dart';
 
 void main() {
+  testWidgets('a stopped process leaves a recoverable row, not a live badge', (
+    t,
+  ) async {
+    const c = RecoveryCandidate(
+      sessionId: 'old',
+      directory: '/tmp/old',
+      state: 'recording',
+      committedMs: 52000,
+      rpoMs: 0,
+      rpoPass: true,
+    );
+    final repo = FakeSessionRepository(
+      initialItems: [
+        SessionSummary.fromMap({
+          'sessionId': 'old',
+          'directory': '/tmp/old',
+          'state': 'recording',
+          'title': 'Paused interview',
+          'lastCommittedSample': 832000,
+        }),
+      ],
+    );
+    await t.pumpWidget(
+      productTestApp(
+        repo,
+        FakeCaptureGateway(
+          recoveryScans: const [
+            [c],
+          ],
+        ),
+      ),
+    );
+    await t.pumpAndSettle();
+    expect(find.textContaining('待恢复'), findsOneWidget);
+    await t.tap(find.text('Paused interview'));
+    await t.pumpAndSettle();
+    expect(find.byKey(const Key('product-recovery-page')), findsOneWidget);
+  });
   testWidgets(
     'an interrupted recording stays distinct from confirmed damage on reopen',
     (tester) async {
@@ -75,10 +113,16 @@ void main() {
 
     expect(find.byKey(const Key('product-session-detail')), findsOneWidget);
     expect(find.text('已保存可恢复的部分。'), findsOneWidget);
-    expect(find.text('部分内容缺失。时间线和回听仅提供已确认完整的片段。'), findsOneWidget);
+    expect(
+      find.text(l10n.thisRecordingHasConfirmedGapsTheTimeline),
+      findsOneWidget,
+    );
 
     await tester.pump(const Duration(seconds: 4));
-    expect(find.text('部分内容缺失。时间线和回听仅提供已确认完整的片段。'), findsOneWidget);
+    expect(
+      find.text(l10n.thisRecordingHasConfirmedGapsTheTimeline),
+      findsOneWidget,
+    );
   });
 
   testWidgets('keeps recovery and denied permissions usable at 2x text', (

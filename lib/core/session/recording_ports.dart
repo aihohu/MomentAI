@@ -51,7 +51,10 @@ abstract interface class CaptureRuntime
   Future<CaptureSnapshot> snapshot();
   Future<Map<Object?, Object?>> openCamera();
   Future<Map<Object?, Object?>> addBookmark();
-  Future<Map<Object?, Object?>> addThought(String text);
+  Future<Map<Object?, Object?>> addThought(
+    String text, {
+    ThoughtAnchor? anchor,
+  });
   Future<List<RecoveryCandidate>> scanRecovery();
   Future<Map<Object?, Object?>> recover(String directory);
 }

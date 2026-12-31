@@ -405,7 +405,7 @@ class SessionStore(val directory: File, schema: String? = null, title: String = 
         arrayOf(type)
     )
 
-    fun addCapture(type: String, text: String = "", elapsedNs: Long, epoch: String): Map<String, Any?> {
+    fun addCapture(type: String, text: String = "", elapsedNs: Long, epoch: String, anchor: Long? = null): Map<String, Any?> {
         require(type in setOf("image", "bookmark", "thought"))
         check(status() in setOf("recording", "paused")) {
             "Recording is not accepting annotations."
@@ -433,7 +433,9 @@ class SessionStore(val directory: File, schema: String? = null, title: String = 
                     arrayOf(blob, id, "assets/$blob.jpg", time, time)
                 )
             }
-            val sample = highWater()
+            val committed = highWater()
+            require(anchor == null || (type == "thought" && anchor in 0L..committed))
+            val sample = anchor ?: committed
             val payload = if (type ==
                 "thought"
             ) {

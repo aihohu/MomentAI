@@ -639,8 +639,8 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('ai-summary-structured')), findsOneWidget);
     expect(find.text('先完成 AI 验收。'), findsOneWidget);
-    expect(find.text('2 项要点'), findsOneWidget);
-    expect(find.text('1 项结论'), findsOneWidget);
+    expect(find.text('2 项要点'), findsNothing);
+    expect(find.text('1 项结论'), findsNothing);
   });
 
   testWidgets(
@@ -819,8 +819,9 @@ class _Provider implements AiProvider {
   Stream<AiStreamEvent> generate(
     AiCredentials credentials,
     List<AiMessage> messages,
-    AiCancellation cancellation,
-  ) async* {
+    AiCancellation cancellation, {
+    SummaryInvocation? summary,
+  }) async* {
     calls++;
     sent = messages.map((message) => message.content).join('\n');
     if (failNext) {
