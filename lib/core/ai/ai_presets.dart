@@ -256,6 +256,7 @@ String inferAiPreset(String address) {
     }
   }
   if (host.endsWith('.maas.aliyuncs.com') ||
+      host == 'cn-hongkong.dashscope.aliyuncs.com' ||
       host == 'dashscope-intl.aliyuncs.com' ||
       host == 'dashscope-us.aliyuncs.com') {
     return 'dashscope';

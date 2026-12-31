@@ -4,6 +4,37 @@ import '../domain/timeline/timeline_item.dart';
 import '../domain/timeline/transcription_gap.dart';
 import '../domain/transcript/refined_full_text.dart';
 
+/// Presentation only. Keep every event in storage, search inputs and exports.
+/// A pause has no duration in audio samples, so only pair its own end marker.
+List<T> readingTimeline<T>(List<T> rows, TimelineItem Function(T) source) {
+  final visible = <T>[];
+  for (final (i, row) in rows.indexed) {
+    final item = source(row);
+    if (item.kind == 'event') {
+      if (item.isRoutineDeviceEvent ||
+          item.type == 'session_started' ||
+          item.type == 'session_stopped') {
+        continue;
+      }
+      if (item.type == 'user_pause_began' && i + 1 < rows.length) {
+        final next = source(rows[i + 1]);
+        final id = item.payload['pause_id'];
+        if (next.kind == 'event' &&
+            next.type == 'user_pause_ended' &&
+            next.sampleOffset == item.sampleOffset &&
+            next.payload['end_reason'] == 'resumed' &&
+            id is String &&
+            id.isNotEmpty &&
+            id == next.payload['pause_id']) {
+          continue;
+        }
+      }
+    }
+    visible.add(row);
+  }
+  return visible;
+}
+
 enum TimelineTextPreference { refined, live }
 
 enum TimelineTextLayer { refined, live, fallback }

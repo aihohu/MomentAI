@@ -195,10 +195,19 @@ class NativePoCBridge implements PoCBridge, RecordingCloudControl {
   }
 
   @override
-  Future<Map<Object?, Object?>> addThought(String text) async {
+  Future<Map<Object?, Object?>> addThought(
+    String text, {
+    ThoughtAnchor? anchor,
+  }) async {
     ensureMobile();
     return mapValue(
-      await _methods.invokeMethod<Object?>('addThought', {'text': text}),
+      await _methods.invokeMethod<Object?>('addThought', {
+        'text': text,
+        if (anchor != null) ...{
+          'sessionId': anchor.sessionId,
+          'sampleOffset': anchor.sample,
+        },
+      }),
     );
   }
 

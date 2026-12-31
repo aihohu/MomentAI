@@ -1,6 +1,9 @@
 import '../audio/committed_audio_chunk.dart';
 import '../native_values.dart';
 
+/// Position in durable 16 kHz audio at the time the note editor opened.
+typedef ThoughtAnchor = ({String sessionId, int sample});
+
 class CaptureSnapshot {
   const CaptureSnapshot({
     required this.state,
@@ -19,6 +22,7 @@ class CaptureSnapshot {
     this.cloudStoppedAtSample,
     this.localFromSample,
     int? lastCommittedSample,
+    this.captureStoppedAtUs,
     this.sessionId = '',
     this.event,
     this.error,
@@ -62,6 +66,9 @@ class CaptureSnapshot {
       rpoMs: numberValue(map['rpoMs']),
       chunkCount: numberValue(map['chunkCount']),
       lastCommittedSample: (map['lastCommittedSample'] as num?)?.toInt(),
+      captureStoppedAtUs: map['captureStoppedAtUs'] is int
+          ? map['captureStoppedAtUs'] as int
+          : null,
       bailianRealtime: map['bailianRealtime'] == true,
       recordingOnly: map['recordingOnly'] == true,
       cloudStoppedAtSample: (map['cloudStoppedAtSample'] as num?)?.toInt(),
@@ -94,6 +101,8 @@ class CaptureSnapshot {
     );
   }
 
+  /// One-shot native stop event. Never stored in session metadata.
+  final int? captureStoppedAtUs;
   final String state;
   final int capturedMs;
   final int committedMs;

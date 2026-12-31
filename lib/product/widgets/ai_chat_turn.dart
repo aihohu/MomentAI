@@ -11,13 +11,23 @@ class AiChatTurn extends StatelessWidget {
     super.key,
     required this.run,
     required this.onRetry,
+    this.repeatedChange = false,
     this.sourceChanged = false,
+    this.onSwitchModel,
     this.sources,
   });
   final Widget? sources;
   final bool sourceChanged;
+  final bool repeatedChange;
   final AiRun run;
   final VoidCallback? onRetry;
+  final VoidCallback? onSwitchModel;
+
+  // Older persisted errors contain the localized message, not a provider code.
+  static final _regionErrors = {
+    for (final locale in AppLocalizations.supportedLocales)
+      lookupAppLocalizations(locale).serviceReportedRegionUnavailable,
+  };
 
   @override
   Widget build(BuildContext context) {
@@ -48,7 +58,9 @@ class AiChatTurn extends StatelessWidget {
             children: [
               if (sourceChanged) ...[
                 Text(
-                  l10n.theRecordingTextOrSpeakersHaveChanged423,
+                  repeatedChange
+                      ? l10n.previousTranscriptAnswer
+                      : l10n.theRecordingTextOrSpeakersHaveChanged423,
                   style: TextStyle(
                     color: context.productColors.tertiary,
                     fontSize: 12,
@@ -78,7 +90,12 @@ class AiChatTurn extends StatelessWidget {
                   run.error!,
                   style: TextStyle(color: context.productColors.error),
                 ),
-                if (onRetry != null)
+                if (_regionErrors.contains(run.error))
+                  TextButton(
+                    onPressed: onSwitchModel,
+                    child: Text(l10n.switchModel),
+                  )
+                else if (onRetry != null)
                   TextButton(onPressed: onRetry, child: Text(l10n.sendAgain)),
               ],
             ],

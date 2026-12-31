@@ -238,8 +238,9 @@ class _Provider implements AiProvider {
   Stream<AiStreamEvent> generate(
     AiCredentials c,
     List<AiMessage> m,
-    AiCancellation cancellation,
-  ) {
+    AiCancellation cancellation, {
+    SummaryInvocation? summary,
+  }) {
     calls++;
     lastModel = c.configuration.model;
     payload = [for (final message in m) message.content];
@@ -1195,7 +1196,7 @@ void main() {
         await tap('ai-add-service');
         await _snap(t, w, 'catalog');
         expect(_key('ai-purpose-file'), findsNothing);
-        expect(find.text(l10n.svcFileLocal), findsOneWidget);
+        expect(find.text(l10n.svcFileLocal), findsNothing);
         await tap('ai-purpose-realtime');
         expect(_key('ai-preset-deepseek'), findsNothing);
         expect(_key('ai-preset-dashscope'), findsOneWidget);
@@ -1258,6 +1259,11 @@ void main() {
       expect(fixture.doc.saved!.conversations.single.draft, draft);
       expect(fixture.doc.saved!.conversations.single.records, isEmpty);
       await _snap(t, w, 'provider-refusal');
+      expect(find.text(l10n.sendAgain), findsNothing);
+      await _tap(t, find.text(l10n.switchModel));
+      expect(fixture.provider.calls, 1);
+      expect(t.widget<TextField>(_key('ai-hub-input')).controller!.text, draft);
+      expect(find.byType(PopupMenuItem<Object>), findsWidgets);
     });
     testWidgets(
       '$w explicitly disabled services preserve a draft without a provider call',

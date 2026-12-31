@@ -175,7 +175,7 @@ class _DirectoryState extends State<_Directory> {
                 ],
               ),
             ),
-            if (_purpose != AiServicePurpose.text)
+            if (_purpose == AiServicePurpose.realtime)
               Padding(
                 padding: const EdgeInsets.symmetric(
                   horizontal: ProductMetrics.gutter,
@@ -273,13 +273,13 @@ Future<bool?> _newConnection(
           ListTile(
             key: const Key('ai-create-text'),
             leading: const Icon(Icons.subject),
-            title: Text(s.svcTextConnection),
+            title: Text(s.connectionForText),
             onTap: () => Navigator.pop(ctx, false),
           ),
           ListTile(
             key: const Key('ai-create-speech'),
             leading: const Icon(Icons.graphic_eq),
-            title: Text(s.svcSpeechConnection),
+            title: Text(s.connectionForSpeech),
             onTap: () => Navigator.pop(ctx, true),
           ),
         ],
@@ -656,6 +656,13 @@ class _VendorState extends State<_VendorPage> {
             .where((e) => _allowText && e.presetId == widget.preset.id)
             .toList() ??
         [];
+    bool usesAddress(AiServiceProfile service) {
+      final target = Uri.tryParse(service.baseUrl);
+      return service.name == target?.host ||
+          service.name == target?.authority ||
+          service.name == service.baseUrl;
+    }
+
     final labels = <String, String>{};
     for (final item in entries) {
       final peers = entries.where((other) => other.name == item.name).toList();
@@ -774,8 +781,14 @@ class _VendorState extends State<_VendorPage> {
                       children: [
                         ListTile(
                           key: const Key('ai-edit-connection'),
-                          title: Text(entry.name),
-                          subtitle: Text(entry.baseUrl),
+                          title: Text(
+                            usesAddress(entry) ? entry.baseUrl : entry.name,
+                          ),
+                          subtitle: Text(
+                            usesAddress(entry)
+                                ? entry.apiKind.label
+                                : entry.baseUrl,
+                          ),
                           trailing: const Icon(Icons.edit_outlined, size: 20),
                           onTap: () => _edit(entry),
                         ),

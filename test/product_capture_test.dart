@@ -447,6 +447,42 @@ void main() {
     expect(system.requestedPermissions, isEmpty);
   });
 
+  testWidgets(
+    'note locks the submitted draft and restores it after a failed write',
+    (tester) async {
+      final capture = _DelayedThought();
+      await tester.pumpWidget(productTestApp(FakeSessionRepository(), capture));
+      await tester.pumpAndSettle();
+      await startProductCapture(tester);
+      await tester.tap(find.byKey(const Key('product-capture-thought')));
+      await tester.pumpAndSettle();
+      final input = find.byKey(const Key('product-thought-input'));
+      final save = find.byKey(const Key('save-product-thought'));
+      expect(find.textContaining('随想会插入'), findsNothing);
+      expect(find.textContaining('0/4000'), findsNothing);
+      expect(tester.widget<TextField>(input).decoration?.hintText, isNull);
+      const draft = '保留这句话';
+      const revised = '$draft，也保留补充';
+      await tester.enterText(input, draft);
+      await tester.pump();
+      await tester.tap(save);
+      await tester.pump();
+      expect(tester.widget<TextField>(input).readOnly, isTrue);
+      expect(tester.widget<FilledButton>(save).onPressed, isNull);
+      capture.write.complete();
+      await tester.pumpAndSettle();
+      expect(tester.widget<TextField>(input).readOnly, isFalse);
+      expect(tester.widget<TextField>(input).controller!.text, draft);
+      expect(find.text(l10n.theNoteWasNotSavedYourText), findsOneWidget);
+      await tester.enterText(input, revised);
+      await tester.pump();
+      await tester.tap(save);
+      await tester.pumpAndSettle();
+      expect(capture.thoughts, [revised]);
+      expect(find.text(l10n.noteSavedBrief), findsNothing);
+    },
+  );
+
   testWidgets('commits photo thought and bookmark before showing them', (
     tester,
   ) async {
@@ -477,6 +513,15 @@ void main() {
       find.byKey(const Key('save-product-thought')),
     );
     expect(saveThought.onPressed, isNull);
+    final openedAt = capture.current.committedSamples;
+    capture.current = CaptureSnapshot.fromMap({
+      'state': 'recording',
+      'directory': capture.current.directory,
+      'sessionId': capture.current.sessionId,
+      'committedMs': 32000,
+      'capturedMs': 32200,
+    });
+    capture.emit(capture.current);
     await tester.enterText(
       find.byKey(const Key('product-thought-input')),
       '先确认用户真正需要什么。',
@@ -486,6 +531,7 @@ void main() {
     await tester.tap(find.byKey(const Key('save-product-thought')));
     await tester.pumpAndSettle();
     expect(capture.thoughts, ['先确认用户真正需要什么。']);
+    expect(capture.timelineItems.last.sampleOffset, openedAt);
     await tester.scrollUntilVisible(find.text('先确认用户真正需要什么。'), 180);
     expect(find.text('先确认用户真正需要什么。'), findsOneWidget);
 
@@ -852,4 +898,20 @@ void main() {
     expect(find.byKey(const Key('end-product-recording')), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
+}
+
+class _DelayedThought extends FakeCaptureGateway {
+  final write = Completer<void>();
+
+  @override
+  Future<Map<Object?, Object?>> addThought(
+    String text, {
+    ThoughtAnchor? anchor,
+  }) async {
+    if (!write.isCompleted) {
+      await write.future;
+      throw StateError('simulated write failure');
+    }
+    return super.addThought(text, anchor: anchor);
+  }
 }

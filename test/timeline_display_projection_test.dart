@@ -5,6 +5,37 @@ import 'package:momentai/domain/transcript/refined_full_text.dart';
 import 'package:momentai/product/timeline_display_item.dart';
 
 void main() {
+  test(
+    'reading view pairs only adjacent normal pauses with a verified identity',
+    () {
+      TimelineItem event(String type, {String id = 'a', int position = 42}) =>
+          TimelineItem.fromMap({
+            'kind': 'event',
+            'type': type,
+            'sampleOffset': position,
+            'payload': {'pause_id': id, 'end_reason': 'resumed'},
+          });
+      final start = event('user_pause_began'),
+          end = event('user_pause_ended'),
+          warning = event('audio_interruption_began');
+      final source = [
+        event('session_started'),
+        start,
+        end,
+        warning,
+        event('session_stopped'),
+      ];
+      expect(readingTimeline(source, (e) => e), [end, warning]);
+      expect(source, hasLength(5));
+      for (final pair in [
+        [start, warning, end],
+        [start, event('user_pause_ended', id: 'b')],
+        [start, event('user_pause_ended', position: 43)],
+      ]) {
+        expect(readingTimeline(pair, (e) => e), pair);
+      }
+    },
+  );
   final timeline = <TimelineItem>[
     TimelineItem.fromMap({
       'kind': 'event',

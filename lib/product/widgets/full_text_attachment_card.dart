@@ -42,7 +42,7 @@ class FullTextAttachmentCard extends StatelessWidget {
     final label = item.isImage
         ? strings.photos869
         : item.isThought
-        ? strings.textNote
+        ? strings.note
         : strings.highlight;
     final color = item.isBookmark
         ? context.productColors.tertiary

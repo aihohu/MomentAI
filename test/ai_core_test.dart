@@ -19,6 +19,59 @@ import 'package:momentai/product/session_ai_source.dart';
 
 void main() {
   test(
+    'a title-only edit preserves summary content identity but changes the request',
+    () {
+      final original = _source('原有文字');
+      final renamed = original.withTitle('更新后的标题');
+      expect(renamed.fingerprint, isNot(original.fingerprint));
+      expect(
+        renamed.summaryContentFingerprint,
+        original.summaryContentFingerprint,
+      );
+      expect(
+        _source('不同的文字').summaryContentFingerprint,
+        isNot(original.summaryContentFingerprint),
+      );
+      expect(renamed.payload, isNot(contains('summaryContentFingerprint')));
+    },
+  );
+
+  test(
+    'summary locates only unique, verbatim and individually timed evidence',
+    () {
+      const samples = [
+        '星期五只做內測',
+        'not before 3.5 kg',
+        '上线日期还没定',
+        '重复的计划',
+        '重复的计划',
+        '未能跨',
+        '段匹配成功',
+      ];
+      final source = AiSourceSnapshot(
+        sessionId: 's',
+        title: '录音',
+        text: samples.join(),
+        textLayer: '实时原文',
+        hasGaps: true,
+        segments: [
+          for (final (index, text) in samples.indexed)
+            AiSourceSegment(
+              segmentId: 'p$index',
+              startSample: index * 16000,
+              text: text,
+            ),
+        ],
+      );
+      final result = AiPreparedRequest.summaryQuotes(
+        source,
+        '「星期五只做內測」 "not before 3.5 kg" 「上线日期还没定」 “上线日期已经定了” 「重复的计划」 「未能跨段匹配成功」 「内测」 00:16',
+      );
+      expect(result.values.map((c) => c.segmentId), ['p0', 'p1', 'p2']);
+      expect(result.values.map((c) => c.startSample), [0, 16000, 32000]);
+    },
+  );
+  test(
     'file compare-and-save serializes simultaneous writes from two windows',
     () async {
       final dir = await Directory.systemTemp.createTemp('ai-simultaneous-');
@@ -285,19 +338,48 @@ void main() {
       );
     });
 
-    test('summary requests the stable editorial Markdown structure', () {
+    test(
+      'short notes request only the topic and takeaway without shortening the source',
+      () {
+        final text = '八' * 262;
+        final request = AiPreparedRequest.create(
+          configuration: _credentials().configuration,
+          source: _source(text),
+          kind: AiRunKind.summary,
+          document: AiDocument('session_1', const []),
+        );
+        expect(request.messages.last.content, contains('## 录音标题'));
+        expect(request.messages.last.content, contains('## 一句话结论'));
+        expect(request.messages.last.content, isNot(contains('## 主要结论')));
+        expect(request.messages.last.content, contains('不要照抄'));
+        expect(request.preview, contains(text));
+      },
+    );
+
+    test('summary requests two required headings with optional details', () {
       final request = AiPreparedRequest.create(
         configuration: _credentials().configuration,
-        source: _source('待总结的记录'),
+        source: _source('待总结的记录' * 80),
         kind: AiRunKind.summary,
         document: AiDocument('session_1', const []),
       );
       final instruction = request.messages.last.content;
-      expect(instruction, contains('## 一句话结论'));
-      expect(instruction, contains('## 简短概览'));
+      expect(instruction.split('\n').where((line) => line.startsWith('## ')), [
+        '## 录音标题',
+        '## 一句话结论',
+      ]);
+      expect(instruction, isNot(contains('## 简短概览')));
       expect(instruction, contains('## 关键要点'));
       expect(instruction, contains('## 主要结论'));
-      expect(aiPromptVersion, 5);
+      expect(instruction, contains('仅会议按需追加'));
+      expect(request.messages.first.content, contains('否定词'));
+      expect(request.messages.first.content, contains('采用更正值'));
+      expect(request.messages.first.content, contains('提议不算决定'));
+      expect(instruction, contains('## 待办任务'));
+      expect(instruction, contains('## 待定事项'));
+      expect(instruction, contains('不要照抄'));
+      expect(instruction, contains('叙述'));
+      expect(aiPromptVersion, 8);
     });
   });
 
@@ -830,7 +912,8 @@ void main() {
         kind: AiRunKind.summary,
         document: document,
       );
-      expect(summary.resolveCitations('「确认了第一版计划」'), isEmpty);
+      expect(summary.resolveCitations('「确认了第一版计划」').single.startSample, 6400);
+      expect(summary.resolveCitations('「计划已经确定」 00:14'), isEmpty);
     },
   );
 }
@@ -1021,8 +1104,9 @@ class _Provider implements AiProvider {
   Stream<AiStreamEvent> generate(
     AiCredentials credentials,
     List<AiMessage> messages,
-    AiCancellation cancellation,
-  ) async* {
+    AiCancellation cancellation, {
+    SummaryInvocation? summary,
+  }) async* {
     calls++;
     cancellation.check();
     yield const AiStreamEvent(text: '模拟结果');

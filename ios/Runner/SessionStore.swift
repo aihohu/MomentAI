@@ -694,7 +694,7 @@ final class SessionStore {
     let committedSample = try scalarInt64(
       "SELECT last_committed_sample FROM session LIMIT 1;"
     )
-    guard clock.sampleOffset <= committedSample else {
+    guard clock.sampleOffset >= 0, clock.sampleOffset <= committedSample else {
       throw SessionStoreError.sqlite(
         "Thought anchor \(clock.sampleOffset) exceeds committed audio \(committedSample)."
       )

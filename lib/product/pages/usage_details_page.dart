@@ -190,34 +190,41 @@ class _UsageDetailsPageState extends State<UsageDetailsPage> {
                       ),
                     ),
                   const SizedBox(height: ProductMetrics.groupGap),
-                  SettingsGroup(
-                    title: s.usageText,
-                    children: [
-                      if (groups.isEmpty && !data.partial)
-                        _NoUsage(s.usageNoRequests),
-                      for (final group in groups.entries)
-                        _ProviderUsage(name: group.key, attempts: group.value),
-                    ],
-                  ),
-                  const SizedBox(height: ProductMetrics.groupGap),
-                  SettingsGroup(
-                    title: s.usageSpeech,
-                    children: [
-                      if (data.speech.isNotEmpty)
-                        _SpeechUsageGroup(
-                          attempts: data.speech.values.toList()
-                            ..sort(
-                              (a, b) => b.startedAt.compareTo(a.startedAt),
-                            ),
-                        ),
-                      if (data.speech.isEmpty && !data.partial)
-                        _NoUsage(
-                          data.hasRecordings
-                              ? s.usageNoSpeechReceipts
-                              : s.usageNoRequests,
-                        ),
-                    ],
-                  ),
+                  if (groups.isEmpty && data.speech.isEmpty && !data.partial)
+                    _NoUsage(s.usageNoRequests)
+                  else ...[
+                    SettingsGroup(
+                      title: s.usageText,
+                      children: [
+                        if (groups.isEmpty && !data.partial)
+                          _NoUsage(s.usageNoRequests),
+                        for (final group in groups.entries)
+                          _ProviderUsage(
+                            name: group.key,
+                            attempts: group.value,
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: ProductMetrics.groupGap),
+                    SettingsGroup(
+                      title: s.usageSpeech,
+                      children: [
+                        if (data.speech.isNotEmpty)
+                          _SpeechUsageGroup(
+                            attempts: data.speech.values.toList()
+                              ..sort(
+                                (a, b) => b.startedAt.compareTo(a.startedAt),
+                              ),
+                          ),
+                        if (data.speech.isEmpty && !data.partial)
+                          _NoUsage(
+                            data.hasRecordings
+                                ? s.usageNoSpeechReceipts
+                                : s.usageNoRequests,
+                          ),
+                      ],
+                    ),
+                  ],
                   Padding(
                     padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
                     child: Text(
@@ -260,23 +267,37 @@ class _UsageFact extends StatelessWidget {
   Widget build(BuildContext context) => Semantics(
     label: '$label · $value',
     excludeSemantics: true,
-    child: OverflowBar(
-      alignment: MainAxisAlignment.spaceBetween,
-      spacing: ProductMetrics.inlineGap,
-      children: [
-        Text(
+    child: LayoutBuilder(
+      builder: (context, bounds) {
+        final narrow =
+            bounds.maxWidth < 340 ||
+            MediaQuery.textScalerOf(context).scale(14) > 17;
+        final title = Text(
           label,
           style: Theme.of(context).textTheme.bodySmall?.copyWith(
             color: context.productColors.onSurfaceVariant,
           ),
-        ),
-        Text(
+        );
+        final number = Text(
           value,
           style: Theme.of(context).textTheme.titleSmall?.copyWith(
             color: context.productColors.onSurface,
           ),
-        ),
-      ],
+        );
+        if (narrow) {
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [title, number],
+          );
+        }
+        return Row(
+          children: [
+            Expanded(child: title),
+            const SizedBox(width: 8),
+            Flexible(child: number),
+          ],
+        );
+      },
     ),
   );
 }

@@ -1300,8 +1300,9 @@ class _Provider implements AiProvider {
   Stream<AiStreamEvent> generate(
     AiCredentials credentials,
     List<AiMessage> messages,
-    AiCancellation cancellation,
-  ) {
+    AiCancellation cancellation, {
+    SummaryInvocation? summary,
+  }) {
     calls.add(messages);
     cancellation.check();
     return response();

@@ -61,8 +61,10 @@ class _SessionAiPageState extends State<SessionAiPage>
   // Recording-specific drafts live only while this page is open.
   final _drafts = <String, TextEditingValue>{};
   final _scroll = ScrollController();
+  final _modelMenu = GlobalKey<PopupMenuButtonState<Object>>();
   AiSourceSnapshot? _source;
   AiSourceVersions? _sourceVersions;
+  Map<AiCitation, AiCitation> _chatCues = const {};
   // Retain the requested IDs even if the service temporarily disappears.
   // A missing explicit choice must never become the current default.
   AiChatModelOption? get _selectedModel => AiChatModelOption.selected(
@@ -109,6 +111,7 @@ class _SessionAiPageState extends State<SessionAiPage>
       setState(() {
         _source = source;
         _sourceVersions = AiSourceVersions([source]);
+        _chatCues = _sourceVersions!.chatCues(_engine.document.runs);
         _error = null;
       });
       _scrollToLatest();
@@ -185,6 +188,7 @@ class _SessionAiPageState extends State<SessionAiPage>
         _conversationId = request.conversationId;
         _source = source;
         _sourceVersions = request.sourceVersions;
+        _chatCues = _sourceVersions!.chatCues(_engine.document.runs);
         _preparing = false;
         _follow = true;
       });
@@ -367,6 +371,8 @@ class _SessionAiPageState extends State<SessionAiPage>
             child: Divider(height: 1),
           ),
           title: _AiModelMenu(
+            key: const Key('ai-chat-model-menu'),
+            menuKey: _modelMenu,
             options: aiChatModelOptions(_engine.catalog),
             selected: model,
             enabled: !blocked,
@@ -511,6 +517,10 @@ class _SessionAiPageState extends State<SessionAiPage>
                         for (final run in runs)
                           AiChatTurn(
                             run: run,
+                            onSwitchModel: blocked
+                                ? null
+                                : () =>
+                                      _modelMenu.currentState?.showButtonMenu(),
                             onRetry: model?.canRetry(chat, run) == true
                                 ? () => _send(retryQuestion: run.question)
                                 : null,
@@ -523,6 +533,7 @@ class _SessionAiPageState extends State<SessionAiPage>
                                 ? null
                                 : AiAnswerSources(
                                     run: run,
+                                    cues: _chatCues,
                                     currentTitle: (id) => id == widget.sessionId
                                         ? widget.recordTitle
                                         : null,
@@ -678,6 +689,8 @@ class _SessionAiPageState extends State<SessionAiPage>
 
 class _AiModelMenu extends StatelessWidget {
   const _AiModelMenu({
+    super.key,
+    required this.menuKey,
     required this.options,
     required this.selected,
     required this.enabled,
@@ -686,6 +699,7 @@ class _AiModelMenu extends StatelessWidget {
     required this.onOpenSettings,
   });
 
+  final GlobalKey<PopupMenuButtonState<Object>> menuKey;
   final List<AiChatModelOption> options;
   final AiChatModelOption? selected;
   final bool enabled;
@@ -701,7 +715,7 @@ class _AiModelMenu extends StatelessWidget {
     }
     final value = options.where((item) => item == selected).firstOrNull;
     return PopupMenuButton<Object>(
-      key: const Key('ai-chat-model-menu'),
+      key: menuKey,
       enabled: enabled,
       tooltip: l10n.switchModel,
       onSelected: (selection) {

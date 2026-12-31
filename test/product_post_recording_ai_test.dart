@@ -4,13 +4,19 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:momentai/core/ai/ai_models.dart';
+import 'package:momentai/core/ai/ai_provider.dart';
+import 'package:momentai/core/ai/ai_request.dart';
+import 'package:momentai/core/session/recording_title_origins.dart';
 import 'package:momentai/core/session/session_experience_gateway.dart';
 import 'package:momentai/domain/session/session_summary.dart';
+import 'package:momentai/domain/timeline/timeline_item.dart';
 import 'package:momentai/l10n/app_localization.dart';
 import 'package:momentai/product/ai_services.dart';
+import 'package:momentai/product/app_coordinator.dart';
 import 'package:momentai/product/post_recording_ai_preference.dart';
 import 'package:momentai/product/product_formatters.dart';
 import 'package:momentai/product/product_theme.dart';
+import 'package:momentai/product/recording_summary_text.dart';
 
 import 'support/acceptance_render.dart';
 import 'support/product/actions.dart';
@@ -21,6 +27,360 @@ import 'support/product/experience.dart';
 import 'support/product/sessions.dart';
 
 void main() {
+  test('title origin survives reopening without storing a user name', () async {
+    final dir = await Directory.systemTemp.createTemp('momentai-title-');
+    addTearDown(() => dir.delete(recursive: true));
+    RecordingTitleOrigins reopen() => RecordingTitleOrigins(persistent: true);
+    expect(await reopen().read(dir.path), isNull);
+    await reopen().remember(dir.path, '12月1日 08:19 的记录');
+    expect(await reopen().read(dir.path), '12月1日 08:19 的记录');
+    await reopen().remember(dir.path, null);
+    expect(await reopen().read(dir.path), RecordingTitleOrigins.manual);
+  });
+
+  test(
+    'only unambiguous topical titles are eligible for an automatic rename',
+    () {
+      RecordingSummaryText? parse(String name) => RecordingSummaryText.tryParse(
+        '## 录音标题\n$name\n## 一句话结论\n周五只做内测。「还没定上线时间。」\n## 简短概览\n',
+      );
+      const original = '12月1日 08:19 的记录';
+      for (final candidate in [
+        original,
+        '未命名录音',
+        '未命名',
+        'Untitled',
+        '08:19 的录音',
+        'Recording on Dec 1, 08:19',
+        '……',
+        '**$original**',
+      ]) {
+        expect(
+          parse(candidate)!.validTitle(original),
+          isNull,
+          reason: candidate,
+        );
+      }
+      final valid = parse('**项目_A 与项目_B**')!;
+      expect(valid.validTitle(original), '项目_A 与项目_B');
+      expect(valid.preview, '周五只做内测。');
+      expect(valid.headline, contains('还没定上线时间'));
+      expect(parse('两个标题\n## Recording title\nDuplicate'), isNull);
+      expect(parse('标题\n## 未知栏目\n正文'), isNull);
+    },
+  );
+
+  test(
+    'the title captured before native startup survives a minute boundary',
+    () async {
+      final repo = FakeSessionRepository(initialItems: []);
+      final capture = FakeCaptureGateway();
+      final coordinator = AppCoordinator(
+        captureGateway: capture,
+        sessionRepository: repo,
+        systemGateway: FakeProductSystemGateway(),
+      );
+      addTearDown(coordinator.dispose);
+      final started = await coordinator.startRecording(null);
+      final original = capture.startTitles.single;
+      final record = sessionSummary(
+        id: started.sessionId,
+        title: original,
+        startedAt: DateTime.now().add(const Duration(minutes: 1)),
+        durationMs: 5000,
+      );
+      repo.items.add(record);
+      await coordinator.applySummaryTitle(record, original, '发布安排');
+      expect(repo.items.single.title, '发布安排');
+    },
+  );
+
+  test(
+    'a confirmed manual title stays protected even when it looks like a default',
+    () async {
+      final at = DateTime(2026, 10, 1, 10, 30);
+      final original = defaultSessionTitle(at);
+      final record = sessionSummary(
+        id: 'note',
+        title: original,
+        startedAt: at,
+        durationMs: 4500,
+      );
+      final repo = FakeSessionRepository(initialItems: [record]);
+      final coordinator = AppCoordinator(
+        captureGateway: FakeCaptureGateway(),
+        sessionRepository: repo,
+        systemGateway: FakeProductSystemGateway(),
+      );
+      addTearDown(coordinator.dispose);
+      await coordinator.renameSession(record, original);
+      await coordinator.applySummaryTitle(record, original, '自动标题');
+      expect(repo.renameCount, 1);
+      expect(repo.items.single.title, original);
+    },
+  );
+
+  for (final sameDate in [false, true]) {
+    test(
+      'delayed summary respects edits during generation (same date: $sameDate)',
+      () async {
+        final at = DateTime(2026, 10, 1, 10, 30);
+        final original = defaultSessionTitle(at);
+        final record = sessionSummary(
+          id: 'note',
+          title: original,
+          startedAt: at,
+          durationMs: 4500,
+        );
+        final gate = Completer<void>();
+        final repo = FakeSessionRepository(
+          initialItems: [record],
+          getSessionGate: gate,
+        );
+        final coordinator = AppCoordinator(
+          captureGateway: FakeCaptureGateway(),
+          sessionRepository: repo,
+          systemGateway: FakeProductSystemGateway(),
+        );
+        addTearDown(coordinator.dispose);
+        final result = coordinator.applySummaryTitle(record, original, '自动标题');
+        await Future<void>.delayed(Duration.zero);
+        final chosen = sameDate ? original : '人工选择';
+        await coordinator.renameSession(record, chosen);
+        gate.complete();
+        await result;
+        expect(repo.items.single.title, chosen);
+        expect(repo.renameCount, 1);
+      },
+    );
+  }
+
+  for (final retry in [false, true]) {
+    testWidgets(
+      'first manual summary updates the date title once (write retry $retry)',
+      (tester) async {
+        final at = DateTime(2026, 10, 1, 10, 30);
+        final original = defaultSessionTitle(
+          at,
+          strings: lookupAppLocalizations(const Locale('en')),
+        );
+        final repo = FakeSessionRepository(
+          initialItems: [
+            sessionSummary(
+              id: 'note',
+              title: original,
+              startedAt: at,
+              durationMs: 65000,
+            ),
+          ],
+        );
+        final store = _RetryDocument(retry);
+        final provider = InterviewAiProvider(
+          [
+            '## 录音标题\n模型_A 与模型_B\n## 一句话结论\n名称不一致。\n## 简短概览\n',
+            '## 录音标题\n再次生成的名称\n## 一句话结论\n名称仍不一致。',
+          ].iterator,
+        );
+        await tester.pumpWidget(
+          productTestApp(
+            repo,
+            FakeCaptureGateway(),
+            experience: FakeSessionExperienceGateway(
+              timeline: interviewTimeline(),
+            ),
+            aiServices: AiServices(
+              credentials: ShellCredentials(_postRecordingCatalog('first')),
+              provider: provider,
+              documentStore: (_) => store,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        Future<void> tap(Finder f) async {
+          await tester.ensureVisible(f);
+          await tester.pumpAndSettle();
+          await tester.tap(f);
+          await tester.pumpAndSettle();
+        }
+
+        await tap(find.byKey(const Key('product-session-note')));
+        await tap(find.byKey(const Key('detail-ai-summary-tab')));
+        await tap(find.byKey(const Key('ai-generate')));
+        if (retry) {
+          expect(repo.renameCount, 0);
+          await tap(find.byKey(const Key('ai-retry-save')));
+        }
+        expect(repo.renameCount, 1);
+        expect(repo.items.single.title, '模型_A 与模型_B');
+        expect(find.byKey(const Key('ai-summary-structured')), findsOneWidget);
+        expect(
+          find.text(l10n.theRecordingTextOrSpeakersHaveChanged),
+          findsNothing,
+        );
+        await tap(find.byTooltip(l10n.summaryActions));
+        await tap(find.text(l10n.regenerate));
+        await tap(find.byKey(const Key('ai-generate')));
+        expect(store.last!.runs.last.status, AiRunStatus.complete);
+        expect(store.last!.runs.length, 2);
+        expect(repo.renameCount, 1);
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+        expect(find.text('模型_A 与模型_B'), findsOneWidget);
+        expect(find.text('名称仍不一致。'), findsOneWidget);
+      },
+    );
+  }
+
+  for (final automatic in [true, false]) {
+    testWidgets(
+      'suspect answer survives reopening without replacing the title or preview (automatic: $automatic)',
+      (tester) async {
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = automatic
+            ? const Size(402, 874)
+            : const Size(320, 640);
+        addTearDown(tester.view.reset);
+        final at = DateTime.now();
+        final original = automatic ? defaultSessionTitle(at) : '我的访谈笔记';
+        final repo = FakeSessionRepository(
+          initialItems: [
+            sessionSummary(
+              id: 'session_active',
+              title: original,
+              startedAt: at,
+              durationMs: 136000,
+            ),
+          ],
+        );
+        const decision = '先确认配置流程，再讨论页面细节。';
+        const quote = '「$decision」';
+        final source =
+            ('讨论访谈计划，先听同事的意见。' * 70).substring(0, 798 - decision.length) +
+            decision;
+        final prefix = automatic
+            ? '## 录音标题\n错误的名称\n## 一句话结论\n错误的简介。\n## 关键要点\n- $quote\n'
+            : '## Recording title\nWrong title\n## Key takeaway\nWrong preview.\n## Key points\n- $quote\n';
+        final process = automatic
+            ? '再读指令，重新审视文本。我需要重新分析提示词。'
+            : 'Reread the instructions. Reexamine the transcript. I must analyze the prompt. ';
+        final suspect = (prefix + process * 120).substring(0, 2518);
+        const valid = '## 录音标题\n配置流程访谈\n## 一句话结论\n先确认配置流程。\n## 关键要点\n- $quote';
+        final provider = _SummaryReplies([suspect, valid, suspect]);
+        final store = _RetryDocument(!automatic, onStatus: AiRunStatus.failed);
+        await tester.pumpWidget(
+          productTestApp(
+            repo,
+            FakeCaptureGateway(),
+            experience: FakeSessionExperienceGateway(
+              timeline: [
+                TimelineItem.fromMap({
+                  'kind': 'transcript',
+                  'segmentId': 'meeting',
+                  'sampleOffset': 0,
+                  'endSample': 136 * 16000,
+                  'startMs': 0,
+                  'endMs': 136000,
+                  'text': source,
+                }),
+              ],
+            ),
+            postRecordingAiPreference: _MemoryPostAi()..automatic = automatic,
+            aiServices: AiServices(
+              credentials: ShellCredentials(_postRecordingCatalog('first')),
+              provider: provider,
+              documentStore: (_) => store,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        Future<void> tap(Finder f) async {
+          await tester.ensureVisible(f);
+          await tester.pumpAndSettle();
+          await tester.tap(f);
+          await tester.pumpAndSettle();
+        }
+
+        Future<void> open() async {
+          await tap(find.byKey(const Key('product-session-session_active')));
+          await tap(find.byKey(const Key('detail-ai-summary-tab')));
+        }
+
+        Future<void> home() async {
+          await tester.binding.handlePopRoute();
+          await tester.pumpAndSettle();
+        }
+
+        if (automatic) {
+          await startProductCapture(tester);
+          await tap(find.byKey(const Key('end-product-recording')));
+          await tap(find.byKey(const Key('confirm-end-product-recording')));
+        } else {
+          await open();
+          await tap(find.byKey(const Key('ai-generate')));
+          await tap(find.byKey(const Key('ai-retry-save')));
+        }
+        expect(provider.lastInput, contains(source));
+        final first = store.last!.runs.single;
+        expect(first.status, AiRunStatus.failed);
+        expect(first.error, AiRun.summaryReviewError);
+        expect(first.citations, isEmpty);
+        final restored = AiRun.fromMap(first.toMap());
+        expect(restored.needsSummaryReview, isTrue);
+        expect(restored.totalTokens, 2609);
+        expect(restored.text, suspect);
+        expect(latestRecordingSummary(store.last!), isNull);
+        expect(repo.items.single.title, original);
+        expect(repo.renameCount, 0);
+
+        // An older completed summary with the same content must stay intact.
+        final legacy = AiRun.fromMap({
+          ...first.toMap(),
+          'status': 'complete',
+          'error': null,
+        });
+        expect(legacy.status, AiRunStatus.complete);
+        expect(legacy.needsSummaryReview, isFalse);
+        expect(legacy.text, suspect);
+        final stalePreview = latestRecordingSummary(
+          AiDocument('session_active', [legacy]),
+        )!.preview;
+
+        await home();
+        expect(find.text(stalePreview), findsNothing);
+        store.last = AiDocument('session_active', [restored]);
+        await open();
+        expect(find.text(l10n.summaryNeedsReview), findsOneWidget);
+        final raw = find.byKey(const Key('summary-raw-response'));
+        expect(raw, findsNothing);
+        await tap(find.byKey(const Key('summary-original')));
+        expect(tester.widget<SelectableText>(raw).data, suspect);
+        await tap(find.byKey(const Key('summary-original')));
+        await tap(find.byKey(const Key('summary-review-again')));
+        expect(provider.calls, 1);
+        await tap(find.byKey(const Key('ai-generate')));
+        final accepted = store.last!.runs.last;
+        expect(accepted.status, AiRunStatus.complete);
+        expect(accepted.citations, isNotEmpty);
+        expect(repo.items.single.title, automatic ? '配置流程访谈' : original);
+        expect(repo.renameCount, automatic ? 1 : 0);
+        await tap(find.byTooltip(l10n.summaryActions));
+        await tap(find.text(l10n.regenerate));
+        await tap(find.byKey(const Key('ai-generate')));
+        expect(provider.calls, 3);
+        expect(provider.lastInput, contains(source));
+        expect(provider.lastInput, isNot(contains(process)));
+        expect(store.last!.runs.last.needsSummaryReview, isTrue);
+        expect(store.last!.runs.last.citations, isEmpty);
+        expect(latestRecordingSummary(store.last!)!.preview, '先确认配置流程。');
+        expect(repo.renameCount, automatic ? 1 : 0);
+        await home();
+        expect(find.text(automatic ? '配置流程访谈' : original), findsOneWidget);
+        expect(find.text('先确认配置流程。'), findsOneWidget);
+        expect(find.text(stalePreview), findsNothing);
+      },
+    );
+  }
+
   final styleOutput = Platform.environment['MOMENT_VISUAL_REVIEW_OUTPUT'];
   final summaryOutput =
       Platform.environment['MOMENT_SUMMARY_ACCEPTANCE_OUTPUT'];
@@ -728,5 +1088,40 @@ class _MemoryPostAi extends PostRecordingAiPreference {
   Future<void> setAutomatic(bool value) async {
     automatic = value;
     notifyListeners();
+  }
+}
+
+class _RetryDocument extends ShellAiDocument {
+  _RetryDocument(this.failOnce, {this.onStatus = AiRunStatus.complete});
+  final AiRunStatus onStatus;
+  bool failOnce;
+
+  @override
+  Future<void> save(AiDocument value) async {
+    if (failOnce && value.runs.lastOrNull?.status == onStatus) {
+      failOnce = false;
+      throw StateError('simulated write failure');
+    }
+    await super.save(value);
+  }
+}
+
+class _SummaryReplies implements AiProvider {
+  _SummaryReplies(this.replies);
+  final List<String> replies;
+  String lastInput = '';
+  int calls = 0;
+  @override
+  Stream<AiStreamEvent> generate(
+    AiCredentials credentials,
+    List<AiMessage> messages,
+    AiCancellation cancellation, {
+    SummaryInvocation? summary,
+  }) async* {
+    lastInput = messages.map((m) => m.content).join('\n');
+    final reply = replies[calls++];
+    yield AiStreamEvent(text: reply.substring(0, 19));
+    yield AiStreamEvent(text: reply.substring(19));
+    yield const AiStreamEvent(totalTokens: 2609, finished: true);
   }
 }

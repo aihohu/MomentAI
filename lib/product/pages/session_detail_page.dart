@@ -113,6 +113,7 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
   var _aiOpen = false;
   var _openingLegacyCitation = false;
   var _aiSummaryBusy = false;
+  bool _streamLayout = false;
   bool _postAiHandled = false;
   bool _postAiPromptReady = false;
   final _timelineScrollController = ScrollController();
@@ -199,7 +200,8 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
   var _initialSearchApplied = false;
   List<TimelineItem>? _citationTimeline;
   FullTextRefinementSnapshot? _citationRefinement;
-  TimelineDisplayItem? _citedSegment;
+  ({List<TimelineDisplayItem> items, int sample})? _citedPassage;
+  TimelineDisplayItem? get _citedSegment => _citedPassage?.items.first;
   bool _initialCitationPending = true;
   bool _centerOnCitation = false;
   List<TimelineItem>? _lastSearchTimeline;
@@ -669,36 +671,46 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
             )) {
           return;
         }
-        await _aiEngine.run(request, consent: true);
-        if (coordinator.isDisposed ||
-            _aiEngine.saveError != null ||
-            _aiEngine.dirty) {
-          return;
-        }
-        final run = _aiEngine.document.runs.lastOrNull;
-        if (run == null ||
-            run.kind != AiRunKind.summary ||
-            run.status != AiRunStatus.complete) {
-          return;
-        }
-        final title =
-            RecordingSummaryText.tryParse(run.text)?.suggestedTitle ?? '';
-        if (title.isNotEmpty && title.characters.length <= 120) {
-          final current = await coordinator.sessionRepository.getSession(
-            sessionId,
-          );
-          if (current.title == currentSource.title &&
-              current.title == defaultSessionTitle(current.startedAt)) {
-            await coordinator.renameSession(current, title);
-            return;
-          }
-        }
-        await coordinator.refreshSessions();
+        final onSaved = _firstSummaryHandler(coordinator, _session);
+        final title = currentSource.title;
+        await _aiEngine.run(
+          request,
+          consent: true,
+          onFirstSummarySaved: (run) => onSaved(run, title),
+        );
       });
     } catch (error) {
       _showPostAiError(error);
     }
   }
+
+  Future<void> Function(AiRun, String) _firstSummaryHandler(
+    AppCoordinator coordinator,
+    SessionSummary recording,
+  ) => (run, original) async {
+    final title = RecordingSummaryText.tryParse(run.text)?.validTitle(original);
+    if (coordinator.isDisposed) return;
+    if (title != null) {
+      try {
+        await coordinator.applySummaryTitle(recording, original, title);
+      } catch (_) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text(l10n.summaryTitleNotSaved),
+              action: SnackBarAction(
+                label: l10n.retryRename,
+                onPressed: () => unawaited(
+                  _firstSummaryHandler(coordinator, recording)(run, original),
+                ),
+              ),
+            ),
+          );
+        }
+      }
+    }
+    if (!coordinator.isDisposed) await coordinator.refreshSessions();
+  };
 
   void _handleControllerChange() {
     _schedulePostRecordingAi();
@@ -737,6 +749,51 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
     _refreshCitation(projection);
   }
 
+  ({List<TimelineDisplayItem> items, int sample})? _resolveCitation(
+    TimelineDisplayProjection sourceProjection,
+    AiCitation citation,
+  ) {
+    final rows = citationSegments(
+      _session,
+      _controller.timeline,
+      _controller.fullTextRefinement,
+      sourceProjection,
+    );
+    final match = citation.resolvePassage(_session.sessionId, rows);
+    if (match == null) return null;
+    final ids = match.parts.map((s) => s.segmentId).toSet();
+    final items = sourceProjection.items
+        .where(
+          (i) => i.source.isTranscript && ids.contains(i.source.playbackId),
+        )
+        .toList();
+    if (items.length != match.parts.length) return null;
+    return (items: items, sample: match.sample);
+  }
+
+  bool get _canPlaySummary =>
+      _controller.canPlay &&
+      !_session.showAudioGapWarning &&
+      !_session.recoveryGapUnconfirmed &&
+      !_controller.loadingTimeline &&
+      !_controller.loadingFullTextRefinement &&
+      _controller.timelineError == null;
+
+  Future<void> _playSummary(AiCitation citation) async {
+    if (!_canPlaySummary || _controller.playbackBusy) return;
+    final item = _resolveCitation(
+      _controller.projection(TimelineTextPreference.refined),
+      citation,
+    );
+    if (item == null) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text(l10n.citationSourceChanged)));
+      return;
+    }
+    await _play(item.items.first.source, citationSample: item.sample);
+  }
+
   void _refreshCitation(TimelineDisplayProjection projection) {
     final citation = widget.initialCitation;
     if (citation == null ||
@@ -753,23 +810,13 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
         _timelineTextPreference == TimelineTextPreference.refined
         ? projection
         : _controller.projection(TimelineTextPreference.refined);
-    final matches = sourceProjection.items.where(
-      (item) =>
-          citation.sessionId == _session.sessionId &&
-          canCiteTimelineItem(_session, _controller.fullTextRefinement, item) &&
-          citation.matchesSegment(
-            segmentId: item.source.playbackId,
-            startSample: item.source.sampleOffset,
-            text: item.displayText,
-          ),
-    );
-    _citedSegment = matches.singleOrNull;
+    _citedPassage = _resolveCitation(sourceProjection, citation);
     final segment = _citedSegment;
     if (!_initialCitationPending || segment == null) return;
     _initialCitationPending = false;
     _centerOnCitation = true;
     _updateTimelineTurns(projection);
-    _controller.cueCitationAtSample(segment.source.sampleOffset);
+    _controller.cueCitationAtSample(_citedPassage!.sample);
     _scheduleRevealPlaybackItem(
       segment.source.playbackId,
       forceAlignment: true,
@@ -1048,6 +1095,16 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
         (_displayFullText.text.length > 8000 ||
             _fullTextAttachments.isNotEmpty ||
             _fullTextSpeakerLabels.isNotEmpty);
+    // One last layout after the stream ends replaces the fixed stop bar
+    // with the model footer. Keep following through that frame only.
+    if (_selectedView == RecordContentView.aiSummary &&
+        _aiEngine.runningSummary != null) {
+      _streamLayout = true;
+    } else if (_streamLayout) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _aiEngine.runningSummary == null) _streamLayout = false;
+      });
+    }
     final children = <Widget>[
       if (_citationTimeline != null &&
           _citedSegment == null &&
@@ -1064,7 +1121,7 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
         session: _session,
         refinementReady: _controller.fullTextRefinement.document != null,
       ),
-      if (_showSavedConfirmation) ...[
+      if (_showSavedConfirmation && !_hasProcessingNotice) ...[
         const SizedBox(height: 12),
         _CaptureSavedBanner(hasGaps: _session.showAudioGapWarning),
       ],
@@ -1125,6 +1182,17 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
       if (_hasProcessingNotice && postRun?.gap == null) ...[
         const SizedBox(height: 12),
         _TranscriptionBanner(
+          hasText:
+              _controller.fullTextRefinement.status !=
+                  FullTextRefinementStatus.failed ||
+              _controller
+                  .projection(TimelineTextPreference.refined)
+                  .items
+                  .any(
+                    (row) =>
+                        row.source.isTranscript &&
+                        row.displayText.trim().isNotEmpty,
+                  ),
           phase: _transcriptionPhase,
           onRetry: _canRefine ? _startManualRefinement : null,
           failed:
@@ -1184,14 +1252,19 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
       if (_selectedView == RecordContentView.aiSummary)
         SessionAiSummaryPane(
           recordingStartedAt: _session.startedAt,
+          onFirstSummarySaved: _firstSummaryHandler(
+            widget.coordinator,
+            _session,
+          ),
           key: ValueKey('ai-summary-${_session.sessionId}'),
           sessionId: _session.sessionId,
           services: _aiServices,
           store: _aiDocumentStore,
           engine: _aiEngine,
+          onPlay: _canPlaySummary ? _playSummary : null,
           loadSource: _loadAiSource,
+          recordingTitle: _session.title,
           sourceVersion: (
-            _session.title,
             _session.hasConfirmedGaps,
             _controller.timeline,
             _controller.fullTextRefinement.document?.createdAt,
@@ -1245,16 +1318,30 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
       if (index == rowCount) return more!;
       final turn = _turns[index];
       final displayItem = turn.first;
-      final cited = _citedSegment;
-      final showsCitation =
-          !_searchOpen &&
-          cited != null &&
-          turn.items.any(
-            (item) =>
-                item.source.playbackId == cited.source.playbackId &&
-                item.displayText == cited.displayText,
-          );
-      final actionItem = showsCitation ? cited.source : displayItem.source;
+      // A verified passage may share one reading turn or span several.
+      // Keep each visible turn's own play target and highlight all its parts.
+      final cited = !_searchOpen
+          ? _citedPassage?.items.where(
+              (part) => turn.items.any(
+                (item) =>
+                    item.source.playbackId == part.source.playbackId &&
+                    item.displayText == part.displayText,
+              ),
+            )
+          : null;
+      final first = cited?.firstOrNull;
+      final actionItem = first?.source ?? displayItem.source;
+      SearchTextRange? citationRange;
+      if (first != null) {
+        SearchTextRange range(TimelineDisplayItem item) => turn.rangeFor(
+          item.source.playbackId,
+          SearchTextRange(0, item.displayText.length),
+        )!;
+        citationRange = SearchTextRange(
+          range(first).start,
+          range(cited!.last).end,
+        );
+      }
       final repairingGap =
           postRun?.gap != null &&
           postRun!.gap == transcriptionGapRange(actionItem);
@@ -1269,12 +1356,7 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
           gapControls: pendingGapIds.contains(actionItem.playbackId)
               ? _gapControls(actionItem, repairingGap ? postRun : null)
               : null,
-          citationRange: showsCitation
-              ? turn.rangeFor(
-                  cited.source.playbackId,
-                  SearchTextRange(0, cited.displayText.length),
-                )
-              : null,
+          citationRange: citationRange,
           transcriptTextKey: _timelineTextKeys.putIfAbsent(
             displayItem.source.playbackId,
             GlobalKey.new,
@@ -1289,7 +1371,12 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
           selected: turn.contains(_controller.currentPlaybackItemId),
           playing: _controller.playback.isPlaying,
           canPlay: _controller.canPlay && !_controller.playbackBusy,
-          onPlay: () => _play(actionItem),
+          onPlay: () => _play(
+            actionItem,
+            citationSample: first != null && first == _citedSegment
+                ? _citedPassage?.sample
+                : null,
+          ),
           onOpenImage:
               displayItem.source.isImage && displayItem.source.isCommitted
               ? () => _openImage(displayItem.source)
@@ -1378,6 +1465,9 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
             : ListView(
                 key: storageKey,
                 controller: _scrollController,
+                physics: _selectedView == RecordContentView.aiSummary
+                    ? _SummaryScrollPhysics(() => _streamLayout)
+                    : null,
                 keyboardDismissBehavior:
                     ScrollViewKeyboardDismissBehavior.onDrag,
                 padding: const EdgeInsets.fromLTRB(20, 6, 20, 32),
@@ -1408,7 +1498,10 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
     _turnRefinement = _controller.fullTextRefinement;
     _turnSpeakers = _controller.speakerDiarization.document;
     _turnPreference = _timelineTextPreference;
-    _turns = groupTimelineTurns(projection.items, speakers: _currentSpeakers);
+    _turns = groupTimelineTurns(
+      readingTimeline(projection.items, (row) => row.source),
+      speakers: _currentSpeakers,
+    );
     _turnByItem.clear();
     for (final turn in _turns) {
       for (final item in turn.items) {
@@ -2231,11 +2324,11 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
     _restoreVisibleAnchorAfterBuild(anchor);
   }
 
-  Future<void> _play(TimelineItem item) async {
+  Future<void> _play(TimelineItem item, {int? citationSample}) async {
     if (!_followPlaybackPosition) {
       setState(() => _followPlaybackPosition = true);
     }
-    await _controller.playFrom(item);
+    await _controller.playFrom(item, citationSample: citationSample);
     if (!mounted || _controller.playbackError == null) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(content: Text(l10n.couldNotPlayThisPositionTryAgain)),
@@ -2380,6 +2473,40 @@ class _ProductSessionDetailPageState extends State<ProductSessionDetailPage> {
         SnackBar(content: Text(l10n.couldNotDeleteOriginalContentIsPreserved)),
       );
     }
+  }
+}
+
+/// Keep the bottom pinned during layout itself. Post-frame jumpTo would
+/// first paint the wrong offset and can interrupt a user's upward drag.
+class _SummaryScrollPhysics extends ScrollPhysics {
+  const _SummaryScrollPhysics(this.streaming, {super.parent});
+
+  final bool Function() streaming;
+
+  @override
+  _SummaryScrollPhysics applyTo(ScrollPhysics? ancestor) =>
+      _SummaryScrollPhysics(streaming, parent: buildParent(ancestor));
+
+  @override
+  double adjustPositionForNewDimensions({
+    required ScrollMetrics oldPosition,
+    required ScrollMetrics newPosition,
+    required bool isScrolling,
+    required double velocity,
+  }) {
+    if (!isScrolling &&
+        !oldPosition.outOfRange &&
+        oldPosition.extentAfter < 1 &&
+        newPosition.maxScrollExtent.isFinite &&
+        streaming()) {
+      return newPosition.maxScrollExtent;
+    }
+    return super.adjustPositionForNewDimensions(
+      oldPosition: oldPosition,
+      newPosition: newPosition,
+      isScrolling: isScrolling,
+      velocity: velocity,
+    );
   }
 }
 
@@ -2940,7 +3067,7 @@ class _IntegrityWarning extends StatelessWidget {
   Widget build(BuildContext context) {
     context.strings; // Rebuild when the application language changes.
     return Container(
-      padding: const EdgeInsets.all(14),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
       decoration: BoxDecoration(
         color: context.productColors.tertiaryContainer,
         borderRadius: BorderRadius.circular(16),
@@ -2969,7 +3096,9 @@ class _IntegrityWarning extends StatelessWidget {
 }
 
 class _TranscriptionBanner extends StatelessWidget {
+  final bool hasText;
   const _TranscriptionBanner({
+    required this.hasText,
     required this.phase,
     required this.failed,
     required this.onRetry,
@@ -3010,7 +3139,9 @@ class _TranscriptionBanner extends StatelessWidget {
     }
     final showFailure = phase == TranscriptionPhase.idle && failed;
     final message = showFailure
-        ? strings.transcriptProcessingFailed
+        ? (hasText
+              ? strings.transcriptProcessingFailed
+              : strings.transcriptUnavailableAfterFailure)
         : switch (phase) {
             TranscriptionPhase.transcribing =>
               strings.transcriptProcessingTranscribing,
@@ -3028,12 +3159,13 @@ class _TranscriptionBanner extends StatelessWidget {
       strings.transcriptProcessingWaiting,
       strings.transcriptProcessingRefining,
       strings.transcriptProcessingFailed,
+      strings.transcriptUnavailableAfterFailure,
     ];
     return Semantics(
       liveRegion: true,
       child: Container(
         key: const Key('transcript-processing-banner'),
-        padding: const EdgeInsets.all(14),
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
         decoration: BoxDecoration(
           color: showFailure
               ? context.productColors.tertiaryContainer
@@ -3043,12 +3175,21 @@ class _TranscriptionBanner extends StatelessWidget {
         child: Row(
           children: [
             SizedBox.square(
-              dimension: 18,
+              dimension: ProductMetrics.touchTarget,
               child: showFailure
-                  ? Icon(Icons.info_outline_rounded, size: 18, color: color)
-                  : const CircularProgressIndicator(strokeWidth: 2),
+                  ? IconButton(
+                      tooltip: strings.transcribeRecording,
+                      onPressed: onRetry,
+                      icon: Icon(Icons.refresh_rounded, color: color),
+                    )
+                  : const Center(
+                      child: SizedBox.square(
+                        dimension: 18,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      ),
+                    ),
             ),
-            const SizedBox(width: 10),
+            const SizedBox(width: 4),
             Expanded(
               child: LayoutBuilder(
                 builder: (context, constraints) {

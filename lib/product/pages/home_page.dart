@@ -92,6 +92,7 @@ class _ProductHomePageState extends State<ProductHomePage> {
           preferences: widget.preferences,
           active: widget.active,
           onOpenSession: widget.onOpenSession,
+          onRecover: widget.onOpenRecovery,
           onOpenSearchHit: widget.onOpenSearchHit,
           onAskAi: widget.onAskAi,
           onShareSelection: widget.onShareSelection,
@@ -459,7 +460,7 @@ class _ProductHomePageState extends State<ProductHomePage> {
       }
       if (!_canStartHere || widget.coordinator.hasActiveCapture) return;
       await widget.coordinator.startRecording(
-        defaultSessionTitle(DateTime.now()),
+        null,
         confirmedConnection: confirmed,
         recordingOnly: recordingOnly,
       );

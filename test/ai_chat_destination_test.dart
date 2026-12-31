@@ -168,8 +168,9 @@ class _FakeProvider implements AiProvider {
   Stream<AiStreamEvent> generate(
     AiCredentials credentials,
     List<AiMessage> messages,
-    AiCancellation cancellation,
-  ) async* {
+    AiCancellation cancellation, {
+    SummaryInvocation? summary,
+  }) async* {
     cancellation.check();
     final target = credentials.configuration.endpoint.host;
     targets.add(target);

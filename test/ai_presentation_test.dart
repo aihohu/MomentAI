@@ -119,7 +119,7 @@ void main() {
         ),
       );
       expect(find.byKey(const Key('ai-summary-structured')), findsNothing);
-      expect(find.text('17 tokens'), findsOneWidget);
+      expect(find.text('17 tokens'), findsNothing);
       expect(
         find.text('${source.model} · ${l10n.interrupted428}'),
         findsOneWidget,

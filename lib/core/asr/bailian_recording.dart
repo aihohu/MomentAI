@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
@@ -10,12 +11,15 @@ import '../../domain/timeline/timeline_item.dart';
 import '../../domain/timeline/transcription_gap.dart';
 import '../../domain/transcript/transcript_segment.dart';
 import '../session/recording_ports.dart';
+import '../system/internal_diagnostics.dart';
 import 'bailian_settings.dart';
 import 'bailian_task.dart';
 import 'speech_usage.dart';
 import 'transcription_provider.dart' show TranscriptPartial;
 
 part 'bailian_fallback.dart';
+part 'bailian_stop.dart';
+part 'bailian_stop_trace.dart';
 
 enum BailianStatus { connecting, live, reconnecting, checkSettings, paused }
 
@@ -343,18 +347,55 @@ class BailianRecording extends ChangeNotifier {
                 ).receiveBroadcastStream())
             .listen(
               (event) {
-                final frame = event as Map;
-                final samples = frame['pcm'];
-                if (frame['sessionId'] == _active?.id &&
-                    _authorizedSession == _active?.id &&
-                    samples is Uint8List) {
-                  _active?.frame(frame['startSample'] as int, samples);
+                final active = _active;
+                if (active == null ||
+                    event is! Map ||
+                    event['sessionId'] != active.id) {
+                  return;
+                }
+                final samples = event['pcm'], offset = event['startSample'];
+                if (samples is! Uint8List || offset is! int) return;
+                final drain = active._stopDrain;
+                if (drain != null) {
+                  drain.accept(offset, samples, event);
+                } else if (_authorizedSession == active.id) {
+                  if (internalDiagnostics && active.running) {
+                    active._lastFrame = _StopTrace.describe(
+                      offset,
+                      offset + samples.length ~/ 2,
+                      event,
+                      event['capturedAtUs'] is int
+                          ? event['capturedAtUs'] as int
+                          : null,
+                    );
+                  }
+                  active.frame(offset, samples);
                 }
               },
               onError: (Object _) {
                 _active?.loseFeed();
               },
             );
+  }
+
+  /// Stop capture immediately. Only a live, already authorized task can drain.
+  /// A pause or revoking cloud access still closes the socket synchronously.
+  void beginStop(String sessionId, int cutoffUs) {
+    final active = _active;
+    if (active == null || active.id != sessionId) return;
+    final target = active.config;
+    if (target == null || !isAuthorized(sessionId)) {
+      active.suspend(requested: true);
+      return;
+    }
+    active.beginStop(
+      cutoffUs,
+      () =>
+          _active == active &&
+          _revokedSession != sessionId &&
+          (target.temporarySelection || settings.enabled) &&
+          settings.isConfirmedTarget(target),
+    );
   }
 
   void suspend(String sessionId) {
@@ -366,6 +407,7 @@ class BailianRecording extends ChangeNotifier {
 
   void restoreAfterFailedAction(CaptureSnapshot snapshot) {
     if (_active?.id != snapshot.sessionId) return;
+    if (_active?._stopDrain != null) _active!.suspend();
     _active?.hold = false;
     unawaited(observe(snapshot));
   }
@@ -449,14 +491,19 @@ class BailianRecording extends ChangeNotifier {
       active.closeCoverage(localFrom);
     }
     if (terminal) {
-      if (_authorizedSession == active.id) _authorizedSession = null;
+      final authorized = _authorizedSession == active.id;
+      if (authorized) _authorizedSession = null;
       _lastClosed = active.id;
       _lastClosedDirectory = active.directory;
       return _finish(
         active,
         min(active.water, localFrom ?? active.water),
         normalStop:
+            authorized &&
             snapshot.state == 'completed' &&
+            snapshot.directory == active.directory &&
+            snapshot.committedSamples == active.water &&
+            localFrom == null &&
             snapshot.cloudStoppedAtSample == null &&
             active.hold,
         onUnsavedTranscript: onUnsavedTranscript,
@@ -466,6 +513,23 @@ class BailianRecording extends ChangeNotifier {
           notifyListeners();
         }
       });
+    }
+    if (snapshot.state == 'finalizing' &&
+        _authorizedSession == active.id &&
+        localFrom == null &&
+        snapshot.directory == active.directory) {
+      // Android's notification can stop capture without a Flutter action.
+      // Its one-shot cutoff must never replace an earlier in-app stop.
+      final native = snapshot.captureStoppedAtUs;
+      if (!active.hold && native != null) {
+        final age = DateTime.now().microsecondsSinceEpoch - native;
+        if (age >= 0 && age <= Duration.microsecondsPerSecond) {
+          beginStop(active.id, native);
+        }
+      }
+      if (native != null && native > 0) active._trace?.nativeStopUs = native;
+      // A state event can overtake PCM on the other platform channel.
+      if (active._stopDrain != null) return Future.value();
     }
     if (snapshot.state == 'recording' && _authorizedSession == active.id) {
       if (!active.hold) active.resume();
@@ -560,6 +624,10 @@ class _Recording {
   final _tasks = <BailianTask>{};
   BailianTask? current;
   BailianTask? _stoppingTask;
+  _StopDrain? _stopDrain;
+  _StopTrace? _trace;
+  Map<String, int>? _lastFrame;
+  int _sentSamples = 0, _sentThrough = 0;
   _LocalFallback? fallback;
   Timer? _retry;
   // Only the initial handshake may buffer up to one second. Reconnection
@@ -614,6 +682,7 @@ class _Recording {
     );
     late final BailianTask task;
     task = BailianTask(
+      recordingId: id,
       retryIndex: retry ? ++_reconnections : null,
       onUsage: saveUsage == null
           ? null
@@ -673,6 +742,17 @@ class _Recording {
       },
       onClose: ({required clean, required credentialsRejected}) {
         _tasks.remove(task);
+        if (internalDiagnostics) {
+          _sentSamples += task.sentSamples;
+          _sentThrough = max(_sentThrough, task.sentEnd);
+          if (task == current ||
+              task == _stoppingTask ||
+              task.sentEnd >= nextSample) {
+            _trace?.clean = clean;
+            if (!clean && _trace?.reason == 0) _trace?.reason = 8;
+          }
+        }
+        if (_stopDrain?.task == task) _releaseDrain();
         if (!clean && _stoppingTask == task) _stoppingTask = null;
         if (!clean && task.firstSample != null) {
           _gap(max(task.finalEnd, task.firstSample!), task.sentEnd);
@@ -776,7 +856,48 @@ class _Recording {
     task?.finish();
   }
 
+  void beginStop(int cutoffUs, bool Function() allowed) {
+    if (_stopDrain != null) return;
+    if (internalDiagnostics) _trace = _StopTrace(cutoffUs, _lastFrame);
+    final task = current;
+    if (!running ||
+        hold ||
+        fallback?.active == true ||
+        task == null ||
+        !task.ready ||
+        _openingFrames.isNotEmpty ||
+        (task.firstSample != null && task.sentEnd != nextSample)) {
+      _trace?.reason = 9;
+      suspend(requested: true);
+      return;
+    }
+    hold = true;
+    running = false;
+    _retry?.cancel();
+    fallback?.suspend();
+    final drain = _stopDrain = _StopDrain(
+      task,
+      cutoffUs,
+      nextSample,
+      allowed,
+      _trace,
+    );
+    // A failed native stop or missing terminal event cannot keep a task alive.
+    drain.expiry = Timer(const Duration(seconds: 2), () {
+      if (_stopDrain == drain) {
+        _trace?.reason = 11;
+        suspend();
+      }
+    });
+  }
+
+  void _releaseDrain() {
+    _stopDrain?.release();
+    _stopDrain = null;
+  }
+
   void suspend({bool requested = false, bool userAction = false}) {
+    _releaseDrain();
     fallback?.suspend();
     if (requested) hold = true;
     if (!running && current == null) return;
@@ -796,6 +917,7 @@ class _Recording {
   }
 
   void loseFeed() {
+    if (_stopDrain != null) suspend();
     if (!running) return;
     fallback?.suspend();
     _stopTask();
@@ -809,6 +931,26 @@ class _Recording {
     VoidCallback? onUnsavedTranscript,
   }) async {
     fallback?.closeAt(committed);
+    final drain = _stopDrain;
+    if (_trace?.reason == 0 &&
+        (!normalStop || drain == null || committed < nextSample)) {
+      _trace?.reason = 12;
+    }
+    if (normalStop && drain != null && committed >= nextSample) {
+      await drain.waitFor(committed);
+      if (_stopDrain == drain &&
+          current == drain.task &&
+          drain.task.ready &&
+          nextSample == drain.start) {
+        nextSample = drain.sendCommitted(committed);
+        if (!drain.invalid &&
+            drain.task.firstSample != null &&
+            drain.task.sentEnd == nextSample &&
+            _gapStart == null) {
+          _stoppingTask = drain.task;
+        }
+      }
+    }
     suspend();
     await Future.wait(_tasks.map((task) => task.done.future).toList());
     // Only a clean, user-initiated stop may leave a sub-frame capture tail.
@@ -840,6 +982,7 @@ class _Recording {
         missing.add((start: item.range.start, end: committed));
       }
     }
+    _trace?.report(committed, _sentThrough, _sentSamples, missing.length);
     for (final gap in missing.toList()) {
       try {
         await _commitGap(bridge, directory, gap);
@@ -853,6 +996,7 @@ class _Recording {
   }
 
   void detach() {
+    _releaseDrain();
     fallback?.suspend();
     changed = () {};
     running = false;

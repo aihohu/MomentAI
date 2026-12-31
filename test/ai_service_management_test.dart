@@ -413,8 +413,9 @@ class _FakeProvider implements AiProvider {
   Stream<AiStreamEvent> generate(
     AiCredentials credentials,
     List<AiMessage> messages,
-    AiCancellation cancellation,
-  ) async* {
+    AiCancellation cancellation, {
+    SummaryInvocation? summary,
+  }) async* {
     requests.add(messages);
     models.add(credentials.configuration.model);
     yield const AiStreamEvent(text: 'ok');

@@ -7,6 +7,7 @@ import 'ai_ports.dart';
 import 'ai_presets.dart';
 import 'ai_provider.dart';
 import 'ai_request.dart';
+import 'summary_quality.dart';
 
 /// Platform-neutral state machine; no recording gateway or widget dependency.
 class AiSessionEngine {
@@ -54,6 +55,7 @@ class AiSessionEngine {
   String? loadError;
   String? saveError;
   AiCancellation? _cancellation;
+  SummaryInvocation? _pendingMetrics;
   bool _disposed = false;
   Future<void>? _initialLoad;
 
@@ -327,7 +329,15 @@ class AiSessionEngine {
   }
 
   /// Workspace consent is the send gesture on the displayed target and scope.
-  Future<void> run(AiPreparedRequest request, {required bool consent}) async {
+  // A failed final write is retryable without contacting the provider again.
+  // Only the run that created the pending action may complete it.
+  ({String id, Future<void> Function(AiRun) action})? _firstSummarySave;
+
+  Future<void> run(
+    AiPreparedRequest request, {
+    required bool consent,
+    Future<void> Function(AiRun)? onFirstSummarySaved,
+  }) async {
     if (_workspace) {
       await _pendingDraft;
       _checkChatReady();
@@ -408,6 +418,9 @@ class AiSessionEngine {
       question: request.question,
       text: '',
       sourceFingerprint: request.sourceFingerprint,
+      summaryContentFingerprint: request.kind == AiRunKind.summary
+          ? request.source?.summaryContentFingerprint
+          : null,
       textLayer: request.sources.map((s) => s.textLayer).toSet().join(' / '),
       hasGaps: request.sources.any((s) => s.hasGaps),
       model: config.modelName,
@@ -468,44 +481,84 @@ class AiSessionEngine {
         await _save();
         rethrow;
       }
+      final summary = request.kind == AiRunKind.summary
+          ? SummaryInvocation.start(run.id)
+          : null;
+      final quality = summary == null
+          ? null
+          : SummaryQuality(request.source!.text);
+      // Buffer only summary deltas. Publish the first text immediately, then
+      // bound document copies and notifications even on very fast SSE streams.
+      final pending = StringBuffer();
+      Timer? preview;
+      void drain() {
+        preview?.cancel();
+        preview = null;
+        if (pending.isEmpty) return;
+        text += pending.toString();
+        pending.clear();
+      }
+
+      void publish() {
+        drain();
+        if (quality?.holdPreview(text) ?? false) return;
+        _replace(
+          run.withResult(
+            status: AiRunStatus.running,
+            text: text,
+            totalTokens: totalTokens,
+          ),
+        );
+      }
+
       try {
         cancel.check();
         await for (final event in provider.generate(
           credentials,
           request.messages,
           cancel,
+          summary: summary,
         )) {
           cancel.check();
-          if (text.length + event.text.length > aiMaximumOutputCharacters) {
+          if (text.length + pending.length + event.text.length >
+              aiMaximumOutputCharacters) {
             throw AiFailure(l10n.theOutputExceedsTheSafetyLimitAnd);
           }
           if (finished) {
             throw AiFailure(l10n.theServiceContinuedSendingDataAfterCompletion);
           }
-          text += event.text;
+          pending.write(event.text);
           totalTokens = event.totalTokens ?? totalTokens;
           finished = finished || event.finished;
-          _replace(
-            run.withResult(
-              status: AiRunStatus.running,
-              text: text,
-              totalTokens: totalTokens,
-            ),
-          );
+          if (summary == null || (text.isEmpty && pending.isNotEmpty)) {
+            publish();
+          } else if (pending.isNotEmpty) {
+            preview ??= Timer(const Duration(milliseconds: 100), publish);
+          }
         }
+        drain();
         cancel.check();
         if (!finished || text.trim().isEmpty) {
           throw AiFailure(l10n.theResponseDidNotFinishTryAgain);
         }
+        summary?.finished();
+        final review = quality?.needsReview(text) ?? false;
         _replace(
           run.withResult(
-            status: AiRunStatus.complete,
+            status: review ? AiRunStatus.failed : AiRunStatus.complete,
+            error: review ? AiRun.summaryReviewError : null,
             text: text,
             totalTokens: totalTokens,
-            citations: request.resolveCitations(text),
+            citations: review ? const [] : request.resolveCitations(text),
           ),
         );
+        _pendingMetrics = summary;
       } catch (error) {
+        drain();
+        summary?.failed(run.id, cancelled: cancel.isCancelled);
+        // Stopping a runaway answer must not expand it into the reading pane.
+        // Keep the real interruption status and every received character.
+        final review = quality?.hasProcessLeak(text) ?? false;
         _replace(
           run.withResult(
             status: cancel.isCancelled
@@ -513,13 +566,25 @@ class AiSessionEngine {
                 : AiRunStatus.failed,
             text: text,
             totalTokens: totalTokens,
-            error: error is AiFailure
+            error: review
+                ? AiRun.summaryReviewError
+                : error is AiFailure
                 ? error.message
                 : l10n.generationFailedCheckTheNetworkOrService,
           ),
           restoreDraft: _workspace ? origin?.draft : null,
         );
       } finally {
+        if (onFirstSummarySaved != null &&
+            run.kind == AiRunKind.summary &&
+            document.runs.last.status == AiRunStatus.complete &&
+            !previous.runs.any(
+              (r) =>
+                  r.kind == AiRunKind.summary &&
+                  r.status == AiRunStatus.complete,
+            )) {
+          _firstSummarySave = (id: run.id, action: onFirstSummarySaved);
+        }
         dirty = true;
         await _save();
       }
@@ -791,10 +856,26 @@ class AiSessionEngine {
       await _writeDocument(document);
       dirty = false;
       saveError = null;
+      _pendingMetrics?.saved();
+      _pendingMetrics = null;
     } on AiDocumentChanged {
+      _pendingMetrics?.saveFailed();
+      _pendingMetrics = null;
+      _firstSummarySave = null;
       // Already refreshed. Retrying a stale result would restore deleted data.
     } catch (_) {
+      _pendingMetrics?.saveFailed();
       saveError = l10n.theResultHasNotBeenSavedCopy;
+      return;
+    }
+    final pending = _firstSummarySave;
+    _firstSummarySave = null;
+    final saved = document.runs.lastOrNull;
+    if (pending != null &&
+        saved != null &&
+        saved.id == pending.id &&
+        !_disposed) {
+      await pending.action(saved);
     }
   }
 
@@ -802,9 +883,12 @@ class AiSessionEngine {
     if (busy || !dirty || _disposed) return;
     busy = true;
     _notify();
-    await _save();
-    busy = false;
-    _notify();
+    try {
+      await _save();
+    } finally {
+      busy = false;
+      _notify();
+    }
   }
 
   Future<void> clear(AiRunKind kind) async {
@@ -836,6 +920,7 @@ class AiSessionEngine {
   void dispose() {
     invalidatePreparedChat();
     cancel();
+    _firstSummarySave = null;
     _disposed = true;
     unawaited(_changes.close());
   }

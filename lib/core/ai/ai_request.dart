@@ -29,6 +29,31 @@ class AiSourceVersions {
 
   late final Set<String> all = Set.unmodifiable({current, ..._legacy()});
 
+  // Reuse already-loaded text to restore transient timing only for a
+  // reference in the saved answer. Never add links to old conversations.
+  Map<AiCitation, AiCitation> chatCues(Iterable<AiRun> runs) {
+    if (!sources.any(
+      (s) => s.segments.any((row) => row.wordStarts.isNotEmpty),
+    )) {
+      return const {};
+    }
+    final cues = <AiCitation, AiCitation>{};
+    for (final run in runs) {
+      if (run.kind != AiRunKind.chat ||
+          run.status != AiRunStatus.complete ||
+          run.citations.isEmpty) {
+        continue;
+      }
+      final current = AiPreparedRequest._chatQuotes(sources, run.text).toList();
+      for (final saved in run.citations) {
+        // Respect answer order, just as when the passage was first saved.
+        final match = current.where(saved.samePassage).firstOrNull;
+        if (match != null && match.word != null) cues[saved] = match;
+      }
+    }
+    return cues;
+  }
+
   Iterable<String> _legacy() sync* {
     if (sources.isEmpty) return;
     for (final locale in AppLocalizations.supportedLocales) {
@@ -82,41 +107,55 @@ class AiPreparedRequest {
   // Create the new thread only when the first send is actually committed.
   final String? forkedFrom;
 
-  // Check a bounded number of short verbatim quotes. Provider timestamps,
-  // identifiers and links are never interpreted as navigation targets.
+  // Provider timestamps, identifiers and links are never navigation targets.
   static final _quotedText = RegExp(
-    r'「([^「」\r\n]{2,240})」|“([^“”\r\n]{2,240})”|"([^"\r\n]{2,240})"',
+    r'「([^「」]{2,240})」|“([^“”]{2,240})”|"([^"]{2,240})"',
   );
 
+  static Map<String, AiCitation> summaryQuotes(
+    AiSourceSnapshot source,
+    String answer,
+  ) {
+    if (source.segments.isEmpty) return const {};
+    final result = <String, AiCitation>{};
+    for (final match in _quotedText.allMatches(answer).take(64)) {
+      final quote = (match[1] ?? match[2] ?? match[3]!).trim();
+      if (quote.runes.length < 4) continue;
+      final citation = source.quoteIndex.resolve(quote);
+      if (citation != null) result[match[0]!] = citation;
+    }
+    return result;
+  }
+
   List<AiCitation> resolveCitations(String answer) {
-    if (kind != AiRunKind.chat || sources.isEmpty) return const [];
-    final result = <(String, String, int), AiCitation>{};
+    if (sources.isEmpty || (kind == AiRunKind.summary && source == null)) {
+      return const [];
+    }
+    final citations = kind == AiRunKind.summary
+        ? summaryQuotes(sources.single, answer).values
+        : _chatQuotes(sources, answer);
+    final result = <(String, String, String), AiCitation>{};
+    for (final c in citations) {
+      result.putIfAbsent((c.sessionId, c.segmentId, c.textDigest), () => c);
+    }
+    return List.unmodifiable(result.values);
+  }
+
+  static Iterable<AiCitation> _chatQuotes(
+    List<AiSourceSnapshot> sources,
+    String answer,
+  ) sync* {
     final checked = <String>{};
     for (final match in _quotedText.allMatches(answer).take(64)) {
       final quote = (match[1] ?? match[2] ?? match[3]!).trim();
       if (quote.length < 2 || !checked.add(quote)) continue;
-      final matching = sources
+      final input = sources
           .where((s) => s.containsSentQuote(quote))
           .take(2)
-          .toList();
-      if (matching.length != 1) continue;
-      final source = matching.single;
-      if (source.text.indexOf(quote) != source.text.lastIndexOf(quote)) {
-        continue;
-      }
-      final segments = source.segments
-          .where((s) => s.text.contains(quote))
-          .take(2)
-          .toList();
-      if (segments.length != 1) continue;
-      final segment = segments.single;
-      result.putIfAbsent((
-        source.sessionId,
-        segment.segmentId,
-        segment.startSample,
-      ), () => AiCitation.fromSegment(source.sessionId, source.title, segment));
+          .singleOrNull;
+      final citation = input?.chatCitation(quote);
+      if (citation != null) yield citation;
     }
-    return List.unmodifiable(result.values);
   }
 
   int get characterCount =>
@@ -171,6 +210,14 @@ class AiPreparedRequest {
       question,
       conversation.id,
     );
+  }
+
+  static String _summaryInstructions(AiSourceSnapshot source) {
+    // Constrain the output format, never truncate the transcript or make
+    // a second request. Duration alone says little about how much was said.
+    return source.text.trim().runes.take(321).length <= 320
+        ? l10n.summarizeShortRecording
+        : l10n.organizeThisRecordingUseExactlyTheFollowing;
   }
 
   static AiPreparedRequest _build(
@@ -234,7 +281,9 @@ class AiPreparedRequest {
       if (sources.isNotEmpty) ...[
         AiMessage(
           'system',
-          kind == AiRunKind.chat && sources.any((s) => s.segments.isNotEmpty)
+          kind == AiRunKind.summary
+              ? l10n.summarySystem
+              : sources.any((s) => s.segments.isNotEmpty)
               ? '${l10n.youAreARecordingAssistantAnswerOnly}\n${l10n.chatVerbatimCitationInstruction}'
               : l10n.youAreARecordingAssistantAnswerOnly,
         ),
@@ -253,7 +302,7 @@ class AiPreparedRequest {
       AiMessage(
         'user',
         kind == AiRunKind.summary
-            ? l10n.organizeThisRecordingUseExactlyTheFollowing
+            ? _summaryInstructions(sources.single)
             : question,
       ),
     ];

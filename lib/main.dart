@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:momentai/l10n/app_localization.dart';
 
+import 'core/ai/summary_diagnostics.dart';
 import 'core/asr/bailian_recording.dart';
 import 'core/asr/bailian_settings.dart';
 import 'core/asr/full_text_refinement_service.dart';
@@ -29,6 +30,7 @@ import 'product/widgets/product_system_bars.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  SummaryInvocation.checkConsole();
   registerProjectLicenses();
   final languageController = LanguageController();
   final appearancePreference = AppearancePreference();

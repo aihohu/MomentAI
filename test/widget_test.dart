@@ -8,6 +8,8 @@ import 'package:momentai/core/asr/transcription_provider.dart';
 import 'package:momentai/core/playback/stage1_playback_controller.dart';
 import 'package:momentai/domain/audio/committed_audio_chunk.dart';
 import 'package:momentai/domain/audio/playback_snapshot.dart';
+import 'package:momentai/domain/session/capture_snapshot.dart'
+    show ThoughtAnchor;
 import 'package:momentai/domain/timeline/timeline_item.dart';
 import 'package:momentai/domain/transcript/transcript_segment.dart';
 import 'package:momentai/features/timeline/stage1_timeline_card.dart';
@@ -666,7 +668,10 @@ class FakePoCBridge implements PoCBridge {
   }
 
   @override
-  Future<Map<Object?, Object?>> addThought(String text) async {
+  Future<Map<Object?, Object?>> addThought(
+    String text, {
+    ThoughtAnchor? anchor,
+  }) async {
     thoughts.add(text);
     final eventId = 'evt_thought_${thoughts.length}';
     timelineItems.add(

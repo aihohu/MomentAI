@@ -21,6 +21,7 @@ class HomeRecordRow extends StatefulWidget {
     required this.gateway,
     this.aiServices,
     this.recordsSnapshot,
+    this.awaitingRecovery = false,
     this.query = '',
     required this.pinned,
     required this.selecting,
@@ -33,6 +34,7 @@ class HomeRecordRow extends StatefulWidget {
     required this.onDelete,
   });
   final SessionSummary session;
+  final bool awaitingRecovery;
   final AiServices? aiServices;
   final List<SessionSummary>? recordsSnapshot;
   final SessionExperienceGateway gateway;
@@ -68,7 +70,7 @@ class _HomeRecordRowState extends State<HomeRecordRow>
       final document = await services
           .documentStore(session.directory)
           .read(session.sessionId);
-      overview = latestRecordingSummary(document)?.overview ?? '';
+      overview = latestRecordingSummary(document)?.preview ?? '';
     } catch (_) {
       // Reading an optional summary must not hide a recording.
     }
@@ -206,7 +208,7 @@ class _HomeRecordRowState extends State<HomeRecordRow>
         !showDate &&
         !s.isAudioImport &&
         s.importedFromSessionId.isEmpty &&
-        s.title == defaultSessionTitle(date);
+        isDefaultSessionTitle(s.title, date);
     final savedTitle = s.title.isEmpty ? l10n.untitledRecording : s.title;
     final title = useTimeTitle ? l10n.homeRecordingAtTime(time) : savedTitle;
     final canSlide =
@@ -219,7 +221,9 @@ class _HomeRecordRowState extends State<HomeRecordRow>
           : duration,
       if (_awaitingTranscript && !s.hasTranscriptionGaps)
         l10n.homeAwaitingTranscript,
-      if (s.status != SessionStatus.completed &&
+      if (widget.awaitingRecovery)
+        l10n.awaitingRecordingRecovery
+      else if (s.status != SessionStatus.completed &&
           s.status != SessionStatus.completedWithGaps)
         sessionStatusLabel(s.status),
     ].join(' · ');

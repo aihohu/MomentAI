@@ -782,8 +782,9 @@ class _Provider implements AiProvider {
   Stream<AiStreamEvent> generate(
     AiCredentials credentials,
     List<AiMessage> messages,
-    AiCancellation cancellation,
-  ) async* {
+    AiCancellation cancellation, {
+    SummaryInvocation? summary,
+  }) async* {
     sent.add(messages);
     yield AiStreamEvent(
       text: answer ?? 'answer ${sent.length}',

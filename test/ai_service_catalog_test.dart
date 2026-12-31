@@ -872,8 +872,9 @@ class _Provider implements AiProvider {
   Stream<AiStreamEvent> generate(
     AiCredentials credentials,
     List<AiMessage> messages,
-    AiCancellation cancellation,
-  ) async* {
+    AiCancellation cancellation, {
+    SummaryInvocation? summary,
+  }) async* {
     calls++;
     receivedKey = credentials.apiKey;
     yield const AiStreamEvent(text: 'OK', finished: true);

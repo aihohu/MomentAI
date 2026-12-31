@@ -442,8 +442,8 @@ class M3bContracts(private val instrumentation: Instrumentation, private val che
             }
             SystemClock.sleep(2300)
             val first = call { runtime.addCapture("bookmark", reply = it) } as Map<*, *>
-            call { runtime.addCapture("thought", "M3b 公开测试随想", it) }
-            val rejected = runCatching { call { runtime.addCapture("thought", " ", it) } }
+            call { runtime.addCapture("thought", "M3b 公开测试随想", reply = it) }
+            val rejected = runCatching { call { runtime.addCapture("thought", " ", reply = it) } }
             check(rejected.isFailure && runtime.latest["state"] == "recording")
             checks += "invalid_annotation_does_not_interrupt_microphone"
             if (crash) {

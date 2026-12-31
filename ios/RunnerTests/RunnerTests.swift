@@ -190,6 +190,172 @@ final class RunnerTests: XCTestCase {
     XCTAssertEqual(rendered.components(separatedBy: "补齐").count, 2)
   }
 
+  func testCaptureClockCertifiesWholeInputBeforeLateCallback() throws {
+    var clock = InputFrameClock()
+    let start: Int64 = 1_000_000
+    func read(_ frame: Int64, _ time: Int64) -> Int64? {
+      let stamp = AVAudioTime(
+        hostTime: AVAudioTime.hostTime(forSeconds: Double(time) / 1_000_000),
+        sampleTime: frame, atRate: 48_000)
+      return clock.endUpperBound(
+        when: stamp, frames: 4800, rate: 48_000,
+        callbackHost: AVAudioTime.hostTime(forSeconds: Double(time + 110_000) / 1_000_000),
+        callbackUs: time + 110_000)
+    }
+    XCTAssertNil(read(0, start))
+    // 4,800 input frames at 48 kHz span 100 ms, 1,600 samples at 16 kHz.
+    // Input ends at +200 ms. A tap delivered at +210 ms can certify a stop at
+    // +206 ms, but never a stop at +195 ms which cuts through this buffer.
+    let end = try XCTUnwrap(read(4800, start + 100_000))
+    XCTAssertGreaterThanOrEqual(end, start + 200_000)
+    XCTAssertLessThan(end, start + 206_000)
+    XCTAssertGreaterThan(end, start + 195_000)
+  }
+
+  func testCaptureConverterPreservesActualInputAndOutputLengths() throws {
+    let source = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+    let target = try XCTUnwrap(
+      AVAudioFormat(
+        commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: true))
+    let converter = try XCTUnwrap(AVAudioConverter(from: source, to: target))
+    let input = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: source, frameCapacity: 4800))
+    input.frameLength = 4800
+    for i in 0..<4800 { input.floatChannelData![0][i] = 0 }
+    var samples = 0
+    for _ in 0..<12 {
+      let output = try XCTUnwrap(CaptureResampler.convert(input, converter, target))
+      XCTAssertEqual(output.frameCapacity, 1632)
+      XCTAssertLessThanOrEqual(output.frameLength, output.frameCapacity)
+      XCTAssertEqual(output.audioBufferList.pointee.mBuffers.mDataByteSize, output.frameLength * 2)
+      samples += Int(output.frameLength)
+    }
+    // Converter priming and buffering vary across system versions.
+    XCTAssertGreaterThan(samples, 11 * 1600)
+    XCTAssertLessThanOrEqual(samples, 12 * 1600)
+  }
+
+  func testCaptureFailureDuringStopStaysWithItsRecording() {
+    let gate = CaptureInputGate()
+    let first = UUID()
+    let tap = gate.install(for: first)
+    gate.receive(tap) { _ in
+      _ = gate.requestStop()
+      gate.removeTap()
+      gate.failConversion(for: first)
+    }
+    XCTAssertTrue(gate.conversionFailed(for: first))
+    let second = UUID()
+    _ = gate.install(for: second)
+    gate.failConversion(for: first)
+    XCTAssertFalse(gate.conversionFailed(for: second))
+  }
+
+  func testCaptureClockRejectsInconsistentOrStaleInput() {
+    func second(
+      offset: Int64 = 4896, begin: Double = 1.102, delivery: Double = 1.214,
+      wall: Int64 = 1_214_000, rate: Double = 48_000
+    ) -> Int64? {
+      var clock = InputFrameClock()
+      let first = AVAudioTime(
+        hostTime: AVAudioTime.hostTime(forSeconds: 1), sampleTime: 0, atRate: 48_000)
+      _ = clock.endUpperBound(
+        when: first, frames: 4896, rate: 48_000,
+        callbackHost: AVAudioTime.hostTime(forSeconds: 1.112), callbackUs: 1_112_000)
+      return clock.endUpperBound(
+        when: AVAudioTime(
+          hostTime: AVAudioTime.hostTime(forSeconds: begin), sampleTime: offset, atRate: rate),
+        frames: 4896, rate: rate,
+        callbackHost: AVAudioTime.hostTime(forSeconds: delivery), callbackUs: wall)
+    }
+    XCTAssertNotNil(second())
+    XCTAssertNil(second(offset: 4895))
+    XCTAssertNil(second(offset: 4897))
+    XCTAssertNil(second(begin: 1.105))
+    XCTAssertNil(second(begin: 1.099))
+    XCTAssertNil(second(delivery: 1.203, wall: 1_203_000))
+    XCTAssertNil(second(delivery: 2.3, wall: 2_300_000))
+    XCTAssertNil(second(wall: 1_208_000))
+    XCTAssertNil(second(wall: 1_220_000))
+    XCTAssertNil(second(rate: 44_100))
+    var clock = InputFrameClock()
+    XCTAssertNil(
+      clock.endUpperBound(
+        when: AVAudioTime(sampleTime: 0, atRate: 48_000), frames: 4896, rate: 48_000,
+        callbackHost: 2000, callbackUs: 1_112_000))
+    XCTAssertNil(
+      clock.endUpperBound(
+        when: AVAudioTime(hostTime: 1), frames: 4896, rate: 48_000,
+        callbackHost: 2000, callbackUs: 1_112_000))
+  }
+
+  func testCaptureClockDiscardsAnchorAfterRouteChangeAndResume() {
+    let gate = CaptureInputGate()
+    let session = UUID()
+    var tap = gate.install(for: session)
+    func read(_ index: Int64) -> Int64? {
+      let stamp = AVAudioTime(
+        hostTime: AVAudioTime.hostTime(forSeconds: 1 + Double(index) * 0.102),
+        sampleTime: 4896 * index, atRate: 48_000)
+      var end: Int64?
+      let delivery = AVAudioTime.hostTime(forSeconds: 1.112 + Double(index) * 0.102)
+      gate.receive(
+        tap, when: stamp, frames: 4896, rate: 48_000,
+        callback: (delivery, 1_112_000 + index * 102_000)
+      ) { end = $0.endUs }
+      return end
+    }
+    XCTAssertNil(read(0))
+    XCTAssertNotNil(read(1))
+    gate.resetClock()
+    XCTAssertNil(read(2))
+    XCTAssertNotNil(read(3))
+    gate.removeTap()
+    tap = gate.install(for: session)
+    XCTAssertNil(read(4))
+    _ = gate.requestStop()
+    XCTAssertNil(read(5))
+  }
+
+  func testCaptureStopDrainsAcceptedTapBeforeFinishing() {
+    let gate = CaptureInputGate()
+    let session = UUID()
+    let tap = gate.install(for: session)
+    let queue = DispatchQueue(label: "test.capture.drain")
+    let tail = expectation(description: "Last accepted PCM queued")
+    let closed = expectation(description: "Capture closed")
+    gate.receive(tap) { stamp in
+      XCTAssertGreaterThan(stamp.callbackUs, 0)
+      XCTAssertNil(stamp.endUs)
+      XCTAssertEqual(gate.requestStop().capture, session)
+      gate.receive(tap) { _ in XCTFail("Received PCM after stop") }
+      gate.removeTap()
+      gate.drain(on: queue) { closed.fulfill() }
+      queue.async { tail.fulfill() }
+    }
+    wait(for: [tail, closed], timeout: 2, enforceOrder: true)
+  }
+
+  func testCaptureStopIsScopedToTheTapAndRecording() {
+    let gate = CaptureInputGate()
+    let session = UUID()
+    let oldTap = gate.install(for: session)
+    gate.removeTap()
+    let request = gate.requestStop()
+    let resumed = gate.install(for: session)
+    gate.receive(resumed) { _ in XCTFail("Resuming bypassed a pending stop") }
+    gate.rejectStop(request.request)
+    gate.receive(oldTap) { _ in XCTFail("Retired tap received PCM") }
+    var accepted = 0
+    gate.receive(resumed) { _ in accepted += 1 }
+    let stale = gate.requestStop()
+    let next = gate.install(for: UUID())
+    gate.receive(next) { _ in accepted += 1 }
+    _ = gate.requestStop()
+    gate.rejectStop(stale.request)
+    gate.receive(next) { _ in XCTFail("Stale stop unsealed the next recording") }
+    XCTAssertEqual(accepted, 2)
+  }
+
   func testCaptureMonitorRequiresSustainedLossOfSamples() {
     var monitor = CaptureProgress(samples: 0)
     XCTAssertFalse(monitor.stalled(samples: 0))

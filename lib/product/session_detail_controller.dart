@@ -470,19 +470,26 @@ class SessionDetailController extends ChangeNotifier {
     }
   }
 
-  Future<void> playFrom(TimelineItem item) => _runPlayback(() async {
-    if (!canPlay) throw StateError(l10n.anActiveRecordingCannotBePlayed);
-    _acceptPlaybackEvents = true;
-    final next = await gateway.startPlayback(
-      session.directory,
-      sampleOffset: item.sampleOffset,
-      anchorId: item.playbackId,
-      anchorType: item.isTranscript ? 'transcript' : item.type,
-      speed: playbackSpeed,
-    );
-    _tappedTimelineId = item.playbackId;
-    _applyPlaybackSnapshot(next);
-  });
+  Future<void> playFrom(TimelineItem item, {int? citationSample}) =>
+      _runPlayback(() async {
+        if (!canPlay) throw StateError(l10n.anActiveRecordingCannotBePlayed);
+        _acceptPlaybackEvents = true;
+        final next = await gateway.startPlayback(
+          session.directory,
+          sampleOffset:
+              citationSample != null &&
+                  item.isTranscript &&
+                  citationSample >= item.sampleOffset &&
+                  citationSample < item.endSample
+              ? citationSample
+              : item.sampleOffset,
+          anchorId: item.playbackId,
+          anchorType: item.isTranscript ? 'transcript' : item.type,
+          speed: playbackSpeed,
+        );
+        _tappedTimelineId = item.playbackId;
+        _applyPlaybackSnapshot(next);
+      });
 
   /// Borrow the committed-audio transport without exposing the audition
   /// playhead to the detail reader or changing its selected timeline item.
@@ -948,6 +955,7 @@ bool _sameTimeline(List<TimelineItem> left, List<TimelineItem> right) {
     final b = right[i];
     if (a.kind != b.kind ||
         a.isBailianFinal != b.isBailianFinal ||
+        a.sourceSessionId != b.sourceSessionId ||
         a.sampleOffset != b.sampleOffset ||
         a.endSample != b.endSample ||
         a.atMs != b.atMs ||

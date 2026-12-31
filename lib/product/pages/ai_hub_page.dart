@@ -74,6 +74,7 @@ class AiHubPageState extends State<AiHubPage> with WidgetsBindingObserver {
   bool _openingSource = false;
   Future<void>? _opening;
   int _sourceCheck = 0;
+  Map<AiCitation, AiCitation> _chatCues = const {};
   Set<String> _sourceVersions = const {};
   String? _displayedSourceVersion;
   static final _storedDigest = RegExp(r'^[a-f0-9]{64}$');
@@ -115,6 +116,7 @@ class AiHubPageState extends State<AiHubPage> with WidgetsBindingObserver {
     if (!widget.active && oldWidget.active) {
       _sourceCheck++;
       _sourceVersions = const {};
+      _chatCues = const {};
       _persistInBackground();
       _engine.invalidatePreparedChat();
     }
@@ -300,6 +302,7 @@ class AiHubPageState extends State<AiHubPage> with WidgetsBindingObserver {
     _follow = true;
     _error = null;
     _sourceVersions = const {};
+    _chatCues = const {};
     _displayedSourceVersion = null;
     unawaited(_checkAnswerSources());
     _toLatest();
@@ -334,19 +337,25 @@ class AiHubPageState extends State<AiHubPage> with WidgetsBindingObserver {
     final check = ++_sourceCheck;
     if (!widget.active || _scope.isEmpty) return;
     Set<String> versions = const {};
+    Map<AiCitation, AiCitation> cues = const {};
     try {
       final sources = await _readLinkedSources(_scope, check: check);
       if (!mounted || check != _sourceCheck) return;
       final checked = AiSourceVersions(sources);
       versions = checked.all;
+      cues = checked.chatCues(_runs);
       _displayedSourceVersion ??= checked.current;
     } catch (_) {
       // A missing or temporarily unreadable source cannot establish a change.
     }
     if (mounted &&
         check == _sourceCheck &&
-        !setEquals(versions, _sourceVersions)) {
-      setState(() => _sourceVersions = versions);
+        (!setEquals(versions, _sourceVersions) ||
+            !mapEquals(cues, _chatCues))) {
+      setState(() {
+        _sourceVersions = versions;
+        _chatCues = cues;
+      });
     }
   }
 
@@ -420,7 +429,11 @@ class AiHubPageState extends State<AiHubPage> with WidgetsBindingObserver {
         .toList();
     final picked = await Navigator.of(context).push<Map<String, String>>(
       MaterialPageRoute(
-        builder: (_) => _ScopePicker(records: options, selected: _scope),
+        builder: (_) => _ScopePicker(
+          records: options,
+          selected: _scope,
+          loadSource: widget.loadSource,
+        ),
       ),
     );
     if (picked != null && mounted) {
@@ -536,6 +549,7 @@ class AiHubPageState extends State<AiHubPage> with WidgetsBindingObserver {
       _sourceCheck++;
       setState(() {
         _sourceVersions = versions;
+        _chatCues = request.sourceVersions.chatCues(_runs);
         _displayedSourceVersion = sources.isEmpty
             ? null
             : request.sourceFingerprint;
@@ -863,9 +877,29 @@ class AiHubPageState extends State<AiHubPage> with WidgetsBindingObserver {
                               itemCount: runs.length,
                               itemBuilder: (ctx, i) {
                                 final run = runs[i];
+                                bool changed(AiRun answer) =>
+                                    answer.status == AiRunStatus.complete &&
+                                    !missingRecord &&
+                                    _sourceVersions.isNotEmpty &&
+                                    _storedDigest.hasMatch(
+                                      answer.sourceFingerprint,
+                                    ) &&
+                                    !_sourceVersions.contains(
+                                      answer.sourceFingerprint,
+                                    );
                                 return AiChatTurn(
                                   key: ValueKey(run.id),
                                   run: run,
+                                  onSwitchModel: !actionsEnabled
+                                      ? null
+                                      : () {
+                                          final menu = _modelMenu.currentState;
+                                          if (menu == null) {
+                                            _configureService();
+                                          } else {
+                                            menu.showButtonMenu();
+                                          }
+                                        },
                                   onRetry:
                                       model?.canRetry(_current, run) == true
                                       ? () => _send(
@@ -873,20 +907,13 @@ class AiHubPageState extends State<AiHubPage> with WidgetsBindingObserver {
                                           retryQuestion: run.question,
                                         )
                                       : null,
-                                  sourceChanged:
-                                      run.status == AiRunStatus.complete &&
-                                      !missingRecord &&
-                                      _sourceVersions.isNotEmpty &&
-                                      _storedDigest.hasMatch(
-                                        run.sourceFingerprint,
-                                      ) &&
-                                      !_sourceVersions.contains(
-                                        run.sourceFingerprint,
-                                      ),
+                                  sourceChanged: changed(run),
+                                  repeatedChange: i > 0 && changed(runs[i - 1]),
                                   sources: widget.onOpenRecord == null
                                       ? null
                                       : AiAnswerSources(
                                           run: run,
+                                          cues: _chatCues,
                                           legacyRecords:
                                               _current?.records ?? const {},
                                           currentTitle: (id) {

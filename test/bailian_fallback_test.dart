@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -9,13 +10,59 @@ import 'package:momentai/core/session/recording_ports.dart';
 import 'package:momentai/domain/session/capture_snapshot.dart';
 import 'package:momentai/domain/timeline/timeline_item.dart';
 import 'package:momentai/domain/transcript/transcript_segment.dart';
+import 'package:momentai/product/app_coordinator.dart';
 
 import 'support/fake_bailian_socket.dart';
+import 'support/product/app.dart';
+import 'support/product/capture.dart';
+import 'support/product/sessions.dart';
+
+class _PendingStop extends FakeCaptureGateway {
+  final result = Completer<CaptureSnapshot>();
+  @override
+  Future<CaptureSnapshot> stop() {
+    stopCount++;
+    return result.future;
+  }
+}
+
+class _TailSocket extends FakeBailianSocket {
+  int sent = 0;
+  bool rejectTail = false;
+  bool rejectFinish = false;
+  bool speaking = false;
+  bool finished = false;
+  @override
+  void add(dynamic data) {
+    if (data is Uint8List) {
+      if (rejectTail) throw const SocketException('test');
+      if (finished) throw StateError('audio after finish');
+      sent += data.length ~/ 2;
+    } else if (jsonDecode(data as String)['header']['action'] ==
+        'finish-task') {
+      if (rejectFinish) throw const SocketException('finish');
+      finished = true;
+      if (speaking) {
+        event(
+          'result-generated',
+          sentence: {
+            'text': 'last sentence',
+            'begin_time': 50,
+            'end_time': sent ~/ 16,
+            'sentence_end': true,
+          },
+        );
+      }
+    }
+    super.add(data);
+  }
+}
 
 class _Store extends Fake implements CloudRecordingPort {
   final gaps = <(int, int)>[];
   final handovers = <bool>[];
   final finals = <TranscriptSegment>[];
+  bool rejectFinal = false;
 
   @override
   Future<void> stopCloudAudio(
@@ -38,6 +85,7 @@ class _Store extends Fake implements CloudRecordingPort {
 
   @override
   Future<void> commitTranscriptSegment(TranscriptSegment segment) async {
+    if (rejectFinal) throw const FileSystemException('test');
     finals.add(segment);
   }
 }
@@ -66,7 +114,7 @@ class _Fixture {
               attempts++;
               if (offline) throw const SocketException('offline');
               if (denied) throw const WebSocketException('HTTP 403');
-              final socket = FakeBailianSocket()..start = !stall;
+              final socket = _TailSocket()..start = !stall;
               sockets.add(socket);
               return socket;
             },
@@ -116,6 +164,30 @@ class _Fixture {
     cursor += samples;
   }
 
+  void inFlight(
+    int samples,
+    int? at, {
+    int? offset,
+    String id = 'session',
+    int? endUs,
+    int rate = 48000,
+    int? frames,
+    int? capacity,
+  }) {
+    pcm.add({
+      'sessionId': id,
+      'startSample': offset ?? cursor,
+      'pcm': Uint8List(samples * 2)..first = 2,
+      'capturedAtUs': at,
+      if (endUs != null) ...{
+        'captureEndUs': endUs,
+        'inputRate': rate,
+        'inputFrames': frames ?? samples * 3,
+        'outputCapacity': capacity ?? samples + 32,
+      },
+    });
+  }
+
   Future<void> breakNetwork(WidgetTester t) async {
     offline = true;
     unawaited(tasks.last.close());
@@ -142,6 +214,448 @@ class _Fixture {
 }
 
 void main() {
+  for (final mode in [
+    'queued',
+    'already there',
+    'boundary',
+    'after',
+    'no proof',
+    'stale',
+    'impossible',
+    'bad format',
+    'future callback',
+    'wrong size',
+    'wrong capacity',
+    'exceeds buffer',
+    'finish failed',
+  ]) {
+    testWidgets('1823896 samples with a delayed 1632-sample tap ($mode)', (
+      t,
+    ) async {
+      final f = _Fixture();
+      await f.begin(t);
+      while (f.cursor < 1822264) {
+        f.frame(1, samples: (1822264 - f.cursor).clamp(0, 16000));
+      }
+      final socket = f.tasks.single as _TailSocket;
+      socket.rejectFinish = mode == 'finish failed';
+      socket.event(
+        'result-generated',
+        sentence: {
+          'text': 'final',
+          'begin_time': 105000,
+          'end_time': 109610,
+          'sentence_end': true,
+        },
+      );
+      await t.pump();
+      final cut = DateTime.now().microsecondsSinceEpoch - 20000;
+      f.live.beginStop('session', cut);
+      await f.live.observe(
+        CaptureSnapshot.fromMap({
+          'state': 'finalizing',
+          'directory': '/session',
+          'sessionId': 'session',
+          'bailianRealtime': true,
+          'captureStoppedAtUs': cut + 15000,
+          'lastCommittedSample': 1822264,
+        }),
+      );
+      final callback = switch (mode) {
+        'already there' => cut - 1000,
+        'future callback' => cut + 800000,
+        _ => cut + 12000,
+      };
+      f.inFlight(
+        1632,
+        callback,
+        endUs: switch (mode) {
+          'boundary' => cut,
+          'after' => cut + 1000,
+          'no proof' => null,
+          'stale' => cut - 1000001,
+          'impossible' => callback + 1,
+          _ => cut - 3500,
+        },
+        rate: mode == 'bad format' ? 0 : 48000,
+        frames: switch (mode) {
+          'wrong size' => 64,
+          'exceeds buffer' => 4797,
+          _ => 4800,
+        },
+        capacity: switch (mode) {
+          'wrong capacity' => 1664,
+          'exceeds buffer' => 1631,
+          _ => 1632,
+        },
+      );
+      f.cursor += 1632;
+      final done = f.live.observe(f.snapshot('completed'));
+      await t.pump(const Duration(milliseconds: 150));
+      await t.pump();
+      await done;
+      final sent = ['queued', 'already there', 'finish failed'].contains(mode);
+      expect(f.cursor, 1823896);
+      expect(socket.sent, sent ? 1823896 : 1822264);
+      expect(f.attempts, 1);
+      if (mode == 'finish failed') {
+        expect(f.store.gaps, [(109610 * 16, 1823896)]);
+      } else {
+        expect(f.store.gaps, sent ? isEmpty : [(1822264, 1823896)]);
+      }
+      expect(f.store.finals.single.endSample, 109610 * 16);
+    });
+  }
+
+  testWidgets('earlier queued PCM may arrive after the final buffer', (
+    t,
+  ) async {
+    final f = _Fixture();
+    await f.begin(t);
+    f.frame(1);
+    final cut = DateTime.now().microsecondsSinceEpoch;
+    f.live.beginStop('session', cut);
+    f.inFlight(1632, cut - 10, offset: 3232);
+    f.cursor = 4864;
+    final done = f.live.observe(f.snapshot('completed'));
+    await t.pump(const Duration(milliseconds: 10));
+    f.inFlight(1632, cut - 103000, offset: 1600);
+    await t.pump(const Duration(milliseconds: 150));
+    await t.pump();
+    await done;
+    expect(f.store.gaps, isEmpty);
+    expect((f.tasks.single as _TailSocket).sent, 4864);
+  });
+
+  testWidgets('two cloud tasks cover all 9036500 samples on a clean stop', (
+    t,
+  ) async {
+    final f = _Fixture();
+    await f.begin(t);
+    f.frame(1);
+    f.live.suspend('session');
+    await f.live.observe(f.snapshot('paused'));
+    await t.pump();
+    await f.live.observe(f.snapshot('recording'));
+    await t.pump();
+    while (f.cursor < 9034868) {
+      f.frame(1, samples: (9034868 - f.cursor).clamp(0, 16000));
+    }
+    final cut = DateTime.now().microsecondsSinceEpoch;
+    f.live.beginStop('session', cut);
+    await f.live.observe(f.snapshot('finalizing'));
+    f.inFlight(1632, cut - 500);
+    f.cursor += 1632;
+    await f.finish(t);
+    expect(f.tasks.length, 2);
+    expect(
+      f.tasks.cast<_TailSocket>().fold<int>(0, (n, s) => n + s.sent),
+      9036500,
+    );
+    expect(f.store.gaps, isEmpty);
+  });
+
+  testWidgets('the local stop result does not wait for live PCM or the cloud', (
+    t,
+  ) async {
+    final f = _Fixture();
+    await f.begin(t);
+    f.frame(1);
+    final native = _PendingStop()..current = f.snapshot('recording');
+    final app = AppCoordinator(
+      captureGateway: native,
+      sessionRepository: FakeSessionRepository(),
+      systemGateway: FakeProductSystemGateway(),
+      bailian: f.live,
+    );
+    addTearDown(app.dispose);
+    await app.initialize();
+    final stamp = DateTime.now().microsecondsSinceEpoch - 500;
+    final local = app.stopRecording();
+    expect(native.stopCount, 1);
+    f.cursor += 1632;
+    final saved = native.current = f.snapshot('completed');
+    final cloud = f.live.observe(saved);
+    native.result.complete(saved);
+    await t.pump();
+    expect((await local).committedSamples, 3232);
+    expect((f.tasks.single as _TailSocket).finished, isFalse);
+    f.inFlight(1632, stamp, offset: 1600);
+    await t.pump();
+    await cloud;
+    expect(f.tasks.single.audio, [1, 2]);
+    expect(f.store.gaps, isEmpty);
+  });
+
+  testWidgets('a stale terminal watermark cannot authorize a tail', (t) async {
+    final f = _Fixture();
+    await f.begin(t);
+    f.frame(1);
+    final cut = DateTime.now().microsecondsSinceEpoch;
+    f.live.beginStop('session', cut);
+    f.inFlight(1632, cut - 500);
+    f.cursor += 1632;
+    await f.live.observe(f.snapshot('finalizing'));
+    f.cursor -= 10;
+    await f.finish(t);
+    expect(f.tasks.single.audio, [1]);
+    expect(f.store.gaps, [(1600, 3232)]);
+  });
+
+  for (final ms in [0, 20, 50, 102, 200, 500]) {
+    for (final utterance in ['speaking', 'ended', 'silence']) {
+      testWidgets('stop commits $ms ms of queued PCM once ($utterance)', (
+        t,
+      ) async {
+        final f = _Fixture();
+        await f.begin(t);
+        f.frame(1);
+        final socket = f.tasks.single as _TailSocket;
+        socket.speaking = utterance == 'speaking';
+        if (utterance == 'ended') {
+          socket.event(
+            'result-generated',
+            sentence: {
+              'text': 'bye',
+              'begin_time': 0,
+              'end_time': 80,
+              'sentence_end': true,
+            },
+          );
+        }
+        await t.pump();
+        final cut = DateTime.now().microsecondsSinceEpoch;
+        f.live.beginStop('session', cut);
+        await f.live.observe(f.snapshot('finalizing'));
+        expect(socket.finished, isFalse);
+        final end = 1600 + ms * 16;
+        while (f.cursor < end) {
+          final n = (end - f.cursor).clamp(0, 1600);
+          f.inFlight(n, cut - 1000 - (end - f.cursor - n) * 1000 ~/ 16);
+          f.cursor += n;
+        }
+        expect(socket.sent, 1600);
+        await f.finish(t);
+        expect(socket.finished, isTrue);
+        expect(socket.sent, end);
+        expect(f.attempts, 1);
+        expect(f.store.gaps, isEmpty);
+        if (utterance == 'silence') {
+          expect(f.store.finals, isEmpty);
+        } else {
+          expect(
+            f.store.finals.single.endSample,
+            utterance == 'ended' ? 1280 : end,
+          );
+        }
+      });
+    }
+  }
+
+  for (final samples in [320, 321]) {
+    testWidgets(
+      'unobserved clean stop tail retains the 320 sample threshold ($samples)',
+      (t) async {
+        final f = _Fixture();
+        await f.begin(t);
+        f.frame(1);
+        f.live.beginStop('session', DateTime.now().microsecondsSinceEpoch);
+        f.cursor += samples;
+        final done = f.live.observe(f.snapshot('completed'));
+        await t.pump(const Duration(milliseconds: 150));
+        await t.pump();
+        await done;
+        expect(f.tasks.single.audio, [1]);
+        expect(f.store.gaps, samples == 320 ? isEmpty : [(1600, 1921)]);
+      },
+    );
+  }
+
+  testWidgets('expired drain cannot send late frames or re-open a connection', (
+    t,
+  ) async {
+    final f = _Fixture();
+    await f.begin(t);
+    f.frame(1);
+    final cut = DateTime.now().microsecondsSinceEpoch;
+    f.live.beginStop('session', cut);
+    f.inFlight(1632, cut - 1);
+    await t.pump(const Duration(seconds: 3));
+    f.cursor += 1632;
+    await f.finish(t);
+    expect(f.tasks.single.audio, [1]);
+    expect(f.attempts, 1);
+    expect(f.store.gaps, [(1600, 3232)]);
+  });
+
+  for (final entry in ['notification', 'in-app first', 'stale', 'missing']) {
+    testWidgets('native stop respects the first known cutoff ($entry)', (
+      t,
+    ) async {
+      final f = _Fixture();
+      await f.begin(t);
+      f.frame(1);
+      final cut = DateTime.now().microsecondsSinceEpoch - 60000;
+      if (entry == 'in-app first') f.live.beginStop('session', cut - 20000);
+      await f.live.observe(
+        CaptureSnapshot.fromMap({
+          'sessionId': 'session',
+          'directory': '/session',
+          'state': 'finalizing',
+          'bailianRealtime': true,
+          'lastCommittedSample': f.cursor,
+          if (entry != 'missing')
+            'captureStoppedAtUs': entry == 'stale' ? cut - 2000000 : cut,
+        }),
+      );
+      f.inFlight(1632, cut - 1000);
+      f.cursor += 1632;
+      final done = f.live.observe(f.snapshot('completed'));
+      await t.pump(const Duration(milliseconds: 150));
+      await t.pump();
+      await done;
+      final verified = entry == 'notification';
+      expect(f.tasks.single.audio, verified ? [1, 2] : [1]);
+      expect(f.store.gaps, verified ? isEmpty : [(1600, 3232)]);
+      expect(f.attempts, 1);
+    });
+  }
+
+  testWidgets('terminal can arrive before already captured 1632 samples', (
+    t,
+  ) async {
+    final f = _Fixture();
+    await f.begin(t);
+    f.frame(1);
+    final cut = DateTime.now().microsecondsSinceEpoch;
+    f.live.beginStop('session', cut);
+    f.cursor += 1632;
+    final done = f.live.observe(f.snapshot('completed'));
+    await t.pump(const Duration(milliseconds: 10));
+    f.inFlight(1632, cut - 1, offset: 1600, id: 'other');
+    f.inFlight(1632, cut - 1, offset: 1600);
+    await t.pump();
+    await done;
+    expect(f.tasks.single.audio, [1, 2]);
+    expect(f.store.gaps, isEmpty);
+  });
+
+  for (final issue in [
+    'missing',
+    'late',
+    'no timestamp',
+    'stale',
+    'hole',
+    'revoke',
+    'send',
+    'socket',
+    'service',
+    'interruption',
+    'channel',
+    'overshoot',
+    'target',
+  ]) {
+    testWidgets('stop cannot treat $issue as a clean 102 ms tail', (t) async {
+      final f = _Fixture();
+      await f.begin(t);
+      f.frame(1);
+      final s = f.tasks.single as _TailSocket;
+      s.event(
+        'result-generated',
+        sentence: {
+          'text': 'bye',
+          'begin_time': 0,
+          'end_time': 100,
+          'sentence_end': true,
+        },
+      );
+      await t.pump();
+      final cut = DateTime.now().microsecondsSinceEpoch;
+      f.live.beginStop('session', cut);
+      if (issue != 'missing') {
+        f.inFlight(issue == 'overshoot' ? 1700 : 1632, switch (issue) {
+          'late' => cut,
+          'no timestamp' => null,
+          'stale' => cut - 2000000,
+          _ => cut - 1,
+        }, offset: issue == 'hole' ? 1616 : 1600);
+      }
+      f.cursor += 1632;
+      switch (issue) {
+        case 'revoke':
+          await f.live.stopCloudAudio(f.snapshot('recording'), useLocal: false);
+        case 'send':
+          s.rejectTail = true;
+        case 'socket':
+          unawaited(s.close());
+        case 'service':
+          s.event('task-failed');
+        case 'channel':
+          f.pcm.addError(StateError('test'));
+        case 'target':
+          f.settings.enabled = false;
+        case 'interruption':
+          await f.live.observe(f.snapshot('interrupted'));
+      }
+      await t.pump();
+      final done = f.live.observe(
+        f.snapshot(
+          issue == 'interruption' ? 'completed_with_gaps' : 'completed',
+        ),
+      );
+      await t.pump(const Duration(milliseconds: 150));
+      await t.pump();
+      await done;
+      expect(s.audio, [1]);
+      expect(f.store.gaps, [(1600, 3232)]);
+      expect(f.attempts, 1);
+    });
+  }
+
+  testWidgets('matching tail cannot erase a final write failure', (t) async {
+    final f = _Fixture();
+    await f.begin(t);
+    f.frame(1);
+    (f.tasks.single as _TailSocket).speaking = true;
+    f.store.rejectFinal = true;
+    final cut = DateTime.now().microsecondsSinceEpoch;
+    f.live.beginStop('session', cut);
+    f.inFlight(1632, cut - 1);
+    f.cursor += 1632;
+    var failed = false;
+    final done = f.live.observe(
+      f.snapshot('completed'),
+      onUnsavedTranscript: () => failed = true,
+    );
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 200));
+    await done;
+    expect(failed, isTrue);
+    expect(f.store.finals, isEmpty);
+    expect(f.store.gaps, [(800, 3232)]);
+  });
+
+  testWidgets('stop failure drops queued packets and restores a fresh route', (
+    t,
+  ) async {
+    final f = _Fixture();
+    await f.begin(t);
+    f.frame(1);
+    final cut = DateTime.now().microsecondsSinceEpoch;
+    f.live.beginStop('session', cut);
+    f.inFlight(1632, cut - 1);
+    f.cursor += 1632;
+    f.live.restoreAfterFailedAction(f.snapshot('recording'));
+    await t.pump();
+    f.frame(3);
+    await f.finish(t);
+    expect(f.tasks.map((s) => s.audio), [
+      [1],
+      [3],
+    ]);
+    expect(f.store.gaps, [(1600, 3232)]);
+  });
+
   for (final trailingFrame in [false, true]) {
     testWidgets(
       'clean stop ignores a 16 ms capture tail, delivered: $trailingFrame',

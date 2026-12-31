@@ -8,6 +8,7 @@ import 'package:momentai/domain/transcript/refined_full_text.dart';
 import 'package:momentai/l10n/app_localization.dart';
 import 'package:momentai/product/ai_services.dart';
 import 'package:momentai/product/product_theme.dart';
+import 'package:momentai/product/widgets/ai_answer_sources.dart';
 import 'package:momentai/product/widgets/product_timeline_card.dart';
 
 import 'support/acceptance_render.dart';
@@ -19,6 +20,87 @@ import 'support/product/experience.dart';
 import 'support/product/sessions.dart';
 
 void main() {
+  testWidgets(
+    '25 sources retain their index, same-name recordings and expansion across a visit',
+    (tester) async {
+      tester.view.physicalSize = const Size(320, 700);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final run = AiRun(
+        id: 'many',
+        kind: AiRunKind.chat,
+        status: AiRunStatus.complete,
+        question: '理由',
+        text: '依据',
+        sourceFingerprint: 'sample',
+        textLayer: '转写',
+        hasGaps: false,
+        model: 'sample',
+        endpoint: 'https://example.invalid',
+        createdAt: DateTime(2026),
+        citations: [
+          for (var i = 0; i < 25; i++)
+            AiCitation.fromSegment(
+              i == 24
+                  ? 'missing'
+                  : i.isOdd
+                  ? 'a'
+                  : 'b',
+              '访谈',
+              AiSourceSegment(
+                segmentId: 's$i',
+                startSample: i * 16000,
+                text: '原话 $i',
+              ),
+            ),
+        ],
+      );
+      AiCitation? opened;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Builder(
+              builder: (context) => SingleChildScrollView(
+                child: AiAnswerSources(
+                  run: run,
+                  currentTitle: (id) => id == 'missing' ? null : '访谈',
+                  onOpen: (id, citation) async {
+                    opened = citation;
+                    await Navigator.of(context).push<void>(
+                      MaterialPageRoute(builder: (_) => const Scaffold()),
+                    );
+                  },
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      Finder byIndex(int i) => find.byKey(ValueKey('ai-citation-many-$i'));
+      expect(byIndex(2), findsOneWidget);
+      expect(byIndex(3), findsNothing);
+      expect(find.text('访谈 · 1'), findsOneWidget);
+      expect(find.text('访谈 · 2'), findsOneWidget);
+      expect(find.text(l10n.citationRecordingMissing), findsOneWidget);
+      await tester.tap(find.textContaining('(25)'));
+      await tester.pumpAndSettle();
+      expect(byIndex(24), findsOneWidget);
+      await tester.ensureVisible(byIndex(23));
+      await tester.pumpAndSettle();
+      await tester.tap(byIndex(23));
+      await tester.pumpAndSettle();
+      expect(opened?.segmentId, 's23');
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(byIndex(23).hitTestable(), findsOneWidget);
+      await tester.ensureVisible(find.text(l10n.fewerSources));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(l10n.fewerSources));
+      await tester.pumpAndSettle();
+      expect(byIndex(3), findsNothing);
+    },
+  );
   final citationOutput =
       Platform.environment['MOMENT_CITATION_ACCEPTANCE_OUTPUT'];
   if (citationOutput != null) {
@@ -194,7 +276,7 @@ void main() {
         expect(
           find.descendant(
             of: olderAnswer,
-            matching: find.text(l10n.theRecordingTextOrSpeakersHaveChanged423),
+            matching: find.text(l10n.previousTranscriptAnswer),
           ),
           findsOneWidget,
         );
@@ -208,9 +290,7 @@ void main() {
           if (width == 320) {
             final notice = find.descendant(
               of: olderAnswer,
-              matching: find.text(
-                l10n.theRecordingTextOrSpeakersHaveChanged423,
-              ),
+              matching: find.text(l10n.previousTranscriptAnswer),
             );
             await Scrollable.ensureVisible(
               tester.element(notice),

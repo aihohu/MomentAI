@@ -17,8 +17,9 @@ class InterviewAiProvider implements AiProvider {
   Stream<AiStreamEvent> generate(
     AiCredentials credentials,
     List<AiMessage> messages,
-    AiCancellation cancellation,
-  ) async* {
+    AiCancellation cancellation, {
+    SummaryInvocation? summary,
+  }) async* {
     lastPayload = messages.map((m) => m.content).join('\n');
     if (!answers.moveNext()) throw StateError('Unexpected extra question');
     await gate?.future;

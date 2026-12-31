@@ -8,7 +8,7 @@ platform, use the [build guide](BUILDING.md). Git contains no model weights,
 compiled apps, or signing credentials.
 
 1. On **Home**, tap the microphone and grant access. The built-in Mandarin model works offline.
-2. Add photos, notes and highlights. Pausing and resuming adds no silence to the saved audio.
+2. Add photos, notes and highlights. A note marks the moment you open the editor. Pausing and resuming adds no silence to the saved audio.
 3. Tap **End recording** and confirm. Find the saved recording by date or keyword on Home. Tap a highlight or note to play from its position.
 4. To transcribe an audio file, use the import button at the top left of Home and select **Import audio**. This runs on device and may require a model download.
 5. To transfer a complete recording, open its details. In the top-right menu, choose **Share and export**. Create and verify a `.momentai` archive before sharing. On the receiving device, open the import menu on Home, select **Import recording**, review the preview and confirm.
@@ -21,7 +21,7 @@ recompressed, encrypted, split archives and files over 2 GiB are unsupported.
 ## Features and privacy
 
 - **On-device transcription** uses models on your device. Manage downloads under **Settings → On-device speech models**. Downloads contact the model host. With Bailian selected, **On-device default** identifies the model to use when you switch back.
-- **Bailian live transcription** sends microphone audio to Bailian after you select the connection in **Settings → Live transcription** and authorize it. Pausing stops transmission. The original audio stays on your device. If you skip future prompts for this connection, you can restore them in its settings.
+- **Bailian live transcription** sends microphone audio to Bailian after you select the connection in **Settings → Live transcription** and authorize it. Pausing stops transmission. When you end the recording, the existing connection can finish sending queued audio only if it was captured before you tapped Stop and the device confirms it was saved. The original audio stays on your device. If you skip future prompts for this connection, you can restore them in its settings.
 - **Mixed languages** is available for Beijing connections under **Settings → Live transcription**. Keep **Auto-detect** or choose Chinese, English, Japanese, Cantonese, Korean, German, French or Russian. The selection appears beside the model and does not change on-device or post-recording transcription.
 - **Use device if Bailian fails** is on by default under **Settings → Live transcription**. During an outage, the app tries your installed on-device default. Language support depends on that model. Recording continues even if the model is unavailable.
 - **During the switch**, the device tries to transcribe up to the last 60 seconds of consecutive audio without final text. The timeline preview may change as results arrive. This audio is never resent to Bailian.
@@ -31,7 +31,7 @@ recompressed, encrypted, split archives and files over 2 GiB are unsupported.
 - **Transcript gaps** appear on the timeline. On save, if SenseVoice is installed and pending gaps total at most two minutes, the app tries to fill gaps of up to 30 seconds each on your device. For remaining gaps, choose **Transcribe this gap** on the timeline.
 - **Transcription diagnostics** stay with the recording on your device. They include the Bailian retry count and, for failed tasks, the time, stage, reason, and any recognized error code. They exclude audio, transcripts, keys, and raw server messages. Exports omit diagnostics.
 - **Post-recording language** sets a language preference for recognizing saved audio. AI summaries use existing text.
-- **AI summaries** can be scrolled while they are being generated. Tap **Stop generating** above the player to stop. When you regenerate a summary, the last complete version remains available.
+- While an **AI summary** is generating, stay at the bottom to follow new text or scroll up to read earlier passages. Tap **Stop generating** above the player to stop. When you regenerate a summary, the last complete version remains available.
 
 Keys use platform secure storage.
 `.momentai` excludes keys, model files, AI conversations, and app settings.
@@ -89,7 +89,10 @@ Add a connection and model under **Settings → AI models and services**, then c
 
 - **Chat** sends your question and up to 6 recent exchanges from this conversation to the selected model. Attaching recordings or opening **Ask AI** from a recording also includes the selected titles, transcripts and existing speaker labels.
 - **Switching models** sends nothing. Your next message shares this context with the new model, even when you switch providers or move from a local model to a cloud service. Start a new conversation to leave out previous exchanges.
-- **AI summary** uses the current title, transcript and speaker labels. After saving a new recording, you can generate a title, introduction and summary. With **Settings → AI summary → Summarize after saving** enabled, eligible new recordings automatically use the current summary model. This setting remains active when you change models.
+- **AI summary** uses the current title, transcript and speaker labels. The first saved summary can replace a default date title with a specific topic. Manually named recordings keep their titles. With **Settings → AI summary → Summarize after saving** enabled, eligible new recordings automatically use the current summary model. This setting remains active when you change models.
+- If you see **Summary needs review**, tap **View original response** to inspect the answer. The last successful summary, title and preview stay in place. Tap **Regenerate** and confirm to request a new summary. MomentAI does not retry automatically.
+- Tap **Play passage** in a summary to check the original wording. Playback starts up to 1.5 seconds before a verified word timestamp or at the start of the segment if timing is unavailable. Live word timestamps do not survive an app restart. If there is no unique match, only the text is shown. A local gap does not disable verified passages elsewhere. Quotes can span consecutive segments but cannot cross pauses, interruptions or gaps.
+- Chat groups sources by recording. Expand the list to see more than three, then tap a time to find the passage.
 - If part of the transcript fails to save, MomentAI skips the automatic summary for that recording. Choose **Transcribe again** in the recording details, then start a summary manually. You can also summarize just the text that was saved.
 - These text requests exclude audio, photos and notes. Deleting a recording leaves existing independent chats in place. Delete those conversations separately if needed.
 

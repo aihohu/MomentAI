@@ -41,6 +41,174 @@ struct CaptureProgress {
   }
 }
 
+/// The tap's delivery time is an upper bound even if the input clock is invalid.
+/// A full, contiguous input buffer can prove a tighter bound. Do not use the
+/// converter's output length: it can include latency from the previous buffer.
+struct InputFrameClock {
+  private var previous:
+    (
+      nextSample: Int64, rate: Double, durationUs: Double, start: UInt64,
+      callbackHost: UInt64, callbackUs: Int64
+    )?
+
+  // Sample host time first. Time spent between these reads can only move
+  // the computed wall-clock end later.
+  static func callbackTime() -> (host: UInt64, wallUs: Int64) {
+    let host = mach_absolute_time()
+    return (host, Int64(ceil(Date().timeIntervalSince1970 * 1_000_000)))
+  }
+
+  mutating func endUpperBound(
+    when: AVAudioTime?, frames: UInt32, rate: Double, callbackHost: UInt64, callbackUs: Int64
+  ) -> Int64? {
+    let prior = previous
+    previous = nil
+    guard let when, when.isHostTimeValid, when.isSampleTimeValid, callbackUs > 1_000_000,
+      when.sampleRate == rate, rate.isFinite, rate > 0, frames > 0,
+      when.hostTime > 0, when.hostTime < callbackHost,
+      when.sampleTime >= 0, when.sampleTime <= Int64.max - Int64(frames)
+    else { return nil }
+
+    let durationUs = Double(frames) * 1_000_000 / rate
+    let ageUs = AVAudioTime.seconds(forHostTime: callbackHost - when.hostTime) * 1_000_000
+    guard ageUs >= durationUs, ageUs <= 1_000_000 else { return nil }
+    previous = (
+      when.sampleTime + Int64(frames), rate, durationUs, when.hostTime, callbackHost, callbackUs
+    )
+    guard let prior, prior.rate == rate, prior.nextSample == when.sampleTime,
+      when.hostTime > prior.start, callbackHost > prior.callbackHost, callbackUs > prior.callbackUs
+    else { return nil }
+    let audioUs = AVAudioTime.seconds(forHostTime: when.hostTime - prior.start) * 1_000_000
+    let elapsedUs = AVAudioTime.seconds(forHostTime: callbackHost - prior.callbackHost) * 1_000_000
+    // Disallow a stale timestamp, route change, or wall/host clock step.
+    // Round toward a later end and retain both uncertainty margins.
+    guard abs(audioUs - prior.durationUs) < 1_000,
+      abs(elapsedUs - Double(callbackUs - prior.callbackUs)) < 1_000
+    else { return nil }
+    let lagUs = Int64(floor(ageUs)) - Int64(ceil(durationUs)) - 2_000
+    return lagUs > 0 ? callbackUs - lagUs : nil
+  }
+}
+
+/// One converter per tap. Each call can return buffered samples from earlier
+/// inputs, up to the output capacity. Never supply future audio to drain it.
+enum CaptureResampler {
+  static func convert(
+    _ buffer: AVAudioPCMBuffer, _ converter: AVAudioConverter, _ logicalFormat: AVAudioFormat
+  ) -> AVAudioPCMBuffer? {
+    let ratio = logicalFormat.sampleRate / buffer.format.sampleRate
+    let capacity = AVAudioFrameCount(ceil(Double(buffer.frameLength) * ratio)) + 32
+    guard let output = AVAudioPCMBuffer(pcmFormat: logicalFormat, frameCapacity: capacity) else {
+      return nil
+    }
+
+    var provided = false
+    var conversionError: NSError?
+    let status = converter.convert(to: output, error: &conversionError) { _, inputStatus in
+      guard !provided else {
+        inputStatus.pointee = .noDataNow
+        return nil
+      }
+      provided = true
+      inputStatus.pointee = .haveData
+      return buffer
+    }
+    guard conversionError == nil, status != .error else {
+      return nil
+    }
+    return output
+  }
+}
+
+/// Stop is called on main, while a tap can be converting its last buffer on
+/// another thread. Seal admission immediately, then drain only accepted taps.
+final class CaptureInputGate {
+  private let lock = NSLock()
+  private let callbacks = DispatchGroup()
+  private var captureID: UUID?
+  private var tapID: UUID?
+  private var stopID: UUID?
+  private var clock = InputFrameClock()
+  private var failedConversion = false
+
+  func install(for captureID: UUID) -> UUID {
+    let id = UUID()
+    lock.lock()
+    defer { lock.unlock() }
+    if self.captureID != captureID {
+      stopID = nil
+      failedConversion = false
+    }
+    self.captureID = captureID
+    clock = InputFrameClock()
+    tapID = id
+    return id
+  }
+
+  // Stop can clear the converter before an already accepted callback reports
+  // its error to the state queue. Carry the failure through the same drain.
+  func failConversion(for id: UUID) {
+    lock.lock()
+    if captureID == id { failedConversion = true }
+    lock.unlock()
+  }
+
+  func conversionFailed(for id: UUID) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return captureID == id && failedConversion
+  }
+
+  func resetClock() {
+    lock.lock()
+    clock = InputFrameClock()
+    lock.unlock()
+  }
+
+  func removeTap() {
+    lock.lock()
+    tapID = nil
+    lock.unlock()
+  }
+
+  func requestStop() -> (capture: UUID?, request: UUID) {
+    let request = UUID()
+    lock.lock()
+    defer { lock.unlock() }
+    stopID = request
+    return (captureID, request)
+  }
+
+  func rejectStop(_ request: UUID) {
+    lock.lock()
+    if stopID == request { stopID = nil }
+    lock.unlock()
+  }
+
+  func receive(
+    _ tap: UUID, when: AVAudioTime? = nil, frames: UInt32 = 0, rate: Double = 0,
+    callback: (host: UInt64, wallUs: Int64) = InputFrameClock.callbackTime(),
+    _ consume: ((callbackUs: Int64, endUs: Int64?)) -> Void
+  ) {
+    lock.lock()
+    guard tapID == tap, stopID == nil else {
+      lock.unlock()
+      return
+    }
+    let endUs = clock.endUpperBound(
+      when: when, frames: frames, rate: rate,
+      callbackHost: callback.host, callbackUs: callback.wallUs)
+    callbacks.enter()
+    lock.unlock()
+    defer { callbacks.leave() }
+    consume((callback.wallUs, endUs))
+  }
+
+  func drain(on queue: DispatchQueue, _ finish: @escaping () -> Void) {
+    callbacks.notify(queue: queue, execute: finish)
+  }
+}
+
 private final class InterruptionStressRun {
   let runID = "interruptions_\(UUID().uuidString.lowercased())"
   let target: Int
@@ -109,6 +277,7 @@ final class RecordingRuntime {
   // Read and written only on persistenceQueue. It lets an active paused
   // Session keep accepting anchored events without accepting microphone PCM.
   private var acceptingAudio = false
+  private let inputGate = CaptureInputGate()
   private var tapInstalled = false
   private var eventHandler: EventHandler?
   private var recordingOnly = false
@@ -283,24 +452,42 @@ final class RecordingRuntime {
   }
 
   func stop(completion: @escaping (Result<[String: Any], Error>) -> Void) {
+    let cutoffUs = Int64(floor(Date().timeIntervalSince1970 * 1_000_000))
+    let stop = inputGate.requestStop()
     stateQueue.async {
-      guard self.store != nil, ["recording", "interrupted", "paused"].contains(self.state) else {
+      guard self.store != nil, let capture = stop.capture, capture == self.activeCaptureID,
+        ["recording", "interrupted", "paused"].contains(self.state)
+      else {
+        self.inputGate.rejectStop(stop.request)
         DispatchQueue.main.async { completion(.failure(RecordingRuntimeError.noActiveSession)) }
         return
       }
       let stoppedWhilePaused = self.state == "paused"
-      let finalStatus = self.sessionHasGaps ? "completed_with_gaps" : "completed"
+      let cleanStop = self.state == "recording" && !self.sessionHasGaps
+      let alreadyInterrupted = self.sessionHasGaps
       self.cancelInterruptionStressIfNeeded()
       self.state = "finalizing"
-      try? self.store?.updateStatus("finalizing")
       self.cleanupEngine()
-      self.emitState(extra: ["event": "finalizing"])
+      try? self.store?.updateStatus("finalizing")
+      var stopping: [String: Any] = ["event": "finalizing"]
+      if cleanStop && !self.inputGate.conversionFailed(for: capture) {
+        stopping["captureStoppedAtUs"] = cutoffUs
+      }
+      self.emitState(extra: stopping)
 
-      self.persistenceQueue.async {
+      self.inputGate.drain(on: self.persistenceQueue) {
         self.acceptingAudio = false
         self.persistenceCaptureID = nil
+        let conversionFailed = self.inputGate.conversionFailed(for: capture)
+        let finalStatus =
+          alreadyInterrupted || conversionFailed ? "completed_with_gaps" : "completed"
         do {
           try self.commitPendingChunk()
+          if conversionFailed {
+            try? self.store?.insertEvent(
+              type: "audio_conversion_failed", sampleOffset: self.committedSamples,
+              payload: ["error": RecordingRuntimeError.invalidInputFormat.localizedDescription])
+          }
           if stoppedWhilePaused {
             try self.store?.closeOpenUserPause(
               sampleOffset: self.committedSamples,
@@ -404,7 +591,7 @@ final class RecordingRuntime {
       self.cleanupEngine(invalidateCapture: false)
       self.emitState(extra: ["event": "user_pause_committing"])
 
-      self.persistenceQueue.async {
+      self.inputGate.drain(on: self.persistenceQueue) {
         do {
           // This task runs after every microphone callback already queued before
           // the tap was removed, so the final tail is durable before paused is.
@@ -832,11 +1019,14 @@ final class RecordingRuntime {
 
   func addThought(
     text: String,
+    sessionID: String? = nil,
+    anchor: Int64? = nil,
     completion: @escaping (Result<[String: Any], Error>) -> Void
   ) {
     persistenceQueue.async {
       guard self.persistenceCaptureID != nil,
-        let store = self.store
+        let store = self.store,
+        (sessionID == nil && anchor == nil) || (sessionID == store.sessionID && anchor != nil)
       else {
         DispatchQueue.main.async { completion(.failure(RecordingRuntimeError.noActiveSession)) }
         return
@@ -849,10 +1039,17 @@ final class RecordingRuntime {
         try self.commitPendingChunk()
         let clock = self.snapshotClockOnPersistenceQueue()
         let eventID = "evt_\(UUID().uuidString.lowercased())"
+        let sample = anchor ?? clock.sampleOffset
         let thought = try store.commitThought(
           eventID: eventID,
           text: text,
-          clock: clock
+          clock: ClockSnapshot(
+            sampleOffset: sample,
+            atMs: sample / 16,
+            monotonicElapsedNs: clock.monotonicElapsedNs,
+            wallTime: clock.wallTime,
+            clockEpochID: clock.clockEpochID
+          )
         )
         self.emitState(extra: [
           "event": "thought",
@@ -1028,8 +1225,16 @@ final class RecordingRuntime {
     guard !tapInstalled else {
       throw RecordingRuntimeError.busy
     }
-    input.installTap(onBus: 0, bufferSize: 2048, format: inputFormat) { [weak self] buffer, _ in
-      self?.handleAudio(buffer, converter: converter, logicalFormat: target, captureID: captureID)
+    let tapID = inputGate.install(for: captureID)
+    input.installTap(onBus: 0, bufferSize: 2048, format: inputFormat) { [weak self] buffer, when in
+      guard let self else { return }
+      self.inputGate.receive(
+        tapID, when: when, frames: buffer.frameLength, rate: buffer.format.sampleRate
+      ) { stamp in
+        self.handleAudio(
+          buffer, converter: converter, logicalFormat: target, captureID: captureID,
+          stamp: stamp)
+      }
     }
     tapInstalled = true
     audioEngine.prepare()
@@ -1058,6 +1263,7 @@ final class RecordingRuntime {
   }
 
   private func conversionFailed(_ captureID: UUID, converter: AVAudioConverter) {
+    inputGate.failConversion(for: captureID)
     stateQueue.async { [weak self] in
       guard let self, self.activeCaptureID == captureID, self.converter === converter,
         self.state == "recording"
@@ -1072,30 +1278,16 @@ final class RecordingRuntime {
     _ buffer: AVAudioPCMBuffer,
     converter: AVAudioConverter,
     logicalFormat: AVAudioFormat,
-    captureID: UUID
+    captureID: UUID,
+    stamp: (callbackUs: Int64, endUs: Int64?)
   ) {
-    let ratio = logicalFormat.sampleRate / buffer.format.sampleRate
-    let capacity = AVAudioFrameCount(ceil(Double(buffer.frameLength) * ratio)) + 32
-    guard let output = AVAudioPCMBuffer(pcmFormat: logicalFormat, frameCapacity: capacity) else {
+    let inputFrames = Int(buffer.frameLength)
+    let inputRate = Int(buffer.format.sampleRate)
+    guard let output = CaptureResampler.convert(buffer, converter, logicalFormat) else {
       conversionFailed(captureID, converter: converter)
       return
     }
-
-    var provided = false
-    var conversionError: NSError?
-    let status = converter.convert(to: output, error: &conversionError) { _, inputStatus in
-      guard !provided else {
-        inputStatus.pointee = .noDataNow
-        return nil
-      }
-      provided = true
-      inputStatus.pointee = .haveData
-      return buffer
-    }
-    guard conversionError == nil, status != .error else {
-      conversionFailed(captureID, converter: converter)
-      return
-    }
+    let capacity = Int(output.frameCapacity)
     guard output.frameLength > 0 else { return }
 
     let audioBuffer = output.audioBufferList.pointee.mBuffers
@@ -1118,7 +1310,12 @@ final class RecordingRuntime {
         let start = self.committedSamples + self.chunkSampleCount
         DispatchQueue.main.async {
           defer { self.pcmSlots.signal() }
-          handler(["sessionId": id, "startSample": start, "pcm": data])
+          var event: [String: Any] = [
+            "sessionId": id, "startSample": start, "pcm": data, "capturedAtUs": stamp.callbackUs,
+            "inputFrames": inputFrames, "inputRate": inputRate, "outputCapacity": capacity,
+          ]
+          event["captureEndUs"] = stamp.endUs
+          handler(event)
         }
       }
       self.chunkBuffer.append(data)
@@ -1439,6 +1636,7 @@ final class RecordingRuntime {
     inputMonitor?.cancel()
     inputMonitor = nil
     if tapInstalled {
+      inputGate.removeTap()
       audioEngine.inputNode.removeTap(onBus: 0)
       tapInstalled = false
     }
@@ -1512,6 +1710,7 @@ final class RecordingRuntime {
   }
 
   @objc private func handleRouteChange(_ notification: Notification) {
+    inputGate.resetClock()
     guard let reasonValue = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
     else { return }
     stateQueue.async {
